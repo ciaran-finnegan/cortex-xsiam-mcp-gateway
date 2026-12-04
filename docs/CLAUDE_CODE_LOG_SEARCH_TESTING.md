@@ -29,6 +29,45 @@ poetry check
 The normal run skips `tests/test_xsiam_live.py` even if live credential
 variables happen to be present. Live calls require explicit `--run-live`.
 
+## Batch Tool Calls Outside An MCP Host
+
+To run tool calls from a script, or from a session where the gateway is not
+registered as an MCP server, use `batch` instead of writing a stdio client:
+
+```bash
+export CORTEX_MCP_PAPI_URL=...        # credentials come from the environment only
+export CORTEX_MCP_PAPI_AUTH_ID=...
+export CORTEX_MCP_PAPI_AUTH_HEADER=...
+cat > calls.json <<'JSON'
+[
+  {"tool": "dataset_health", "args": {"check_expected": true}},
+  {"tool": "resolve_entity", "args": {"value": "host-01"}}
+]
+JSON
+poetry run python src/cli.py batch --input calls.json --mode incident_response --case-id CASE-1
+```
+
+The command runs the list in order in one process and one session, so one
+engagement and one spend ledger cover every call, and prints one JSON document:
+`batch_id`, `calls_planned`, `calls_run`, `all_ok`, and a `results` entry per
+call with `tool`, `ok`, `is_error`, and the tool's own response. It exits 1 if
+any call failed or was denied, and 2 on bad input or missing credentials.
+
+- **Same path as MCP.** Calls reach the real server in memory, through the same
+  identity, tool policy, engagement, cost guard and audit middleware and the
+  same handlers. The principal is resolved as in stdio mode; with a
+  `MCP_IDENTITY_AUTH_MODE` that needs a verified token, every call is refused.
+  Raw XQL is available only where the tool and policy already allow it.
+- **Audit.** Each call writes the usual tool audit events, plus
+  `batch: {id, call_index}`.
+- **Engagement.** `--mode` (and `--case-id`) make the first call a recorded
+  `set_engagement` with source `human`; without them, put `set_engagement` first
+  in the list.
+- **Limits.** At most 100 calls and 1 MB of input. `--stop-on-error` stops at
+  the first failure. There are no credential flags. An `approval` argument in a
+  call is passed through like any other, so write one only when the analyst has
+  typed it.
+
 ## Blind Codex Planning Evaluation
 
 `tests/agent_eval/cases.json` contains ten synthetic cases spanning:

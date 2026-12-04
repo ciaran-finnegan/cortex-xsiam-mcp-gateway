@@ -53,6 +53,11 @@ text block telling the agent to infer or ask for the mode and call
 `set_engagement`. The nudge is a separate content block, so payloads and output
 schemas are unchanged.
 
+In `incident_response`, the `set_engagement` reply also carries `first_steps`:
+the investigation helpers the caller may run, starting with
+`dataset_health(check_expected=true)`. It names only tools that are registered
+and that policy allows in that mode, so it never widens access.
+
 ## Modes Only Narrow Access
 
 `TOOL_ACCESS_POLICY` and `LOG_SEARCH_DATASET_POLICY` remain the only grants.

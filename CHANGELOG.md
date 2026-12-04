@@ -4,6 +4,15 @@ This project follows a lightweight changelog format until stable releases begin.
 
 ## Unreleased
 
+- `dataset_health(check_expected=true)` checks the log sources an operator
+  expects for the current engagement mode (`DATASET_HEALTH_EXPECTED_SOURCES`)
+  and reports each as receiving, stale, no data, missing, unknown or not
+  available to the caller. In `incident_response`, `set_engagement` also
+  returns `first_steps` naming the helpers the caller may run.
+- Added `batch` command: runs a JSON list of tool calls in one process through
+  the same middleware, policy, cost guard and audit as MCP calls, with a batch
+  id on each audit event. Credentials come from the environment only.
+
 - CodeQL no longer analyses `tests/` (`.github/codeql/codeql-config.yml`). The
   tests create group-readable paths and assert on host names in strings on
   purpose, which were reported as findings. `src/` and `scripts/` are analysed
