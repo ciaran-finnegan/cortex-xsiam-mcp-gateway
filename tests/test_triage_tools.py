@@ -932,3 +932,32 @@ def test_every_member_of_a_good_archive_is_hashed(tmp_path):
 
     assert digest == hashlib.sha256(ZIP).hexdigest()
     assert all(len(member["sha256"]) == 64 for member in members) and len(members) == 2
+
+
+@pytest.mark.asyncio
+async def test_concurrent_submissions_cannot_overfill_the_action_store(monkeypatch, fetcher):
+    import asyncio
+
+    monkeypatch.setattr(triage, "MAX_FILE_ACTIONS", 1)
+    original = fetcher.send_request
+
+    async def slow_submit(path, *args, **kwargs):
+        if path == triage.FILE_RETRIEVAL_PATH:
+            # Both calls are in flight before either reply is read.
+            await asyncio.sleep(0.05)
+        return await original(path, *args, **kwargs)
+
+    monkeypatch.setattr(fetcher, "send_request", slow_submit)
+    ctx = _ctx()
+    first, second = [PATHS[0]], [PATHS[1]]
+    for paths in (first, second):
+        assert (await _call(ctx, paths=paths))["rule"] == "approval_required"
+
+    results = await asyncio.gather(
+        _call(ctx, paths=first, approval=APPROVAL), _call(ctx, paths=second, approval=APPROVAL)
+    )
+
+    outcomes = sorted(result.get("rule") or "started" for result in results)
+    assert outcomes == ["action_capacity", "started"]
+    assert fetcher.paths().count(triage.FILE_RETRIEVAL_PATH) == 1
+    assert len(triage._actions) == 1 and triage._reserved_slots == 0

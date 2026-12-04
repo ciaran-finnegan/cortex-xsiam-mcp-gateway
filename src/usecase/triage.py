@@ -644,10 +644,14 @@ class _FileAction:
 
 _actions: OrderedDict[int, _FileAction] = OrderedDict()
 _daily_actions: dict[tuple[str, date], int] = {}
+# Submissions that passed the capacity check and are waiting for XSIAM's answer. Counted with the
+# active records, so concurrent submissions cannot all pass the check and overfill the store.
+_reserved_slots = 0
 
 
 def _capacity_refusal() -> str | None:
-    if len(_actions) < MAX_FILE_ACTIONS or any(record.completed for record in _actions.values()):
+    active = sum(1 for record in _actions.values() if not record.completed)
+    if active + _reserved_slots < MAX_FILE_ACTIONS:
         return None
     return (
         f"this gateway already holds {MAX_FILE_ACTIONS} file retrievals whose files have not been downloaded; "
@@ -664,9 +668,25 @@ def _remember(record: "_FileAction") -> None:
         _actions.pop(action_id, None)
 
 
+def _reserve_slot() -> str | None:
+    """Check capacity and hold a slot in one step, with no await in between. Returns refusal text, if any."""
+    global _reserved_slots
+    full = _capacity_refusal()
+    if full is None:
+        _reserved_slots += 1
+    return full
+
+
+def _release_slot() -> None:
+    global _reserved_slots
+    _reserved_slots = max(_reserved_slots - 1, 0)
+
+
 def reset_state() -> None:
+    global _reserved_slots
     _actions.clear()
     _daily_actions.clear()
+    _reserved_slots = 0
 
 
 def _today() -> date:
@@ -845,7 +865,7 @@ async def _start_action(attempt: _Attempt, *, endpoint_id: Any, paths: Any, reas
     capped = _daily_cap_refusal(owner)
     if capped is not None:
         await attempt.refuse("daily_cap", capped)
-    full = _capacity_refusal()
+    full = _reserve_slot()
     if full is not None:
         await attempt.refuse("action_capacity", full)
     day_key = (owner, _today())
@@ -858,22 +878,26 @@ async def _start_action(attempt: _Attempt, *, endpoint_id: Any, paths: Any, reas
         }
     }
     # From here the request may have reached XSIAM, so the outcome is reported, never raised.
+    # The slot is held until the reply is read; the record is stored with no await after its release.
     try:
-        response = await script_run._xsiam(fetcher, FILE_RETRIEVAL_PATH, payload)
-    except (PAPIAuthenticationError, PAPIClientRequestError) as e:
-        await _record_after_send(attempt, "rejected", error_type=type(e).__name__)
-        return {
-            "success": False,
-            "executed": False,
-            "error": f"XSIAM rejected the file retrieval ({script_run._failure(e)}). Nothing was started.",
-        }
-    except Exception as e:
-        return await _unknown(attempt, type(e).__name__)
-    reply = _reply(response)
-    try:
-        action = script_run._validate_action_id(reply.get("action_id"))
-    except ValueError:
-        return await _unknown(attempt, "UnusableReply")
+        try:
+            response = await script_run._xsiam(fetcher, FILE_RETRIEVAL_PATH, payload)
+        except (PAPIAuthenticationError, PAPIClientRequestError) as e:
+            await _record_after_send(attempt, "rejected", error_type=type(e).__name__)
+            return {
+                "success": False,
+                "executed": False,
+                "error": f"XSIAM rejected the file retrieval ({script_run._failure(e)}). Nothing was started.",
+            }
+        except Exception as e:
+            return await _unknown(attempt, type(e).__name__)
+        reply = _reply(response)
+        try:
+            action = script_run._validate_action_id(reply.get("action_id"))
+        except ValueError:
+            return await _unknown(attempt, "UnusableReply")
+    finally:
+        _release_slot()
     _remember(
         _FileAction(
             action_id=action,
