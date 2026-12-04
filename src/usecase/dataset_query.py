@@ -15,6 +15,7 @@ from usecase.xql_builder import (
     field_reference,
     format_xql_enum,
     format_xql_value,
+    string_cast_fields,
     validate_identifier,
 )
 
@@ -200,7 +201,8 @@ def build_dataset_xql(
 
     if len(plan.filters) > config.dataset_query_max_filters:
         raise ValueError(f"At most {config.dataset_query_max_filters} filters are allowed")
-    filter_clauses = [_query_filter_clause(item) for item in plan.filters]
+    cast_fields = string_cast_fields(dataset) if plan.filters else frozenset()
+    filter_clauses = [_query_filter_clause(item, cast_fields) for item in plan.filters]
     if filter_clauses:
         joiner = f" {plan.filter_logic} "
         query_parts.append("| filter " + joiner.join(f"({clause})" for clause in filter_clauses))
@@ -331,9 +333,14 @@ def _metric_clause(metric: QueryMetric) -> str:
     return f"{metric.function}({field}) as {alias}"
 
 
-def _query_filter_clause(query_filter: QueryFilter) -> str:
+def _query_filter_clause(query_filter: QueryFilter, cast_fields: frozenset[str] = frozenset()) -> str:
     if query_filter.value_type == "literal":
-        return build_filter_clause(query_filter.field, query_filter.operator, query_filter.value)
+        return build_filter_clause(
+            query_filter.field,
+            query_filter.operator,
+            query_filter.value,
+            as_string=query_filter.field in cast_fields,
+        )
     field = field_reference(query_filter.field, "filter field")
     if query_filter.value_type == "enum":
         if query_filter.operator in {"in", "not_in"}:

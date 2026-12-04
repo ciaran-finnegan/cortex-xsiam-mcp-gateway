@@ -4,6 +4,12 @@ This project follows a lightweight changelog format until stable releases begin.
 
 ## Unreleased
 
+- Fixed a typed `query_dataset` or `search_logs` call on `alerts` with a
+  `contains` or `regex` filter on `user_name` or `host_name` failing with "XQL
+  query failed". Those fields are not plain strings there (the same filter on
+  `to_string(...)` runs), so the builder now writes the filter on
+  `to_string(<field>)`, as it does for any field discovery recorded as an array or
+  object. More XSIAM type-error wordings now classify as `type_mismatch` (#95).
 - An HTTP 5xx reply to `start_xql_query`, or a dropped connection, is now
   retried once with a short backoff (`XQL_START_RETRY_ATTEMPTS`,
   `XQL_START_RETRY_BACKOFF_SECONDS`). A start that timed out is not retried. If

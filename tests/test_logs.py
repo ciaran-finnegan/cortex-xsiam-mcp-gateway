@@ -81,3 +81,14 @@ def test_reserved_word_list_holds_only_lowercase_identifiers():
 
     assert {"target", "limit", "sort", "filter", "fields", "tag", "top", "view", "table", "null"} <= XQL_RESERVED_WORDS
     assert all(word == word.lower() and SAFE_IDENTIFIER_RE.match(word) for word in XQL_RESERVED_WORDS)
+
+
+def test_build_structured_xql_converts_alerts_user_name_to_string_for_contains():
+    query = build_structured_xql(
+        "alerts",
+        filters=[{"field": "user_name", "operator": "contains", "value": "user-a"}],
+        fields=["alert_name", "user_name"],
+        limit=5,
+    )
+
+    assert query == 'dataset = alerts | filter to_string(user_name) contains "user-a" | fields alert_name, user_name | limit 5'

@@ -491,3 +491,58 @@ async def test_query_dataset_returns_a_reserved_word_field_under_its_bare_name(m
     assert seen["query"] == "dataset = identity_audit_raw | filter (`target` != null) | fields action, `target` | limit 1"
     assert response["success"] is True
     assert response["rows"] == [{"action": "REVOKE", "target": '{"name":"analyst.one"}'}]
+
+
+def test_alerts_user_and_host_contains_filters_convert_the_field_to_string():
+    # The shape of the failing call in issue #95, with synthetic values.
+    plan = DatasetQueryPlan(
+        dataset="alerts",
+        mode="aggregate",
+        filters=[
+            QueryFilter(field="user_name", operator="contains", value="user-a"),
+            QueryFilter(field="user_name", operator="contains", value="user-b"),
+            QueryFilter(field="host_name", operator="not_contains", value="host-a"),
+            QueryFilter(field="host_name", operator="regex", value="^wks-"),
+            QueryFilter(field="alert_name", operator="contains", value="Login"),
+            QueryFilter(field="user_name", operator="eq", value="user-c"),
+        ],
+        filter_logic="or",
+        group_by=["alert_name", "severity", "host_name", "user_name"],
+        metrics=[
+            QueryMetric(function="count", alias="n"),
+            QueryMetric(function="min", alias="first", field="_time"),
+            QueryMetric(function="max", alias="last", field="_time"),
+        ],
+        order_by=[QuerySort(field="first", direction="asc")],
+        timeframe=QueryTimeframe(relative_ms=604_800_000),
+        limit=80,
+    )
+
+    compiled = build_dataset_xql(plan)
+
+    assert compiled.xql.startswith(
+        'dataset = alerts | filter (to_string(user_name) contains "user-a") or (to_string(user_name) contains "user-b") '
+        'or (not (to_string(host_name) contains "host-a")) or (to_string(host_name) ~= "^wks-") '
+        'or (alert_name contains "Login") or (user_name = "user-c") '
+        "| comp count() as n, min(_time) as first, max(_time) as last by alert_name, severity, host_name, user_name "
+    )
+    # The same field names in another dataset are left alone.
+    other = build_dataset_xql(plan.model_copy(update={"dataset": "sample_auth_logs"}))
+    assert "to_string(" not in other.xql
+
+
+def test_fields_discovery_saw_as_arrays_convert_to_string_for_contains(monkeypatch):
+    from usecase import learned_store
+
+    monkeypatch.setattr(
+        learned_store,
+        "_safe_read",
+        lambda kind: [{"dataset": "sample_proxy", "fact": {"field": "categories", "type": "array"}}] if kind == "schema" else [],
+    )
+    plan = DatasetQueryPlan(
+        dataset="sample_proxy",
+        fields=["categories"],
+        filters=[QueryFilter(field="categories", operator="contains", value="news")],
+    )
+
+    assert '| filter (to_string(categories) contains "news")' in build_dataset_xql(plan).xql

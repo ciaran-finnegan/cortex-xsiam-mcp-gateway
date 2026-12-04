@@ -89,6 +89,16 @@ with `ENUM.<NAME>` are not flagged. Enum-backed fields come from:
 - an `enum_fields` list on an authored dataset catalogue entry, when the catalogue
   module is installed.
 
+### Array-valued fields in typed queries
+
+`contains`, `not_contains`, `regex` and `not_regex` fail in XSIAM on a field that
+holds an array. `query_dataset`, `search_logs` and the helpers compile those
+operators on `to_string(<field>)` for such a field, so the typed call runs. The
+fields come from a built-in list (`alerts.host_name`, `alerts.user_name`) and from
+fields that field discovery recorded as arrays or objects in the learned store.
+Converting a field that is already a string changes nothing. Equality, `in` and
+null operators are left as they are, and `group_by` is not converted.
+
 ### What it spends
 
 The caller's query never runs unless `probe` is true.

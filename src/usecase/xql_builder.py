@@ -59,9 +59,23 @@ def _format_xql_value(value) -> str:
     return '"' + str(value).replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
-def _build_filter_clause(field: str, operator: str, value) -> str:
+# Operators that compare text. XSIAM refuses them on a field that is not a plain string.
+STRING_MATCH_OPERATORS = frozenset({"contains", "not_contains", "regex", "not_regex"})
+
+# Fields that hold arrays rather than strings on XSIAM tenants, so contains and regex fail on them
+# unless the field is converted with to_string first. alerts.host_name and alerts.user_name were seen
+# failing a typed contains filter while the same filter on to_string(...) ran. Converting a field that
+# is already a string is harmless, so a wrong entry costs nothing.
+BUILTIN_STRING_CAST_FIELDS: dict[str, frozenset[str]] = {
+    "alerts": frozenset({"host_name", "user_name"}),
+}
+
+
+def _build_filter_clause(field: str, operator: str, value, *, as_string: bool = False) -> str:
     field = _field_reference(field, "filter field")
     operator = operator.lower()
+    if as_string and operator in STRING_MATCH_OPERATORS:
+        field = f"to_string({field})"
 
     if operator in {"eq", "=", "=="}:
         return f"{field} = {_format_xql_value(value)}"
@@ -91,9 +105,23 @@ def _build_filter_clause(field: str, operator: str, value) -> str:
     raise ValueError(f"Unsupported filter operator: {operator}")
 
 
-def build_filter_clause(field: str, operator: str, value=None) -> str:
-    """Build one validated XQL filter clause for structured query tools."""
-    return _build_filter_clause(field, operator, value)
+def build_filter_clause(field: str, operator: str, value=None, *, as_string: bool = False) -> str:
+    """Build one validated XQL filter clause for structured query tools.
+
+    ``as_string`` wraps the field in ``to_string()`` for contains and regex operators, for a field
+    that holds arrays or objects.
+    """
+    return _build_filter_clause(field, operator, value, as_string=as_string)
+
+
+def string_cast_fields(dataset: str) -> frozenset[str]:
+    """Fields of a dataset that contains and regex filters must convert with to_string first.
+
+    Built-in entries plus fields that field discovery has recorded as arrays or objects.
+    """
+    from usecase.learned_store import learned_non_string_fields
+
+    return BUILTIN_STRING_CAST_FIELDS.get(dataset.lower(), frozenset()) | learned_non_string_fields(dataset)
 
 
 def format_xql_value(value) -> str:
@@ -178,6 +206,7 @@ def build_structured_xql(
     dataset = _validate_identifier(dataset, "dataset")
     safe_limit = min(max(int(limit), 1), MAX_XQL_RESULT_LIMIT)
     query_parts = [f"dataset = {dataset}"]
+    cast_fields = string_cast_fields(dataset) if filters else frozenset()
 
     for filter_item in filters or []:
         query_parts.append(
@@ -186,6 +215,7 @@ def build_structured_xql(
                 filter_item["field"],
                 filter_item.get("operator", "eq"),
                 filter_item.get("value"),
+                as_string=filter_item["field"] in cast_fields,
             )
         )
 
