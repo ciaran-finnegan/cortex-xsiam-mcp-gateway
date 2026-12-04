@@ -964,19 +964,24 @@ async def test_concurrent_submissions_cannot_overfill_the_action_store(monkeypat
 
 
 @pytest.mark.asyncio
-async def test_a_submission_across_utc_midnight_counts_once_on_the_new_day(monkeypatch, fetcher):
+async def test_a_submission_across_utc_midnight_is_counted_on_one_day(monkeypatch, fetcher):
     from datetime import date
 
     ctx = _ctx()
     owner = script_run.owner_key(ctx.request_context.lifespan_context)
     old_day, new_day = date(2026, 1, 1), date(2026, 1, 2)
+    await _call(ctx)  # shown for approval, with the real clock
+    # Seeded after the first call, so its own pruning of other days cannot clear it.
+    triage._daily_actions.clear()
     triage._daily_actions[(owner, old_day)] = 9
-    await _call(ctx)
-    days = iter([old_day, old_day, new_day])
+    # The two cap checks and the increment's single date read see the old day; midnight passes on the next
+    # read. The old code read the date twice in the increment and wrote the old count + 1 under the new day.
+    days = iter([old_day, old_day, old_day, new_day])
     monkeypatch.setattr(triage, "_today", lambda: next(days, new_day))
 
     assert (await _call(ctx, approval=APPROVAL))["success"] is True
-    assert triage._daily_actions.get((owner, new_day)) == 1
+    assert triage._daily_actions.get((owner, old_day)) == 10
+    assert (owner, new_day) not in triage._daily_actions
 
 
 @pytest.mark.asyncio
