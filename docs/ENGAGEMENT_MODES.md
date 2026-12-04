@@ -88,7 +88,7 @@ skips listing gains nothing.
 | Tool | Purpose |
 | --- | --- |
 | `set_engagement(mode, source, case_id, iocs, internal, front_ends, servers, window, notes)` | Record mode, source, and scope for this session. Omitted scope fields are restored from an existing case; an explicit empty list clears one. |
-| `get_engagement()` | Current scope, `confirm_with_user`, the mode's policy, and this session's recorded spend against the mode budget. |
+| `get_engagement()` | Current scope, `confirm_with_user`, the mode's policy, this session's recorded spend and the case's spend against the mode budget. |
 | `record_fact(key, value, evidence_query_id, confidence)` | Record a finding. `evidence_query_id` must be a query this engagement ran. |
 | `get_engagement_log(case_id)` | Facts and the query log for a case, or for this session when `case_id` is omitted. |
 
@@ -169,15 +169,44 @@ recording failure is logged and ignored.
 The cost guard in `run_xql_query` makes spend decisions (see the cost guard
 section of `CONFIGURATION.md`). It reads the current mode's
 `approval_threshold_units` and `reserve_units`, the session spend, and the
-engagement's `servers` list for its host-filter alternative. `session_budget_units`
-is not enforced yet. This module supplies those inputs and makes none of the
-decisions:
+engagement's `servers` list for its host-filter alternative. It also enforces
+`session_budget_units`. Spent units are the larger of the session's and the
+case's recorded spend, plus the high estimates of the principal's queries still
+in flight. A query is refused (rule `budget`, not approvable) when the budget is
+used up or even its low estimate would exceed it. A query whose low estimate
+fits but whose high estimate would not needs approval, so a heavy or extreme
+query can still run with approval inside the budget and the reserve. The
+budget never replaces the reserve. With `ENGAGEMENT_STORE_DIR` set, spend is
+also recorded in the case file, so the budget follows the case across
+sessions. Case spend is read only from the caller's own case file, and
+gateway processes sharing the store serialise case updates with a lock file
+(`<case>.lock`) so no spend is lost.
+
+Every query that reached XSIAM records spend: `query_cost` when XSIAM reports
+it, else the measured drop in remaining quota, else (first query of a process,
+a timeout or a failure with no reply) the estimate's high, flagged
+`units_estimated`. If the session record or the case file cannot be read
+(corrupt, oversized, a symbolic link, owned by another principal, or the state
+store is down), queries are refused with rule `budget_unknown` until the
+record is repaired; the budget is never silently switched off. A `budget`
+refusal carries `budget_units`, `spent_units`, `inflight_units` and
+`budget_basis` (`budget_unknown` carries `budget_units` and `budget_basis`), and
+both are audited like the other cost guard rules.
+
+A new `case_id` starts with no case spend. The session's own spend still
+counts across case switches within the session, so switching case ids does not
+reset the budget there. A new MCP session with a new case id does start from
+zero; the tenant-wide reserve, the approval threshold and the per-principal
+daily approval cap remain the backstops for that.
+
+The engagement module supplies the guard's inputs and makes none of the decisions:
 
 | Hook | Returns |
 | --- | --- |
 | `usecase.engagement.get_mode_policy(mode=None)` | The `ModePolicy` for a mode, defaulting to the current tool call's mode. |
 | `usecase.engagement.current_mode()` | Mode of the current tool call. |
 | `usecase.engagement.get_session_spend(ctx, principal)` | Query count and recorded units for this session. |
+| `usecase.engagement.get_case_spend(ctx, principal)` | Units and query count recorded on the current case across sessions, or `None` without a case file. |
 | `MCPContext.mode`, `MCPContext.case_id` | Set on every principal returned by `resolve_mcp_context`. |
 
 `ModePolicy` fields: `default_window_ms`, `approval_threshold_units`,

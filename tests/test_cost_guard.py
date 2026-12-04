@@ -1189,11 +1189,15 @@ async def test_engagement_mode_policy_and_servers_are_used_when_installed(monkey
     async def get_session_spend(ctx, principal):
         return {"units": 2.5}
 
+    async def get_case_spend(ctx, principal):
+        return None
+
     engagement = SimpleNamespace(
         current_mode=lambda: "incident_response",
-        get_mode_policy=lambda: SimpleNamespace(approval_threshold_units=5.0, reserve_units=10.0),
+        get_mode_policy=lambda: SimpleNamespace(approval_threshold_units=5.0, reserve_units=10.0, session_budget_units=25.0),
         load_engagement=load_engagement,
         get_session_spend=get_session_spend,
+        get_case_spend=get_case_spend,
     )
     monkeypatch.setattr(cost_guard, "_engagement", lambda: engagement)
     ctx = _ctx()
@@ -1558,3 +1562,33 @@ async def test_cached_result_bypasses_refusal_rules(fetcher):
 
     assert cached["quota"]["cached"] is True
     assert cached["quota"]["remaining_units"] == 1.0
+
+
+# --- Approximate actual units and the seed-estimate start-up warning ---
+
+
+@pytest.mark.asyncio
+async def test_actual_units_are_marked_approximate_only_when_derived_from_the_quota_delta(fetcher):
+    ctx = _ctx()
+    _observe(100.0)
+    fetcher.fetcher = SequenceFetcher([_success(remaining_quota=99.5), _success(remaining_quota=99.0, query_cost=0.25)])
+    query = "dataset = acme_alerts | limit 5"
+    first = await xql_executor.run_xql_query(ctx, query, 5, timeframe=_days(1))
+    second = await xql_executor.run_xql_query(ctx, query + " ", 5, timeframe=_days(1))
+
+    assert first["quota"]["actual_units_source"] == "remaining_quota_delta"
+    assert first["quota"]["actual_units_approximate"] is True
+    assert second["quota"]["actual_units_source"] == "query_cost"
+    assert second["quota"]["actual_units_approximate"] is False
+
+
+def test_start_up_warns_when_estimates_are_seed_values(monkeypatch, caplog):
+    config = get_config()
+    monkeypatch.setattr(config, "tenant_pack_dir", "")
+    with caplog.at_level("WARNING"):
+        assert cost_guard.warn_if_estimates_are_seed_values() is True
+    assert "seed values" in caplog.text
+    monkeypatch.setattr(config, "tenant_pack_dir", "/srv/synthetic-pack")
+    assert cost_guard.warn_if_estimates_are_seed_values() is False
+    monkeypatch.setattr(config, "learning_enabled", False)
+    assert cost_guard.warn_if_estimates_are_seed_values() is True

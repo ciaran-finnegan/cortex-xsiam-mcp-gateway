@@ -137,6 +137,12 @@ async def set_engagement(
     }
     if first_steps:
         reply["first_steps"] = first_steps
+    try:
+        notice = await engagement_state.take_seed_estimate_notice(ctx, principal)
+    except (EngagementError, EngagementStoreError, ValueError):
+        notice = None
+    if notice:
+        reply["cost_estimates_notice"] = notice
     return reply
 
 
@@ -148,10 +154,12 @@ async def get_engagement(ctx: Context) -> dict[str, Any]:
     try:
         current = await engagement_state.load_engagement(ctx, principal)
         spend = await engagement_state.get_session_spend(ctx, principal)
+        case_spend = await engagement_state.get_case_spend(ctx, principal)
         policy = get_mode_policy(current.mode)
         store = engagement_state.get_engagement_store()
     except (EngagementError, EngagementStoreError, ValueError) as e:
         return {"success": False, "error": str(e)}
+    budget_spent = max(spend["units"], case_spend["units"] if case_spend else 0.0)
     return {
         "success": True,
         "engagement": _engagement_view(current),
@@ -160,8 +168,10 @@ async def get_engagement(ctx: Context) -> dict[str, Any]:
         "session_spend": {
             **spend,
             "budget_units": policy.session_budget_units,
-            "budget_remaining_units": round(max(policy.session_budget_units - spend["units"], 0.0), 6),
+            "budget_remaining_units": round(max(policy.session_budget_units - budget_spent, 0.0), 6),
         },
+        "case_spend": case_spend,
+        "budget_basis": "case" if case_spend and case_spend["units"] > spend["units"] else "session",
         "case_store": "enabled" if store is not None else "disabled",
         "tenant_quota": await _tenant_quota(ctx),
     }

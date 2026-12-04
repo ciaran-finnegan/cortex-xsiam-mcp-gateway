@@ -457,9 +457,14 @@ async def test_cost_from_query_cost_is_applied_and_quota_deltas_wait_for_recalib
     assert entry["fact"]["recent_units"] == [0.5]
     assert "host-a" not in pack_text(pack) + _journal_text(pack)
     assert learner.load_state(pack)["pending_recalibration"][0]["query_id"] == "q-2"
-    assert learned_store.lookup_cost("xdr_data", "le_1h", "selective") is None
+    # The seed cost class is part of the key, so the measurement only speaks for the same query shape.
+    shape = entry["fact"]["cost_class"]
+    assert learner.load_state(pack)["pending_recalibration"][0]["cost_class"] == shape
+    assert learned_store.lookup_cost("xdr_data", "le_1h", "selective", shape) is None
     monkeypatch.setattr(get_config(), "learning_cost_min_observations", 1)
-    assert learned_store.lookup_cost("xdr_data", "le_1h", "selective")["high_units"] == 0.5
+    assert learned_store.lookup_cost("xdr_data", "le_1h", "selective", shape)["high_units"] == 0.5
+    assert learned_store.lookup_cost("xdr_data", "le_1h", "selective") is None
+    assert learned_store.lookup_cost("xdr_data", "le_1h", "selective", "extreme" if shape != "extreme" else "light") is None
 
 
 @pytest.mark.asyncio

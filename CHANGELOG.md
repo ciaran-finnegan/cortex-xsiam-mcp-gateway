@@ -4,6 +4,29 @@ This project follows a lightweight changelog format until stable releases begin.
 
 ## Unreleased
 
+- The mode's `session_budget_units` is now enforced by the cost guard. Spent
+  units are the larger of session and case spend plus in-flight estimates. Rule
+  `budget` refuses (not approvable) when the budget is used up or the low
+  estimate would exceed it; a query whose high estimate would exceed it needs
+  approval, so extreme queries still run with approval inside budget and
+  reserve. An unreadable session record or case file refuses with rule
+  `budget_unknown` instead of switching the budget off. Every query that ran
+  records spend: `query_cost`, else the measured quota delta, else the
+  estimate's high flagged `units_estimated`. With `ENGAGEMENT_STORE_DIR` set,
+  spend is also kept in the principal-scoped case file under a cross-process
+  lock, so the budget follows a case across sessions; `get_engagement` returns
+  `case_spend` and `budget_basis` beside `session_spend` (#91).
+- Learned cost entries are now keyed on the query's seed cost class as well as
+  dataset, window and selectivity. A same-shape entry measured by the gateway
+  from at least 3 observations may lower an estimate below its seed band (never
+  below the measured high); dataset-wide entries still stop at the seed low
+  bound, and a heavy or extreme query that needed approval on its seed estimate
+  still does. `set_engagement` returns `cost_estimates_notice` once per session,
+  and start-up warns, when no tenant pack is configured and estimates are seed
+  values. `quota.actual_units_approximate` marks a quota-delta figure (#92).
+- Fixed `scripts/check_client_data.py --pre-push` failing with "got no refs on
+  stdin" when there is nothing new to push; CONTRIBUTING.md notes that branches
+  older than the hook need `dev` merged in before committing.
 - Added `get_case_details` and `get_alert_playbook_run` (read-only) and
   `retrieve_endpoint_files` (off by default, group-, mode- and approval-gated,
   results saved privately on the gateway host and described by size and

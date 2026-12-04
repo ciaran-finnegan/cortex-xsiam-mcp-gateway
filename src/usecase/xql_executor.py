@@ -83,6 +83,22 @@ async def run_xql_query(
     # Duration uses its own clock so it stays independent of the polling deadline.
     started = time.monotonic()
     try:
+        return await _run_admitted(ctx, query, safe_limit, ticket, poll_interval_seconds, started, tool)
+    finally:
+        # The query's estimate counts against the session budget until its spend is recorded.
+        cost_guard.release_budget_hold(ticket)
+
+
+async def _run_admitted(
+    ctx,
+    query: str,
+    safe_limit: int,
+    ticket: cost_guard.GuardTicket,
+    poll_interval_seconds: float,
+    started: float,
+    tool: str | None,
+) -> dict[str, Any]:
+    try:
         response = await _submit_and_poll(
             ctx,
             query,
@@ -98,6 +114,7 @@ async def run_xql_query(
             ticket.submitted = False
         cost_guard.abandon(ticket)
         if ticket.submitted and isinstance(e, Exception):
+            # The query may have run with no reply, so its estimate is recorded as spend.
             await record_query_telemetry(
                 ctx,
                 query=query,
@@ -105,6 +122,7 @@ async def run_xql_query(
                 response=None,
                 duration_ms=(time.monotonic() - started) * 1000,
                 error=e,
+                estimated_units=ticket.estimate.high_units,
             )
         if getattr(e, "xql_phase", None) in {"start", "poll"} and _is_upstream_fault(e):
             # One shape for every tool: a fixed message and a log reference, never the upstream text.
@@ -119,6 +137,7 @@ async def run_xql_query(
         timeframe=ticket.timeframe_api,
         response=response,
         duration_ms=duration_ms,
+        estimated_units=ticket.estimate.high_units,
     )
     await observe_xql_execution(
         ctx,

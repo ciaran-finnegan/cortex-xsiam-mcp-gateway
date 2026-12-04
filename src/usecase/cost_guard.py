@@ -65,12 +65,25 @@ logger = logging.getLogger(__name__)
 COST_CLASSES: tuple[str, ...] = ("light", "medium", "heavy", "extreme")
 DATASET_TIERS: tuple[str, ...] = ("light", "medium", "heavy")
 COST_GUARD_RULES: frozenset[str] = frozenset(
-    {"approval_required", "approval_declined", "approval_cap", "reserve", "long_running_slots"}
+    {
+        "approval_required",
+        "approval_declined",
+        "approval_cap",
+        "reserve",
+        "budget",
+        "budget_unknown",
+        "long_running_slots",
+    }
 )
 DAY_MS = 86_400_000
 MAX_APPROVAL_CHARS = 500
 MAX_HOST_FILTER_VALUES = 20
 NARROWER_WINDOWS_DAYS: tuple[int, ...] = (7, 1)
+# A learned cost may lower an estimate below its seed band only from at least this many gateway-measured
+# observations of the same query shape, or LEARNING_COST_MIN_OBSERVATIONS when that is higher.
+LEARNED_LOWERING_MIN_OBSERVATIONS = 3
+HEAVY_CLASSES = frozenset({"heavy", "extreme"})
+MIN_LEARNED_UNITS = 0.001
 
 # Score points. A query's class is the first threshold its score does not exceed. The points and
 # the default unit bands were fitted to measured compute units; docs/CONFIGURATION.md has the figures.
@@ -160,6 +173,7 @@ class GuardPolicy:
     approval_threshold_units: float
     reserve_units: float
     source: str
+    session_budget_units: float | None = None
 
 
 @lru_cache(maxsize=8)
@@ -247,6 +261,7 @@ def current_policy() -> GuardPolicy:
                 approval_threshold_units=float(policy.approval_threshold_units),
                 reserve_units=float(policy.reserve_units),
                 source="engagement_mode",
+                session_budget_units=float(policy.session_budget_units),
             )
         except Exception as e:
             logger.warning("Engagement mode policy unavailable; using cost guard settings: %s", type(e).__name__)
@@ -437,11 +452,17 @@ def estimate_xql(query: str, timeframe: Any) -> CostEstimate:
 def apply_learned_cost(estimate: CostEstimate, query: str, shape: QueryShape, window_ms: int) -> CostEstimate:
     """Replace the seed units with the learned cost table entry for this query, when one exists.
 
-    Learned units may raise the estimate without bound but lower it only to the seed band's low
-    bound, so a learned entry can never rate a query cheaper than its seed class allows. An entry
-    built only from the history backfill may raise the estimate but not lower it, because anyone
-    who can run XQL writes that history. The class, and with it the long-running-slot rule, stays
-    the seed class.
+    The guard first looks for an entry measured from queries of the same shape: the same
+    dataset, window bucket, selectivity and seed cost class. Only such an entry, measured by
+    the gateway (not the history backfill) from at least ``learned_lowering_min_observations()``
+    observations, may lower the estimate below the seed band, and never below its own measured
+    high. Otherwise the guard falls back to the entry keyed on dataset, bucket and selectivity
+    alone, which covers every query shape on the dataset: it may raise the estimate without
+    bound but lower it only to the seed band's low bound, so samples from cheap shapes cannot
+    pull a heavy query's estimate down. An entry built only from the history backfill may raise
+    the estimate but not lower it, because anyone who can run XQL writes that history. The
+    class, and with it the long-running-slot rule, stays the seed class, and ``seed_high_units``
+    is kept so a heavy or extreme query that needed approval on its seed estimate still does.
     """
     if len(shape.datasets) != 1:
         return estimate
@@ -452,15 +473,24 @@ def apply_learned_cost(estimate: CostEstimate, query: str, shape: QueryShape, wi
         if parsed.dataset is None:
             return estimate
         bucket = observers.window_bucket(max(window_ms, shape.config_window_ms or 0))
-        learned = learned_store.lookup_cost(parsed.dataset, bucket, observers.selectivity_class(parsed))
+        selectivity = observers.selectivity_class(parsed)
+        same_shape = learned_store.lookup_cost(parsed.dataset, bucket, selectivity, estimate.cost_class)
+        learned = same_shape or learned_store.lookup_cost(parsed.dataset, bucket, selectivity)
     except Exception:
         return estimate
     if learned is None:
         return estimate
-    high = max(float(learned["high_units"]), estimate.low_units)
-    if learned.get("source_class") == learned_store.BACKFILL_SOURCE_CLASS:
+    backfill = learned.get("source_class") == learned_store.BACKFILL_SOURCE_CLASS
+    below_seed = (
+        learned is same_shape
+        and not backfill
+        and int(learned.get("observations") or 0) >= learned_lowering_min_observations()
+    )
+    floor = MIN_LEARNED_UNITS if below_seed else estimate.low_units
+    high = max(float(learned["high_units"]), floor)
+    if backfill:
         high = max(high, estimate.high_units)
-    low = min(max(float(learned["median_units"]), estimate.low_units), high)
+    low = min(max(float(learned["median_units"]), floor), high)
     return replace(
         estimate,
         low_units=low,
@@ -470,8 +500,20 @@ def apply_learned_cost(estimate: CostEstimate, query: str, shape: QueryShape, wi
             "units_source": "learned",
             "learned_entry_id": learned["entry_id"],
             "learned_observations": learned["observations"],
+            "learned_scope": "query_shape" if learned is same_shape else "dataset",
+            "seed_low_units": estimate.low_units,
+            "seed_high_units": estimate.high_units,
         },
     )
+
+
+def learned_lowering_min_observations() -> int:
+    """Observations a same-shape entry needs before it may lower an estimate below its seed band.
+
+    lookup_cost already hides entries under LEARNING_COST_MIN_OBSERVATIONS; this keeps a floor of
+    LEARNED_LOWERING_MIN_OBSERVATIONS even when that setting is lowered.
+    """
+    return max(LEARNED_LOWERING_MIN_OBSERVATIONS, int(get_config().learning_cost_min_observations))
 
 
 def dataset_tier(dataset: str) -> tuple[str, str]:
@@ -778,10 +820,14 @@ class GuardTicket:
     submitted: bool = False
     credential_fingerprint: str | None = None
     fetch_fingerprint: str | None = None
+    # Token of this query's hold on the principal's session budget, released once its spend is recorded.
+    budget_hold: int | None = None
 
 
 _quota: dict[str, _QuotaObservation] = {}
 _inflight: dict[str, dict[int, float]] = {}
+# Estimated units of each principal's queries that have been allowed but whose spend is not recorded yet.
+_budget_holds: dict[str, dict[int, float]] = {}
 _slots: dict[int, float] = {}
 _approved_units: dict[tuple[str, date], float] = {}
 _spent_units: dict[tuple[str, date], float] = {}
@@ -795,6 +841,7 @@ def reset_state() -> None:
     """Forget every observation, reservation, approval, spend record and cached result. For tests and reloads."""
     _quota.clear()
     _inflight.clear()
+    _budget_holds.clear()
     _slots.clear()
     _approved_units.clear()
     _spent_units.clear()
@@ -937,21 +984,26 @@ async def prepare_query(
                 approvable=False,
             )
 
-    # Check the reserve before asking anyone to approve a query that could not run anyway.
+    # Check the reserve and the budget before asking anyone to approve a query that could not run anyway.
     await _check_reserve(context, await _remaining_units(ctx, ticket.quota_key))
+    budget_needs_approval = await _check_budget(context, await _read_budget_spend(context))
 
-    if estimate.high_units > policy.approval_threshold_units:
+    if _needs_threshold_approval(estimate, policy) or budget_needs_approval:
         await _require_approval(context, approval_text)
     elif approval_text is not None and _requested_timeout(timeout_seconds) > ticket.timeout_seconds:
         # An analyst approval also extends the timeout ceiling for a query that needs no cost approval.
         await _record_argument_approval(context, approval_text, units=0.0, reason="extended_timeout")
 
-    # The quota can move while a human decides. Recheck and reserve with no await in between,
-    # so concurrent queries cannot all pass the reserve on the same observation.
+    # The quota and the recorded spend can move while a human decides. Recheck both and reserve
+    # with no await in between, so concurrent queries cannot all pass on the same observation.
     remaining = await _remaining_units(ctx, ticket.quota_key)
+    spend = await _read_budget_spend(context)
     await _check_reserve(context, remaining)
+    await _check_budget(context, spend, final=True)
     ticket.reservation = next(_tokens)
     _inflight.setdefault(ticket.quota_key, {})[ticket.reservation] = estimate.high_units
+    ticket.budget_hold = ticket.reservation
+    _budget_holds.setdefault(ticket.principal_key, {})[ticket.budget_hold] = estimate.high_units
     if ticket.approved:
         ticket.timeout_seconds = cap_timeout(timeout_seconds, approved=True)
     return ticket
@@ -962,6 +1014,30 @@ def release(ticket: GuardTicket) -> None:
     if ticket.reservation is not None:
         _inflight.get(ticket.quota_key, {}).pop(ticket.reservation, None)
         ticket.reservation = None
+
+
+def release_budget_hold(ticket: GuardTicket) -> None:
+    """Drop a query's hold on its principal's budget. Call once its spend has been recorded, or it ran nothing."""
+    if ticket.budget_hold is not None:
+        holds = _budget_holds.get(ticket.principal_key, {})
+        holds.pop(ticket.budget_hold, None)
+        if not holds:
+            _budget_holds.pop(ticket.principal_key, None)
+        ticket.budget_hold = None
+
+
+def _needs_threshold_approval(estimate: CostEstimate, policy: GuardPolicy) -> bool:
+    """True when the estimate is above the approval threshold.
+
+    A heavy or extreme query whose seed estimate is above the threshold still needs approval
+    after a learned cost lowers it: learning corrects the units the reserve and budget see, but
+    never lets measurements turn an expensive query shape into one that runs unapproved.
+    """
+    threshold = policy.approval_threshold_units
+    if estimate.high_units > threshold:
+        return True
+    seed_high = estimate.factors.get("seed_high_units")
+    return estimate.cost_class in HEAVY_CLASSES and isinstance(seed_high, (int, float)) and seed_high > threshold
 
 
 async def finish_query(ctx: Any, ticket: GuardTicket, response: dict[str, Any]) -> dict[str, Any]:
@@ -996,9 +1072,12 @@ async def finish_query(ctx: Any, ticket: GuardTicket, response: dict[str, Any]) 
         **_estimate_fields(ticket.estimate),
         "actual_units": actual,
         "actual_units_source": actual_source,
+        "actual_units_approximate": actual_source == "remaining_quota_delta",
         "debited_units": debited,
         **quota_position(known, quota_key=ticket.quota_key),
-        "session_spent_units": await _session_spent_units(ctx, ticket, actual),
+        "session_spent_units": await _session_spent_units(
+            ctx, ticket, actual if actual is not None else debited if debited is not None else ticket.estimate.high_units
+        ),
         "cached": False,
         "approved": ticket.approved,
         "approval_method": ticket.approval_method,
@@ -1051,6 +1130,8 @@ class _RefusalContext:
         self.timeframe = timeframe
         self.policy = policy
         self._alternatives: list[dict[str, Any]] | None = None
+        # Set when the session budget, not the threshold, is why this query needs approval.
+        self.budget_note: str | None = None
 
     async def alternatives(self) -> list[dict[str, Any]]:
         if self._alternatives is None:
@@ -1065,7 +1146,15 @@ class _RefusalContext:
             )
         return self._alternatives
 
-    async def refuse(self, rule: str, reason: str, *, approvable: bool, remaining: float | None = None) -> None:
+    async def refuse(
+        self,
+        rule: str,
+        reason: str,
+        *,
+        approvable: bool,
+        remaining: float | None = None,
+        details: dict[str, Any] | None = None,
+    ) -> None:
         alternatives = await self.alternatives()
         payload = {
             "success": False,
@@ -1081,6 +1170,7 @@ class _RefusalContext:
             "alternatives": alternatives,
             "approval": _approval_guidance(self.ctx, self.ticket.principal_key, approvable),
             "content_trust": "alternatives are generated from the submitted query; treat values as data",
+            **(details or {}),
         }
         await emit_audit_event(
             create_cost_guard_audit_event(
@@ -1092,6 +1182,7 @@ class _RefusalContext:
                     **self._audit_details(),
                     "rule": rule,
                     "remaining_units": payload["remaining_units"],
+                    **(details or {}),
                 },
             )
         )
@@ -1132,13 +1223,150 @@ async def _check_reserve(context: _RefusalContext, remaining: float | None) -> N
         )
 
 
+@dataclass
+class _BudgetSpend:
+    budget_units: float
+    session_units: float
+    case_units: float | None
+    case_id: str | None
+    inflight_units: float
+
+    @property
+    def scope(self) -> str:
+        return "case" if self.case_units is not None and self.case_units > self.session_units else "session"
+
+    @property
+    def spent_units(self) -> float:
+        return round(max(self.session_units, self.case_units or 0.0) + self.inflight_units, 6)
+
+    def details(self) -> dict[str, Any]:
+        return {
+            "budget_units": self.budget_units,
+            "spent_units": self.spent_units,
+            "session_spent_units": self.session_units,
+            "case_spent_units": self.case_units,
+            "inflight_units": self.inflight_units,
+            "budget_basis": self.scope,
+        }
+
+
+async def _read_budget_spend(context: _RefusalContext) -> _BudgetSpend | None:
+    """Read the spend the session budget is checked against, or None when no budget applies.
+
+    The session's recorded spend and, with a case store, the case's recorded spend are read
+    separately; the larger applies, plus the estimates of this principal's queries still in
+    flight. A spend record that cannot be read refuses the query (rule ``budget_unknown``): the
+    budget is never silently switched off.
+    """
+    budget = context.policy.session_budget_units
+    engagement = _engagement()
+    if budget is None or engagement is None or context.ctx is None:
+        return None
+    principal = context.ticket.principal
+    try:
+        session = await engagement.get_session_spend(context.ctx, principal)
+        session_units = _spend_units(session.get("units", 0.0))
+    except Exception as e:
+        await _refuse_budget_unknown(context, "session", e)
+    try:
+        case = await engagement.get_case_spend(context.ctx, principal)
+        case_units = _spend_units(case["units"]) if case else None
+    except Exception as e:
+        await _refuse_budget_unknown(context, "case", e)
+    return _BudgetSpend(
+        budget_units=float(budget),
+        session_units=session_units,
+        case_units=case_units,
+        case_id=case.get("case_id") if case else None,
+        inflight_units=round(sum(_budget_holds.get(context.ticket.principal_key, {}).values()), 6),
+    )
+
+
+def _spend_units(value: Any) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+        raise ValueError("recorded spend is not a non-negative number")
+    return round(float(value), 6)
+
+
+async def _refuse_budget_unknown(context: _RefusalContext, scope: str, error: Exception) -> None:
+    logger.warning("Session budget spend for the %s is unreadable: %s", scope, type(error).__name__)
+    if scope == "case":
+        fix = (
+            "the case file for this case under ENGAGEMENT_STORE_DIR is unreadable, too large, a symbolic link or "
+            "owned by another principal. Ask the operator to repair or move that file (and its .lock file) aside, or "
+            "fix ENGAGEMENT_STORE_DIR, then retry"
+        )
+    else:
+        fix = "this session's engagement record is unreadable. Start a new MCP session and set the engagement again"
+    await context.refuse(
+        "budget_unknown",
+        f"the spend recorded on this {scope} could not be read ({type(error).__name__}), so the "
+        f"{context.policy.mode} mode's session budget cannot be checked; {fix}",
+        approvable=False,
+        details={"budget_units": context.policy.session_budget_units, "budget_basis": scope},
+    )
+
+
+async def _check_budget(context: _RefusalContext, spend: _BudgetSpend | None, *, final: bool = False) -> bool:
+    """Apply the mode's session budget. Returns True when the query may run only with approval.
+
+    Recorded spend plus in-flight estimates is ``spent``. A query whose low estimate would take
+    ``spent`` past the budget, or that arrives with the budget used up, is refused (rule
+    ``budget``) and approval cannot override that. A query whose low estimate fits but whose high
+    estimate would not needs approval, so an extreme query can still run with approval inside the
+    budget and the reserve. The reserve is checked separately and is never replaced by the budget.
+    With ``final`` (the recheck just before reserving), a query that now needs approval it was
+    not given is refused instead.
+    """
+    if spend is None:
+        return False
+    estimate = context.ticket.estimate
+    budget, spent = spend.budget_units, spend.spent_units
+    where = (
+        f"the {context.policy.mode} mode's session budget is {budget:g} units and {spent:g} are recorded on this "
+        f"{spend.scope} or held by queries still running"
+    )
+    if spent >= budget or spent + estimate.low_units > budget:
+        await context.refuse(
+            "budget",
+            f"{where}; even the low estimate of {estimate.low_units:g} units would exceed it. Approval cannot "
+            "override the budget; use a narrower or lighter query, or ask the operator to change the mode's budget",
+            approvable=False,
+            details=spend.details(),
+        )
+    if spent + estimate.high_units <= budget:
+        return False
+    note = f"{where}; the high estimate of {estimate.high_units:g} units could exceed it"
+    if final and not context.ticket.approved:
+        await context.refuse(
+            "budget",
+            f"{note}. Ask the analyst to approve the query, or use a narrower or lighter query",
+            approvable=True,
+            details=spend.details(),
+        )
+    context.budget_note = note
+    return True
+
+
 async def _require_approval(context: _RefusalContext, approval_text: str | None) -> None:
     estimate = context.ticket.estimate
     threshold = context.policy.approval_threshold_units
-    reason = (
-        f"the {estimate.cost_class} estimate of {estimate.low_units:g} to {estimate.high_units:g} units exceeds the "
-        f"{threshold:g}-unit approval threshold for {context.policy.mode} mode"
-    )
+    if estimate.high_units > threshold:
+        reason = (
+            f"the {estimate.cost_class} estimate of {estimate.low_units:g} to {estimate.high_units:g} units exceeds the "
+            f"{threshold:g}-unit approval threshold for {context.policy.mode} mode"
+        )
+    elif _needs_threshold_approval(estimate, context.policy):
+        reason = (
+            f"the {estimate.cost_class} query's seed estimate of up to {estimate.factors['seed_high_units']:g} units "
+            f"exceeds the {threshold:g}-unit approval threshold for {context.policy.mode} mode, and a learned cost "
+            "does not remove the need for approval"
+        )
+    else:
+        reason = None
+    if context.budget_note:
+        reason = f"{reason}, and {context.budget_note}" if reason else context.budget_note
+    reason = reason or "the query needs approval"
     if _client_supports_elicitation(context.ctx):
         outcome = await _elicit(context)
         await emit_audit_event(
@@ -1174,7 +1402,12 @@ async def _require_approval(context: _RefusalContext, approval_text: str | None)
     elif approval_text is None:
         await context.refuse("approval_required", reason, approvable=True)
 
-    await _record_argument_approval(context, approval_text, units=estimate.high_units, reason="estimate_above_threshold")
+    await _record_argument_approval(
+        context,
+        approval_text,
+        units=estimate.high_units,
+        reason="estimate_above_threshold" if _needs_threshold_approval(estimate, context.policy) else "session_budget",
+    )
 
 
 async def _record_argument_approval(context: _RefusalContext, approval_text: str, *, units: float, reason: str) -> None:
@@ -1277,6 +1510,7 @@ async def _elicitation_message(context: _RefusalContext) -> str:
         f"partition filter: {'yes' if factors.get('partition_scoped') else 'no'}.",
         f"Remaining today: {'unknown' if remaining is None else f'{remaining:g}'} units; reserve "
         f"{context.policy.reserve_units:g} units.",
+        *([f"Session budget: {context.budget_note}."] if context.budget_note else []),
         "Cheaper options:",
     ]
     for alternative in (await context.alternatives())[:6]:
@@ -1565,6 +1799,18 @@ def warn_if_daily_quota_unset() -> bool:
     logger.warning(
         "COST_GUARD_DAILY_QUOTA_UNITS is not set. On a tenant whose get_quota reply has no remaining_quota, "
         "heavy queries are refused until a light query reports the remaining quota."
+    )
+    return True
+
+
+def warn_if_estimates_are_seed_values() -> bool:
+    """Log at start-up when no tenant pack is configured, so every estimate is a seed value."""
+    config = get_config()
+    if not config.cost_guard_enabled or (config.tenant_pack_dir.strip() and config.learning_enabled):
+        return False
+    logger.warning(
+        "TENANT_PACK_DIR is not set or learning is off: query cost estimates are seed values and are not "
+        "corrected from measured cost. Seed bands for aggregate queries can run several times above real cost."
     )
     return True
 

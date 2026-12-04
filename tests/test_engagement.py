@@ -13,7 +13,7 @@ from entities.MCPContext import MCPContext
 from pkg.util import MAIN_DIR
 from service.cortex_mcp import audit_middleware
 from service.cortex_mcp.server import SERVER_INSTRUCTIONS, create_mcp_server
-from usecase import engagement, xql_executor
+from usecase import cost_guard, engagement, xql_executor
 from usecase.builtin_components.datasets import DatasetsModule
 from usecase.builtin_components.engagement import EngagementModule
 from usecase.builtin_components.issues import IssuesModule
@@ -462,13 +462,15 @@ async def test_query_telemetry_uses_quota_delta_without_query_cost_and_records_f
         log = _payload(await client.call_tool("get_engagement_log", {}))
 
     first, second = log["queries"]
-    assert first["units"] is None
+    # No query_cost and no earlier quota reading: the estimate's high is recorded, flagged, never zero.
+    assert first["units"] > 0 and first["units_estimated"] is True and first["units_source"] == "estimate"
     assert first["remaining_quota"] == 40.0
-    assert second["remaining_quota_delta"] == 1.5
-    assert second["units"] == 1.5
+    assert second["units"] == 1.5 and second["units_estimated"] is False
+    assert second["units_source"] == "remaining_quota_delta"
     assert second["window"] == {"from_ms": 1_700_000_000_000, "to_ms": 1_700_003_600_000}
-    assert log["spend"]["units"] == 1.5
-    assert log["spend"]["queries_without_units"] == 1
+    assert log["spend"]["units"] == round(first["units"] + 1.5, 6)
+    assert log["spend"]["queries_without_units"] == 0
+    assert log["spend"]["queries_estimated"] == 1
 
 
 @pytest.mark.asyncio
@@ -496,17 +498,48 @@ async def test_telemetry_failure_never_breaks_a_query(monkeypatch):
     async def fake_get_fetcher(ctx):
         return QueryFetcher()
 
-    async def broken_get_state(key):
+    async def broken_set_state(key, value):
         raise OSError("state store down")
 
     monkeypatch.setattr(get_config(), "identity_auth_mode", "none")
     monkeypatch.setattr(xql_executor, "get_fetcher", fake_get_fetcher)
     ctx = fake_context()
-    monkeypatch.setattr(ctx, "get_state", broken_get_state)
+    monkeypatch.setattr(ctx, "set_state", broken_set_state)
     response = await xql_executor.run_xql_query(
         ctx, "dataset = host_inventory | limit 1", 1, timeframe=API_WINDOW, poll_interval_seconds=0
     )
     assert response["query_id"] == "synthetic-query-1"
+
+
+@pytest.mark.asyncio
+async def test_an_unreadable_session_record_refuses_queries_instead_of_disabling_the_budget(monkeypatch):
+    fetcher = QueryFetcher()
+
+    async def fake_get_fetcher(ctx):
+        return fetcher
+
+    async def broken_get_state(key):
+        raise OSError("state store down")
+
+    events = []
+
+    async def capture(event):
+        events.append(event)
+
+    monkeypatch.setattr(get_config(), "identity_auth_mode", "none")
+    monkeypatch.setattr(xql_executor, "get_fetcher", fake_get_fetcher)
+    monkeypatch.setattr(cost_guard, "emit_audit_event", capture)
+    ctx = fake_context()
+    monkeypatch.setattr(ctx, "get_state", broken_get_state)
+    with pytest.raises(cost_guard.CostGuardRefusal) as refused:
+        await xql_executor.run_xql_query(ctx, "dataset = host_inventory | limit 1", 1, timeframe=API_WINDOW)
+
+    payload = refused.value.payload
+    assert payload["rule"] == "budget_unknown" and payload["executed"] is False
+    assert "budget_unknown" in cost_guard.COST_GUARD_RULES
+    assert "new MCP session" in payload["message"]
+    assert fetcher.started == 0
+    assert [event["cost_guard"]["rule"] for event in events] == ["budget_unknown"]
 
 
 # --- (3) mode and case on MCPContext, audit, cursors, list filtering ---
@@ -896,3 +929,309 @@ async def test_server_instructions_and_mode_specific_guidance(gateway):
     assert hunt["engagement"]["default_result_shape"] == "aggregate"
     assert any("Aggregate first" in step for step in hunt["engagement"]["workflow"])
     assert hunt["workflow"] == unset["workflow"]
+
+
+# --- Session budget enforcement and case spend ---
+
+
+def _budget_policy(monkeypatch, units):
+    monkeypatch.setattr(
+        get_config(), "engagement_mode_policy", json.dumps({"operations": {"session_budget_units": units}})
+    )
+
+
+def _capture_guard_events(monkeypatch):
+    events = []
+
+    async def capture(event):
+        events.append(event)
+
+    monkeypatch.setattr(cost_guard, "emit_audit_event", capture)
+    return events
+
+
+BUDGET_QUERY = {"dataset": "host_inventory", "fields": ["host_name"], "timeframe": WINDOW}
+
+
+@pytest.mark.asyncio
+async def test_an_exhausted_session_budget_refuses_with_the_cost_guard_shape_and_cannot_be_approved(gateway, monkeypatch):
+    _budget_policy(monkeypatch, 0.5)
+    guard_events = _capture_guard_events(monkeypatch)
+    server = gateway(fetcher=QueryFetcher(query_cost=0.5))
+    async with Client(server) as client:
+        await client.call_tool("set_engagement", {"mode": "operations"})
+        first = _payload(await client.call_tool("query_dataset", BUDGET_QUERY))
+        second = _payload(
+            await client.call_tool("query_dataset", {**BUDGET_QUERY, "fields": ["host_name", "os"], "approval": "yes, approved"})
+        )
+        state = _payload(await client.call_tool("get_engagement", {}))
+
+    assert first["success"] is True and first["quota"]["actual_units"] == 0.5
+    assert second["error"] == "cost_guard" and second["rule"] == "budget"
+    assert second["executed"] is False and second["approval"]["accepted"] is False
+    assert "session budget" in second["message"]
+    assert (second["budget_units"], second["spent_units"], second["budget_basis"]) == (0.5, 0.5, "session")
+    assert "budget" in cost_guard.COST_GUARD_RULES
+    assert state["session_spend"]["units"] == 0.5
+    assert state["session_spend"]["budget_remaining_units"] == 0.0
+    (refusal,) = [event["cost_guard"] for event in guard_events if event["cost_guard"].get("rule")]
+    assert refusal["rule"] == "budget" and refusal["budget_units"] == 0.5 and refusal["spent_units"] == 0.5
+
+
+@pytest.mark.asyncio
+async def test_a_query_whose_high_estimate_would_pass_the_budget_needs_approval_and_runs_with_it(gateway, monkeypatch):
+    _budget_policy(monkeypatch, 0.5)
+    server = gateway(fetcher=QueryFetcher(query_cost=0.4))
+    async with Client(server) as client:
+        await client.call_tool("set_engagement", {"mode": "operations"})
+        assert _payload(await client.call_tool("query_dataset", BUDGET_QUERY))["success"] is True
+        unapproved = _payload(await client.call_tool("query_dataset", {**BUDGET_QUERY, "fields": ["os"]}))
+        approved = _payload(
+            await client.call_tool("query_dataset", {**BUDGET_QUERY, "fields": ["os"], "approval": "yes, run it"})
+        )
+
+    # Light estimate 0.001 to 0.5 units: the low fits in the 0.1 left, the high does not.
+    assert unapproved["rule"] == "approval_required" and unapproved["approval"]["accepted"] is True
+    assert "session budget" in unapproved["message"]
+    assert approved["success"] is True and approved["quota"]["approved"] is True
+
+
+@pytest.mark.asyncio
+async def test_case_spend_follows_the_case_across_sessions(gateway, monkeypatch, tmp_path):
+    monkeypatch.setattr(get_config(), "engagement_store_dir", str(tmp_path / "cases"))
+    _budget_policy(monkeypatch, 0.5)
+    server = gateway(fetcher=QueryFetcher(query_cost=0.5))
+    async with Client(server) as client:
+        await client.call_tool("set_engagement", {"mode": "operations", "case_id": "BUD-1"})
+        assert _payload(await client.call_tool("query_dataset", BUDGET_QUERY))["success"] is True
+    async with Client(server) as client:
+        await client.call_tool("set_engagement", {"mode": "operations", "case_id": "BUD-1"})
+        state = _payload(await client.call_tool("get_engagement", {}))
+        refused = _payload(await client.call_tool("query_dataset", {**BUDGET_QUERY, "fields": ["host_name", "os"]}))
+    async with Client(server) as client:
+        await client.call_tool("set_engagement", {"mode": "operations", "case_id": "BUD-2"})
+        other_case = _payload(await client.call_tool("query_dataset", {**BUDGET_QUERY, "fields": ["os"]}))
+
+    assert state["session_spend"]["units"] == 0.0
+    assert state["case_spend"] == {"case_id": "BUD-1", "units": 0.5, "query_count": 1}
+    assert state["session_spend"]["budget_remaining_units"] == 0.0
+    assert state["budget_basis"] == "case"
+    assert refused["error"] == "cost_guard" and refused["rule"] == "budget"
+    assert refused["budget_basis"] == "case" and "case" in refused["message"]
+    assert other_case["success"] is True
+
+
+@pytest.mark.asyncio
+async def test_one_query_sessions_without_query_cost_fill_the_case_budget(gateway, monkeypatch, tmp_path):
+    # The #91 pattern on a tenant that reports no query_cost: each stdio process runs one query.
+    monkeypatch.setattr(get_config(), "engagement_store_dir", str(tmp_path / "cases"))
+    _budget_policy(monkeypatch, 2.0)
+    server = gateway(fetcher=QueryFetcher(remaining=(40.0, 39.0, 38.0, 37.0, 36.0, 35.0)))
+    results = []
+    for index in range(6):
+        async with Client(server) as client:
+            await client.call_tool("set_engagement", {"mode": "operations", "case_id": "BUD-9"})
+            results.append(_payload(await client.call_tool("query_dataset", {**BUDGET_QUERY, "fields": [f"f{index}"]})))
+            state = _payload(await client.call_tool("get_engagement", {}))
+
+    ran = [result for result in results if result.get("success")]
+    refused = [result for result in results if result.get("error") == "cost_guard"]
+    assert ran and refused and refused[0]["rule"] == "budget"
+    assert all(result["rule"] == "budget" for result in refused)
+    # The first session has no earlier quota reading, so it records the estimate's high (0.5);
+    # later sessions record the measured 1.0-unit quota delta. Nothing records zero.
+    assert state["case_spend"]["units"] >= 2.0
+    assert state["case_spend"]["query_count"] == len(ran)
+
+
+@pytest.mark.asyncio
+async def test_session_spend_still_counts_after_switching_to_a_new_case(gateway, monkeypatch, tmp_path):
+    monkeypatch.setattr(get_config(), "engagement_store_dir", str(tmp_path / "cases"))
+    _budget_policy(monkeypatch, 0.5)
+    server = gateway(fetcher=QueryFetcher(query_cost=0.5))
+    async with Client(server) as client:
+        await client.call_tool("set_engagement", {"mode": "operations", "case_id": "BUD-4"})
+        assert _payload(await client.call_tool("query_dataset", BUDGET_QUERY))["success"] is True
+        await client.call_tool("set_engagement", {"mode": "operations", "case_id": "BUD-5"})
+        refused = _payload(await client.call_tool("query_dataset", {**BUDGET_QUERY, "fields": ["os"]}))
+
+    assert refused["rule"] == "budget" and refused["budget_basis"] == "session"
+    assert refused["case_spent_units"] == 0.0 and refused["session_spent_units"] == 0.5
+
+
+@pytest.mark.asyncio
+async def test_a_corrupt_case_file_refuses_queries_with_budget_unknown(gateway, monkeypatch, tmp_path):
+    root = tmp_path / "cases"
+    monkeypatch.setattr(get_config(), "engagement_store_dir", str(root))
+    guard_events = _capture_guard_events(monkeypatch)
+    fetcher = QueryFetcher(query_cost=0.1)
+    server = gateway(fetcher=fetcher)
+    async with Client(server) as client:
+        await client.call_tool("set_engagement", {"mode": "operations", "case_id": "BUD-6"})
+        assert _payload(await client.call_tool("query_dataset", BUDGET_QUERY))["success"] is True
+        (case_file,) = root.glob("*/BUD-6.json")
+        case_file.write_text("{", encoding="utf-8")
+        refused = _payload(await client.call_tool("query_dataset", {**BUDGET_QUERY, "fields": ["os"]}))
+
+    assert refused["error"] == "cost_guard" and refused["rule"] == "budget_unknown"
+    assert refused["executed"] is False and refused["approval"]["accepted"] is False
+    assert "ENGAGEMENT_STORE_DIR" in refused["message"] and refused["budget_basis"] == "case"
+    assert fetcher.started == 1
+    assert [event["cost_guard"]["rule"] for event in guard_events if event["cost_guard"].get("rule")] == ["budget_unknown"]
+
+
+@pytest.mark.asyncio
+async def test_in_flight_queries_count_against_the_budget_until_their_spend_is_recorded(monkeypatch):
+    monkeypatch.setattr(get_config(), "identity_auth_mode", "none")
+    _budget_policy(monkeypatch, 0.5)
+    ctx = fake_context()
+
+    async def prepare(query):
+        return await cost_guard.prepare_query(ctx, query, timeframe=API_WINDOW, result_limit=1, timeout_seconds=30)
+
+    first = await prepare("dataset = host_inventory | fields host_name | limit 1")
+    with pytest.raises(cost_guard.CostGuardRefusal) as refused:
+        await prepare("dataset = host_inventory | fields os | limit 1")
+    payload = refused.value.payload
+    assert payload["rule"] == "budget" and payload["inflight_units"] == 0.5 and payload["spent_units"] == 0.5
+
+    cost_guard.release(first)
+    cost_guard.release_budget_hold(first)
+    second = await prepare("dataset = host_inventory | fields os | limit 1")
+    assert second.budget_hold is not None
+
+
+EXTREME_QUERY = (
+    'dataset = xdr_data | filter action_process_image_name = "a" '
+    "| comp count() by agent_hostname, action_remote_ip, actor_process_image_name"
+)
+THIRTY_DAYS = {"relativeTime": 30 * 86_400_000}
+
+
+@pytest.mark.asyncio
+async def test_an_extreme_query_still_runs_with_approval_inside_the_budget_and_reserve(monkeypatch):
+    monkeypatch.setattr(get_config(), "identity_auth_mode", "none")
+    monkeypatch.setattr(cost_guard, "_catalogue_volume", lambda dataset: None)
+    monkeypatch.setattr(cost_guard, "_catalogue_domain", lambda dataset: None)
+    monkeypatch.setattr(get_config(), "cost_guard_approval_daily_cap_units", 100.0)
+    cost_guard.observe_remaining_quota(cost_guard.tenant_quota_key(), 100.0)
+    ctx = fake_context()
+
+    async def prepare(approval=None):
+        return await cost_guard.prepare_query(
+            ctx, EXTREME_QUERY, timeframe=THIRTY_DAYS, result_limit=5, timeout_seconds=30, approval=approval
+        )
+
+    # Default operations budget (5 units) and the extreme band (5 to 32 units): the low fits.
+    with pytest.raises(cost_guard.CostGuardRefusal) as unapproved:
+        await prepare()
+    assert unapproved.value.payload["rule"] == "approval_required"
+    assert unapproved.value.payload["estimate"]["class"] == "extreme"
+    ticket = await prepare("analyst approved the extreme query")
+    assert ticket.approved is True and ticket.estimate.high_units > 5.0
+    cost_guard.release(ticket)
+    cost_guard.release_budget_hold(ticket)
+
+    _budget_policy(monkeypatch, 4.0)
+    with pytest.raises(cost_guard.CostGuardRefusal) as over_budget:
+        await prepare("analyst approved the extreme query")
+    assert over_budget.value.payload["rule"] == "budget"
+    assert over_budget.value.payload["approval"]["accepted"] is False
+
+
+def test_spend_falls_back_to_the_debited_estimate_for_a_timed_out_query():
+    entry = {"units": None, "remaining_quota_delta": None}
+    engagement._settle_units(entry, {"quota": {"actual_units": None, "debited_units": 3.5}}, 9.0)
+    assert (entry["units"], entry["units_source"], entry["units_estimated"]) == (3.5, "estimate", True)
+
+    entry = {"units": None, "remaining_quota_delta": None}
+    engagement._settle_units(entry, {}, 9.0)
+    assert (entry["units"], entry["units_estimated"]) == (9.0, True)
+
+    entry = {"units": None, "remaining_quota_delta": None}
+    engagement._settle_units(entry, {"quota": {"actual_units": 1.25, "actual_units_source": "remaining_quota_delta"}}, 9.0)
+    assert (entry["units"], entry["units_source"], entry["units_estimated"]) == (1.25, "remaining_quota_delta", False)
+
+    entry = {"units": 0.2, "remaining_quota_delta": None}
+    engagement._settle_units(entry, {}, 9.0)
+    assert (entry["units"], entry["units_source"], entry["units_estimated"]) == (0.2, "query_cost", False)
+
+
+_CASE_WRITER = """
+import sys
+from pathlib import Path
+from entities.MCPContext import MCPContext
+from usecase import engagement
+
+store = engagement.CaseStore(Path(sys.argv[1]))
+owner = MCPContext(auth_headers={}, principal_id="analyst-a@example.test", groups=("Security",))
+Path(sys.argv[3]).touch()
+while not Path(sys.argv[4]).exists():
+    pass
+for _ in range(int(sys.argv[2])):
+    store.update(owner, "BUD-7", lambda case: engagement._record_case_query(case, {"units": 0.01}))
+"""
+
+
+def test_two_processes_updating_one_case_lose_no_spend(tmp_path):
+    import subprocess
+    import sys
+
+    root, updates = tmp_path / "cases", 150
+    env = {**os.environ, "PYTHONPATH": str(MAIN_DIR / "src")}
+    go = tmp_path / "go"
+    writers = [
+        subprocess.Popen(
+            [sys.executable, "-c", _CASE_WRITER, str(root), str(updates), str(tmp_path / f"ready-{index}"), str(go)],
+            env=env,
+        )
+        for index in range(2)
+    ]
+    import time
+
+    deadline = time.monotonic() + 60
+    while not all((tmp_path / f"ready-{index}").exists() for index in range(2)) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    go.touch()
+    assert [writer.wait(timeout=120) for writer in writers] == [0, 0]
+
+    owner = MCPContext(auth_headers={}, principal_id="analyst-a@example.test", groups=("Security",))
+    case = engagement.CaseStore(root).read(owner, "BUD-7")
+    assert case["spend"] == {"units": round(0.01 * 2 * updates, 6), "query_count": 2 * updates}
+    (lock,) = root.glob("*/BUD-7.lock")
+    assert stat.S_IMODE(lock.stat().st_mode) == 0o600
+
+
+def test_case_spend_is_principal_scoped_and_survives_the_query_cap(tmp_path):
+    store = engagement.CaseStore(tmp_path)
+    owner = MCPContext(auth_headers={}, principal_id="analyst-a@example.test", groups=("Security",))
+    other = MCPContext(auth_headers={}, principal_id="analyst-b@example.test", groups=("Security",))
+    for _ in range(engagement.MAX_CASE_QUERIES + 5):
+        store.update(owner, "BUD-3", lambda case: engagement._record_case_query(case, {"units": 0.01}))
+
+    case = store.read(owner, "BUD-3")
+    assert len(case["queries"]) == engagement.MAX_CASE_QUERIES
+    assert case["spend"]["units"] == round(0.01 * (engagement.MAX_CASE_QUERIES + 5), 6)
+    assert store.read(other, "BUD-3") is None
+    store.update(other, "BUD-3", lambda c: engagement._record_case_query(c, {"units": 1.0}))
+    assert store.read(owner, "BUD-3")["spend"]["units"] == case["spend"]["units"]
+    assert store.read(other, "BUD-3")["spend"]["units"] == 1.0
+
+
+@pytest.mark.asyncio
+async def test_seed_estimate_notice_appears_once_per_session_without_a_tenant_pack(gateway, monkeypatch, tmp_path):
+    monkeypatch.setattr(get_config(), "tenant_pack_dir", "")
+    server = gateway(fetcher=QueryFetcher())
+    async with Client(server) as client:
+        first = _payload(await client.call_tool("set_engagement", {"mode": "operations"}))
+        second = _payload(await client.call_tool("set_engagement", {"mode": "threat_hunt"}))
+    async with Client(server) as client:
+        new_session = _payload(await client.call_tool("set_engagement", {"mode": "operations"}))
+    monkeypatch.setattr(get_config(), "tenant_pack_dir", str(tmp_path / "pack"))
+    async with Client(server) as client:
+        with_pack = _payload(await client.call_tool("set_engagement", {"mode": "operations"}))
+
+    assert "seed values" in first["cost_estimates_notice"]
+    assert "cost_estimates_notice" not in second
+    assert "cost_estimates_notice" in new_session
+    assert "cost_estimates_notice" not in with_pack

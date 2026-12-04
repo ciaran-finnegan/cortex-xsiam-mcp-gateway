@@ -83,6 +83,9 @@ ADMIN_ACTIONS = ("revert", "pin", "unpin")
 FIELD_TYPES = frozenset({"string", "integer", "number", "boolean", "array", "object", "mixed"})
 WINDOW_BUCKETS = ("le_1h", "le_6h", "le_24h", "le_7d", "le_30d", "gt_30d", "unspecified")
 SELECTIVITY_CLASSES = ("sample", "unfiltered", "filtered", "selective")
+# Seed cost class of the measured query. Part of the cost_table key, so a measurement lowers only
+# estimates for queries of the same shape class. Entries written before it existed have none.
+COST_SHAPE_CLASSES = ("light", "medium", "heavy", "extreme")
 UNITS_SOURCES = frozenset({"query_cost", "remaining_quota_delta", "query_history"})
 TIMING_METRICS = frozenset({"tool_duration_ms", "step_gap_ms"})
 TOOL_OUTCOMES = frozenset({"success", "error"})
@@ -218,7 +221,8 @@ def entry_key(kind: str, dataset: str | None, fact: dict[str, Any]) -> tuple[Any
     if kind in SCHEMA_KINDS:
         return (dataset, fact.get("field"))
     if kind == "cost_table":
-        return (dataset, fact.get("window_bucket"), fact.get("selectivity"))
+        key = (dataset, fact.get("window_bucket"), fact.get("selectivity"))
+        return (*key, fact["cost_class"]) if fact.get("cost_class") is not None else key
     if kind == "timings":
         return (fact.get("metric"), fact.get("tool"), fact.get("previous_tool"))
     if kind == "helper_usage":
@@ -275,6 +279,16 @@ def _one_of(allowed: frozenset[str] | tuple[str, ...]):
     return check
 
 
+def _optional_one_of(allowed: frozenset[str] | tuple[str, ...]):
+    required = _one_of(allowed)
+
+    def check(value: Any) -> None:
+        if value is not None:
+            required(value)
+
+    return check
+
+
 def _bounded_count(maximum: int):
     def check(value: Any) -> None:
         if isinstance(value, bool) or not isinstance(value, int) or value < 0 or value > maximum:
@@ -315,6 +329,7 @@ _FACT_SPECS: dict[str, dict[str, Any]] = {
     "cost_table": {
         "window_bucket": _one_of(WINDOW_BUCKETS),
         "selectivity": _one_of(SELECTIVITY_CLASSES),
+        "cost_class": _optional_one_of(COST_SHAPE_CLASSES),
         "observations": _count,
         "low_units": _bounded_number(MAX_UNITS),
         "median_units": _bounded_number(MAX_UNITS),
@@ -344,6 +359,7 @@ _SAMPLE_SPECS: dict[str, dict[str, Any]] = {
     "cost_table": {
         "window_bucket": _one_of(WINDOW_BUCKETS),
         "selectivity": _one_of(SELECTIVITY_CLASSES),
+        "cost_class": _optional_one_of(COST_SHAPE_CLASSES),
         "units": _bounded_number(MAX_UNITS),
         "units_source": _one_of(UNITS_SOURCES),
     },
@@ -359,7 +375,7 @@ _SAMPLE_SPECS: dict[str, dict[str, Any]] = {
         "queries": _bounded_count(MAX_QUERIES_PER_CALL),
     },
 }
-_OPTIONAL_FACT_KEYS = {"timings": frozenset({"previous_tool"})}
+_OPTIONAL_FACT_KEYS = {"timings": frozenset({"previous_tool"}), "cost_table": frozenset({"cost_class"})}
 
 
 def _check_shape(value: Any, spec: dict[str, Any], optional: frozenset[str] = frozenset()) -> None:
@@ -538,7 +554,7 @@ def _initial_fact(observation: Observation) -> dict[str, Any]:
     sample = observation.fact
     if observation.kind == "cost_table":
         units = round(float(sample["units"]), 6)
-        return {
+        fact = {
             "window_bucket": sample["window_bucket"],
             "selectivity": sample["selectivity"],
             "observations": 1,
@@ -548,6 +564,9 @@ def _initial_fact(observation: Observation) -> dict[str, Any]:
             "recent_units": [units],
             "units_source": sample["units_source"],
         }
+        if sample.get("cost_class") is not None:
+            fact["cost_class"] = sample["cost_class"]
+        return fact
     if observation.kind == "timings":
         duration = round(float(sample["duration_ms"]), 3)
         return {
@@ -1148,14 +1167,18 @@ def _safe_read(kind: str) -> list[dict[str, Any]]:
         return []
 
 
-def lookup_cost(dataset: str, window_bucket: str, selectivity: str) -> dict[str, Any] | None:
+def lookup_cost(dataset: str, window_bucket: str, selectivity: str, cost_class: str | None = None) -> dict[str, Any] | None:
     """Return the learned cost for a dataset, window bucket and selectivity class, or None.
 
-    Hook for the cost guard: read this before the seed table. Only active entries with at
+    Hook for the cost guard: read this before the seed table. With ``cost_class`` it returns
+    only the entry measured from queries of that seed cost class (the query's shape); without
+    it, the entry keyed on dataset, bucket and selectivity alone, as written by the history
+    backfill and by gateways before the class was recorded. Only active entries with at
     least ``LEARNING_COST_MIN_OBSERVATIONS`` observations are returned; ``high_units`` is
     the maximum of the recent samples, so a caller using it stays conservative.
     """
-    entry_id = make_entry_id("cost_table", (dataset, window_bucket, selectivity))
+    key = (dataset, window_bucket, selectivity)
+    entry_id = make_entry_id("cost_table", (*key, cost_class) if cost_class is not None else key)
     minimum = get_config().learning_cost_min_observations
     for entry in _safe_read("cost_table"):
         if entry["entry_id"] == entry_id and entry["fact"]["observations"] >= minimum:

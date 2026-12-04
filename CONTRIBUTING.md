@@ -59,6 +59,11 @@ message, and on the commits being pushed.
   hook instead of, or as well: `cp scripts/git-hooks/pre-push
   "$(git rev-parse --git-common-dir)/hooks/pre-push"`.
 - A path that matches the denylist is shown as a hash, not as text.
+- A push with nothing new to send passes the pre-push check; git gives the hook no refs then.
+- Branches created before the pre-push hook existed need `dev` merged in before
+  you commit on them. Otherwise the commit and push checks run against a base
+  that lacks the hook's fixes and can fail on commits that are not yours. Run
+  `git merge origin/dev` first, then commit.
 
 ## Contribution Rules
 

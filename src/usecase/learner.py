@@ -727,6 +727,7 @@ def _fold(batch: Batch, state: dict[str, Any], records: list[dict[str, Any]]) ->
                         "dataset": observation.dataset,
                         "window_bucket": observation.fact["window_bucket"],
                         "selectivity": observation.fact["selectivity"],
+                        "cost_class": observation.fact.get("cost_class"),
                         "units": observation.fact["units"],
                         "engagement": observation.engagement,
                     }
@@ -886,6 +887,7 @@ def _apply_held_sample(batch: Batch, sample: dict[str, Any], measured: float | N
             "selectivity": sample["selectivity"],
             "units": measured if measured is not None else sample["units"],
             "units_source": "query_history" if measured is not None else "remaining_quota_delta",
+            **({"cost_class": sample["cost_class"]} if sample.get("cost_class") is not None else {}),
         },
         (sample["query_id"],),
         "query_metadata",

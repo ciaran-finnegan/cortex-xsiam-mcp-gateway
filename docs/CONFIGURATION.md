@@ -324,13 +324,30 @@ on 66, and every query that cost more than 3.7 units is among them. Refit the
 tier map and bands against the `actual_units` each result records.
 
 When learning is enabled and the learned cost table has an active entry for a
-single-dataset query's dataset, window bucket and selectivity, the guard uses
-its units instead of the seed band: `high_units` is the learned high, but never
-below the seed band's low bound, so learned data can raise an estimate freely
-and lower it only to that floor. An entry built only from the
+single-dataset query, the guard uses its units instead of the seed band. Cost
+entries measured by the gateway are keyed on dataset, window bucket,
+selectivity and the query's seed cost class (its shape), and the guard looks
+for that same-shape entry first. Only a same-shape entry measured by the
+gateway from at least 3 observations (or `LEARNING_COST_MIN_OBSERVATIONS`, if
+higher) may lower the estimate below the seed band, and never below its own
+measured high (or 0.001 units). Otherwise the guard falls back to the entry
+keyed on dataset, bucket and selectivity alone (written by the history backfill
+and by gateways before the shape was recorded): it can raise the estimate
+freely but lower `high_units` only to the seed band's low bound, so cheap
+`filter | limit` queries cannot pull an aggregate's estimate down. A heavy or
+extreme query whose seed estimate is above the approval threshold still needs
+approval after a learned cost lowers it; learning corrects the units the
+reserve and budget see, not the approval rule. The reserve check still uses
+the estimate's high bound. With no tenant pack
+(`TENANT_PACK_DIR`) or with learning off, every estimate is a seed value: the
+gateway warns at start-up and `set_engagement` says so once per session
+(`cost_estimates_notice`). `actual_units_approximate` is true in a result's
+`quota` block when `actual_units` comes from the drop in remaining quota, which
+other gateway processes on the same tenant also move. An entry built only from the
 [history backfill](LEARNING.md#history-backfill) can raise the estimate but not
 lower it. The class, and so the long-running-slot rule, stays the seed class. The estimate's `factors` then carry
-`units_source: "learned"` and the entry id.
+`units_source: "learned"`, the entry id, `learned_scope` (`query_shape` or
+`dataset`) and the seed band (`seed_low_units`, `seed_high_units`).
 
 Rules, in order:
 
