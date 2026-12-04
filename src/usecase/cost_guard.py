@@ -898,9 +898,11 @@ async def prepare_query(
         )
         cached = _cache_lookup(ticket.cache_key)
     if cached is not None:
+        for stale in ("usable_units", "low_quota_warning", "remaining_unknown"):
+            cached["quota"].pop(stale, None)
         cached["quota"].update(
             {
-                "remaining_units": _known_remaining(ticket.quota_key),
+                **quota_position(_known_remaining(ticket.quota_key), quota_key=ticket.quota_key),
                 "session_spent_units": await _session_spent_units(ctx, ticket, None),
             }
         )
@@ -974,12 +976,13 @@ async def finish_query(ctx: Any, ticket: GuardTicket, response: dict[str, Any]) 
         _spent_units[day_key] = round(_spent_units.get(day_key, 0.0) + actual, 6)
         _prune_day_ledgers()
 
+    known = remaining if remaining is not None else _known_remaining(ticket.quota_key)
     response["quota"] = {
         **_estimate_fields(ticket.estimate),
         "actual_units": actual,
         "actual_units_source": actual_source,
         "debited_units": debited,
-        "remaining_units": remaining if remaining is not None else _known_remaining(ticket.quota_key),
+        **quota_position(known, quota_key=ticket.quota_key),
         "session_spent_units": await _session_spent_units(ctx, ticket, actual),
         "cached": False,
         "approved": ticket.approved,
@@ -1100,12 +1103,7 @@ async def _check_reserve(context: _RefusalContext, remaining: float | None) -> N
     inflight = sum(_inflight.get(context.ticket.quota_key, {}).values())
     if remaining is None:
         if estimate.cost_class in {"heavy", "extreme"}:
-            await context.refuse(
-                "reserve",
-                "the remaining XQL quota is unknown, so a heavy query could consume the automation reserve; "
-                "run a light query or get_xql_query_quota first",
-                approvable=False,
-            )
+            await context.refuse("reserve", _unknown_quota_reason(), approvable=False)
         return
     after = remaining - inflight - estimate.high_units
     if after < context.policy.reserve_units:
@@ -1526,6 +1524,102 @@ def _catalogue_peers(domain: str, principal: MCPContext) -> list[str]:
 
     names = {name for group in principal.groups for name in get_dataset_policy().get(group, ()) if name != ALL_DATASETS}
     return sorted(name for name in names if _catalogue_domain(name) == domain)
+
+
+def _unknown_quota_reason() -> str:
+    """Name only the steps that make the remaining quota known in this configuration."""
+    if float(get_config().cost_guard_daily_quota_units) > 0:
+        return (
+            "the remaining XQL quota is unknown, so a heavy query could consume the automation reserve; "
+            "run a light query or get_xql_query_quota first"
+        )
+    # get_quota on this tenant has no remaining_quota and no daily budget is configured to derive it,
+    # so get_xql_query_quota cannot help. A light query's result carries remaining_quota.
+    return (
+        "the remaining XQL quota is unknown, so a heavy query could consume the automation reserve; "
+        "run a light query first (its result reports the remaining quota), or ask the operator to set "
+        "COST_GUARD_DAILY_QUOTA_UNITS"
+    )
+
+
+def warn_if_daily_quota_unset() -> bool:
+    """Log at start-up when the guard may be unable to work out the remaining quota. Returns True if it warned."""
+    config = get_config()
+    if not config.cost_guard_enabled or float(config.cost_guard_daily_quota_units) > 0:
+        return False
+    logger.warning(
+        "COST_GUARD_DAILY_QUOTA_UNITS is not set. On a tenant whose get_quota reply has no remaining_quota, "
+        "heavy queries are refused until a light query reports the remaining quota."
+    )
+    return True
+
+
+# --- Quota position ---
+
+LOW_QUOTA_WARNING = (
+    "Usable XQL quota is low: the remaining units less the automation reserve and queries in flight are below "
+    "the warning threshold. Prefer light, narrow queries; a heavy query is likely to be refused by the reserve."
+)
+
+
+def low_quota_warning_units() -> float:
+    """The usable-units level below which results carry a warning.
+
+    COST_GUARD_LOW_QUOTA_WARNING_UNITS when set, otherwise the largest unit band's upper bound, so the
+    warning appears while every query class still fits and before the first reserve refusal.
+    """
+    configured = float(get_config().cost_guard_low_quota_warning_units)
+    if configured > 0:
+        return configured
+    try:
+        return max(high for _low, high in unit_bands().values())
+    except (ValueError, TypeError):
+        return 0.0
+
+
+def quota_position(remaining: float | None, *, policy: GuardPolicy | None = None, quota_key: str | None = None) -> dict[str, Any]:
+    """The tenant-wide quota position as numbers only: remaining, reserve, in flight and usable units.
+
+    Tenant-wide figures, never another principal's queries. Read-only: nothing here changes the reserve.
+    """
+    policy = policy or current_policy()
+    key = quota_key or tenant_quota_key()
+    inflight = round(sum(_inflight.get(key, {}).values()), 6)
+    threshold = low_quota_warning_units()
+    position: dict[str, Any] = {
+        "remaining_units": remaining,
+        "reserve_units": policy.reserve_units,
+        "inflight_units": inflight,
+        "usable_units": None,
+        "low_quota_warning_units": threshold,
+    }
+    if remaining is None:
+        position["remaining_unknown"] = _unknown_quota_reason().split("; ", 1)[1]
+        return position
+    usable = round(max(remaining - policy.reserve_units - inflight, 0.0), 6)
+    position["usable_units"] = usable
+    if usable < threshold:
+        position["low_quota_warning"] = LOW_QUOTA_WARNING
+    return position
+
+
+async def tenant_quota_position(ctx: Any) -> dict[str, Any]:
+    """Quota position for get_engagement, reading get_quota (which spends no query quota) when the figure is stale."""
+    key = tenant_quota_key()
+    return quota_position(await _remaining_units(ctx, key), quota_key=key)
+
+
+def observe_quota_reply(reply: dict[str, Any]) -> float | None:
+    """Record the remaining quota derived from a get_quota reply, as the guard's own refresh does.
+
+    Returns the remaining units the guard now knows for today, which may come from an earlier
+    query result when this reply cannot be used, or None.
+    """
+    key = tenant_quota_key()
+    remaining = remaining_from_quota_reply(reply)
+    if remaining is not None:
+        observe_remaining_quota(key, remaining)
+    return _known_remaining(key)
 
 
 # --- Quota, spend and cache helpers ---

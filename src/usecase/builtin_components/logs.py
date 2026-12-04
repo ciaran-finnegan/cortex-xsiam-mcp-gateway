@@ -20,6 +20,8 @@ from usecase.cost_guard import (
     CostGuardRefusal,
     estimate_xql,
     normalize_timeframe,
+    observe_quota_reply,
+    quota_position,
 )
 from usecase.cost_guard import result_fields as cost_guard_result_fields
 from usecase.fetcher import get_fetcher
@@ -419,10 +421,18 @@ async def discover_log_fields(
 async def get_xql_query_quota(ctx: Context) -> str:
     """
     Retrieve XSIAM XQL query quota usage for operational visibility before running expensive searches.
+
+    When the remaining units can be worked out from the reply, the cost guard records them, so a
+    heavy query refused because the remaining quota was unknown can then be checked. The
+    ``quota_position`` block gives remaining, reserve, in-flight and usable units.
     """
     try:
         fetcher = await get_fetcher(ctx)
         response_data = await fetcher.send_request("/xql/get_quota", data={"request_data": {}})
+        reply = response_data.get("reply") if isinstance(response_data, dict) else None
+        remaining = observe_quota_reply(reply if isinstance(reply, dict) else {})
+        if isinstance(response_data, dict):
+            response_data = {**response_data, "quota_position": quota_position(remaining)}
         return create_response(data=response_data)
     except (PAPIConnectionError, PAPIAuthenticationError, PAPIServerError, PAPIClientRequestError, PAPIResponseError, PAPIClientError) as e:
         logger.exception(f"PAPI error while getting XQL query quota: {e}")

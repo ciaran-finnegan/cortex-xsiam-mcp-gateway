@@ -347,7 +347,12 @@ Rules, in order:
    `COST_GUARD_QUOTA_STALE_SECONDS`, the guard reads `/xql/get_quota` and uses
    its `remaining_quota`, or `COST_GUARD_DAILY_QUOTA_UNITS` minus
    `daily_used_quota`. If it still cannot tell, heavy and extreme queries are
-   refused. A query that times out or fails without a reply after its start
+   refused. On a tenant whose `get_quota` reply has no `remaining_quota`, only a
+   light query (whose result reports it) or `COST_GUARD_DAILY_QUOTA_UNITS`
+   makes the figure known, and the refusal says so; the gateway logs a warning
+   at start-up while that setting is `0`. `get_xql_query_quota` records the
+   remaining units whenever it can work them out, so it clears the refusal when
+   the daily budget is set. A query that times out or fails without a reply after its start
    request was sent stays debited at its estimate until the next XSIAM
    reading, because XSIAM may still be running it. A query cancelled before
    submission is released without a debit.
@@ -384,8 +389,16 @@ before relying on that alternative.
 Every result carries `quota`: `estimate_units`, `estimate_class`,
 `estimate_band`, `actual_units` (from `query_cost`, else the drop in
 `remaining_quota`), `actual_units_source`, `debited_units` (the estimate held
-against a timed-out query), `remaining_units`,
-`session_spent_units`, `cached`, `approved`, and `approval_method`.
+against a timed-out query), `session_spent_units`, `cached`, `approved`,
+`approval_method`, and the tenant's quota position: `remaining_units` today,
+`reserve_units` (the mode's reserve), `inflight_units` (estimates of queries
+still running), `usable_units` (remaining less the reserve and in-flight
+estimates), and `low_quota_warning_units`. When usable units fall below that
+threshold the block adds a fixed `low_quota_warning`; when the remaining quota is
+unknown it adds `remaining_unknown`, naming what would make it known.
+`get_engagement` returns the same position as `tenant_quota`, and
+`get_xql_query_quota` as `quota_position`. The figures are tenant-wide numbers
+only; no tool can change the reserve at run time.
 
 | Variable | Default | Description |
 | --- | --- | --- |
@@ -402,6 +415,7 @@ against a timed-out query), `remaining_units`,
 | `COST_GUARD_APPROVAL_DAILY_CAP_UNITS` | `10.0` | Units one principal may approve per UTC day with the `approval` argument. `0` disables the argument, including for timeout extensions. Elicitation approvals are not capped. |
 | `COST_GUARD_DAILY_QUOTA_UNITS` | `0` | The tenant's daily API budget, used with `get_quota`'s `daily_used_quota` when that reply has no `remaining_quota`. `0` means unknown. `license_quota` is never used, because tenants report it either as an annual total or as a daily allowance. |
 | `COST_GUARD_QUOTA_STALE_SECONDS` | `300` | Age after which the last observed `remaining_quota` is refreshed from `get_quota`. |
+| `COST_GUARD_LOW_QUOTA_WARNING_UNITS` | `0` | Usable units below which results carry `low_quota_warning`. `0` uses the highest unit band's upper bound (32 by default), so the warning appears before any query class can be refused by the reserve. |
 | `COST_GUARD_ELICITATION_ENABLED` | `true` | Ask the analyst through MCP elicitation when the client supports it. |
 | `COST_GUARD_ELICITATION_TIMEOUT_SECONDS` | `120` | Time to wait for an answer before treating the prompt as unanswered. |
 | `COST_GUARD_LONG_SLOT_SECONDS` | `60` | Slot age that counts as long-running. |

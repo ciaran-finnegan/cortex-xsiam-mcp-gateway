@@ -184,6 +184,30 @@ are audited, and the session query log survives mode changes, so switching mode
 does not reset recorded spend. A new MCP session starts with no recorded spend;
 the tenant-wide reserve is the backstop.
 
+## Sizing The Reserve And Budgets For Incident Days
+
+`get_engagement` returns `tenant_quota`: remaining units today, the mode's
+`reserve_units`, units held by queries in flight, and `usable_units`. Every query
+result's `quota` block carries the same figures, and adds `low_quota_warning`
+once usable units fall below `COST_GUARD_LOW_QUOTA_WARNING_UNITS` (by default the
+highest unit band's upper bound). Watch it during a long investigation; the
+first sign of trouble should be the warning, not a `reserve` refusal.
+
+To size the policy for a day with an active incident:
+
+1. Find the tenant's daily XQL budget (the licence's daily allowance) and set
+   `COST_GUARD_DAILY_QUOTA_UNITS` to it if `get_quota` on the tenant does not
+   report `remaining_quota`.
+2. Set `reserve_units` to what automation (correlation rules, playbooks, the
+   learner) spends on a busy day, plus a margin. The reserve is tenant-wide and
+   approval never overrides it.
+3. Give `incident_response` a `session_budget_units` that, summed over the
+   analysts expected to work the incident at once, fits in the daily budget less
+   the reserve. A day of heavy hunting can spend most of a small tenant's quota in
+   a couple of hours.
+4. Keep `threat_hunt` and `operations` budgets small on incident days, so a hunt
+   does not starve the incident.
+
 ## Mode Policy Overrides
 
 `ENGAGEMENT_MODE_POLICY` is a JSON object of per-mode overrides merged over the

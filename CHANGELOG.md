@@ -4,6 +4,18 @@ This project follows a lightweight changelog format until stable releases begin.
 
 ## Unreleased
 
+- `get_engagement` returns `tenant_quota` and every query result's `quota` block
+  now carries the tenant's quota position: remaining units, the mode's reserve,
+  units in flight, and usable units, plus a fixed `low_quota_warning` below
+  `COST_GUARD_LOW_QUOTA_WARNING_UNITS` (by default the highest band's upper bound,
+  so it precedes any reserve refusal). `docs/ENGAGEMENT_MODES.md` describes how to
+  size the reserve and budgets for incident days (#93).
+- The `reserve` refusal for an unknown remaining quota no longer advises
+  `get_xql_query_quota` when `COST_GUARD_DAILY_QUOTA_UNITS` is unset, since that
+  call cannot clear it; it names a light query or the setting. The gateway warns
+  at start-up while the setting is `0`, and `get_xql_query_quota` now records the
+  remaining units whenever it can derive them, returning them as
+  `quota_position` (#90).
 - An incomplete row result is now hard to miss. `query_dataset`,
   `continue_dataset_query` and `search_logs` fetch one row or group past the
   limit, so `has_more` is exact for every typed row and aggregate query, not only

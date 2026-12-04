@@ -5,6 +5,7 @@ import mcp.types
 from fastmcp import Context, FastMCP
 from pydantic import Field
 
+from usecase import cost_guard
 from usecase import engagement as engagement_state
 from usecase.base_module import BaseModule
 from usecase.dataset_query import QueryTimeframe
@@ -107,7 +108,8 @@ async def set_engagement(
 
 
 async def get_engagement(ctx: Context) -> dict[str, Any]:
-    """Return the current engagement scope, the mode's policy defaults, and this session's recorded XQL spend."""
+    """Return the current engagement scope, the mode's policy defaults, this session's recorded XQL spend,
+    and the tenant's quota position: remaining units today, the reserve, and usable units."""
     principal = resolve_mcp_context(ctx)
     try:
         current = await engagement_state.load_engagement(ctx, principal)
@@ -127,7 +129,17 @@ async def get_engagement(ctx: Context) -> dict[str, Any]:
             "budget_remaining_units": round(max(policy.session_budget_units - spend["units"], 0.0), 6),
         },
         "case_store": "enabled" if store is not None else "disabled",
+        "tenant_quota": await _tenant_quota(ctx),
     }
+
+
+async def _tenant_quota(ctx: Context) -> dict[str, Any]:
+    # Numbers only and tenant-wide. A failure to read the quota never fails get_engagement.
+    try:
+        return await cost_guard.tenant_quota_position(ctx)
+    except Exception as e:
+        logger.warning("Tenant quota position unavailable: %s", type(e).__name__)
+        return {"remaining_units": None, "usable_units": None}
 
 
 async def record_fact(
