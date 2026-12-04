@@ -4,6 +4,14 @@ This project follows a lightweight changelog format until stable releases begin.
 
 ## Unreleased
 
+- Added `get_case_details` and `get_alert_playbook_run` (read-only) and
+  `retrieve_endpoint_files` (off by default, group-, mode- and approval-gated,
+  results saved privately on the gateway host and described by size and
+  SHA-256 only), so triage stays inside the gateway's audit (#100). Paths must
+  match the endpoint's platform style, the built-in deny list covers shadow
+  backups, SSH host keys, keytabs, developer credentials, Windows key
+  containers and the macOS `dslocal` and `/private/etc` forms, and the security
+  model states the limit of typed approval without elicitation (#102 review).
 - `dataset_health(check_expected=true)` checks the log sources an operator
   expects for the current engagement mode (`DATASET_HEALTH_EXPECTED_SOURCES`)
   and reports each as receiving, stale, no data, missing, unknown or not
@@ -15,7 +23,6 @@ This project follows a lightweight changelog format until stable releases begin.
   `--mode` records the engagement as `agent_inferred` unless `--human-chose-mode`
   is given; input is capped while reading, and cost guard and script run audit
   events carry the batch id too.
-
 - `get_engagement` returns `tenant_quota` and every query result's `quota` block
   now carries this gateway process's view of the quota position: remaining units
   (with `remaining_source`, `remaining_age_seconds` and `local_debit_units`, and a

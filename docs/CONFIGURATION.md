@@ -628,6 +628,87 @@ one, so it stays in the caller's run list. The analyst should check the Action
 Center before submitting again. Either way the attempt counts against the
 daily caps.
 
+## Triage tools
+
+`get_case_details` and `get_alert_playbook_run` are read-only and always
+registered; grant them through `TOOL_ACCESS_POLICY` like any other tool. They
+work with a read-only API key.
+
+- `get_case_details` calls `incidents/get_incident_extra_data` and returns a
+  fixed field allowlist per alert (at most 50 alerts, command lines cut to 2048
+  characters, other fields to 1024) and up to 100 file artifacts.
+  `alerts_omitted_at_least` is a lower bound on the case's alerts not returned,
+  and `alerts_complete` is `false` when alerts are known to be missing, `true`
+  only when XSIAM's `total_count` equals the alerts returned, and otherwise
+  `null` (unknown). XSIAM does not document whether `total_count` counts the
+  whole case under `alerts_limit`, so the gateway never infers more. The same
+  pair is returned for file artifacts. Ask again with a larger `max_alerts`
+  when the list may be incomplete.
+- `get_alert_playbook_run` calls `GET /xsoar/public/v1/inv-playbook/<alert id>`
+  and returns the tasks that ran (at most 200, sub-playbooks three levels
+  deep). With `include_war_room=true` it also calls
+  `POST /xsoar/public/v1/investigation/<alert id>` and returns at most 20
+  entries of 500 characters each.
+
+Both use `SCRIPT_RUN_API_TIMEOUT_SECONDS` as the deadline for each XSIAM call.
+
+## Endpoint file retrieval
+
+Off by default. When on, `retrieve_endpoint_files` copies named files off one
+endpoint with XSIAM file retrieval and saves them on the gateway host. See
+[Security Model](SECURITY_MODEL.md#endpoint-file-retrieval).
+
+XSIAM prerequisites: the API key's role needs permission for file retrieval
+and to read endpoints. Use a separate key through the credential broker so that
+query-only groups keep a read-only key.
+
+A retrieval needs all of these:
+
+1. `FILE_RETRIEVAL_ENABLED=true` and a valid `FILE_RETRIEVAL_RESULTS_DIR`.
+2. `TOOL_ACCESS_POLICY` grants the tool, and the principal is in a group named
+   in `FILE_RETRIEVAL_GROUPS`. A `*` grant alone is not enough.
+3. The engagement mode is `incident_response` or `threat_hunt`.
+4. One endpoint id known to XSIAM with a Windows, Linux or macOS platform.
+5. Exact absolute paths, at most `FILE_RETRIEVAL_MAX_PATHS`, none on the deny
+   list.
+6. A stated reason and the analyst's approval, for every action.
+7. Room under `FILE_RETRIEVAL_DAILY_MAX_ACTIONS`.
+
+```bash
+FILE_RETRIEVAL_ENABLED=true
+FILE_RETRIEVAL_GROUPS=Responders
+FILE_RETRIEVAL_RESULTS_DIR=/var/lib/cortex-mcp/file-results
+FILE_RETRIEVAL_DENIED_PATHS='["*/appdata/local/acme/secrets/*"]'
+```
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `FILE_RETRIEVAL_ENABLED` | `false` | Master switch. When false the tool is not registered, not listed, and refused on call. |
+| `FILE_RETRIEVAL_GROUPS` | empty | Comma-separated groups allowed to use the tool, in addition to `TOOL_ACCESS_POLICY`. Empty grants nobody. |
+| `FILE_RETRIEVAL_RESULTS_DIR` | empty | Absolute directory for retrieved zips. Same rules as `SCRIPT_RUN_RESULTS_DIR`: not a link, not in the repository or any git working tree, owner-only. Required when the feature is on; startup fails without it. |
+| `FILE_RETRIEVAL_MAX_PATHS` | `10` | Paths per action after de-duplication; valid range 1-20. |
+| `FILE_RETRIEVAL_MAX_FILE_BYTES` | `52428800` | Largest zip saved, and the budget for hashing its members. |
+| `FILE_RETRIEVAL_DENIED_PATHS` | `[]` | JSON list of extra glob patterns refused, matched case-insensitively with `\` written as `/`. Adds to the built-in list (SAM, SECURITY and SYSTEM hives on any drive, `ntds.dit`, DPAPI keys, `MachineKeys` and other crypto key containers, Credential Manager and Vault, `.ssh`, `.gnupg`, `.aws`, `.azure`, `.kube`, `.docker/config.json`, `.git-credentials`, `.netrc`, `.pgpass`, `*.keytab`, browser profiles, keychains, `/etc/shadow*`, `/etc/gshadow*`, `/etc/sudoers*`, SSH host keys, the same under `/private/etc`, the macOS `dslocal` directory, LSASS dumps; see `docs/SECURITY_MODEL.md`); it cannot remove from it. An invalid value refuses every retrieval. |
+| `FILE_RETRIEVAL_DAILY_MAX_ACTIONS` | `10` | Actions one principal may start per UTC day. `0` blocks every retrieval. |
+
+Approval uses the same rules, store, 15-minute window and elicitation settings
+(`SCRIPT_RUN_ELICITATION_ENABLED`, `SCRIPT_RUN_ELICITATION_TIMEOUT_SECONDS`) as
+endpoint scripts. Without elicitation the gateway cannot tell an analyst's typed
+approval from text the model wrote; enable elicitation on clients that support
+it (see `docs/SECURITY_MODEL.md`, Approval without elicitation). Paths must use
+the style of the endpoint's platform (`C:\...` on Windows, `/...` on Linux and
+macOS). Call the tool with only `action_id` for status; once the
+action completes, the same call downloads the zip and returns its local path,
+size and SHA-256, and each member's name, size and SHA-256. Every member is read
+in memory, never extracted, and CRC-checked. A download that is not a readable
+zip, has more than 40 members, has an encrypted or unsupported member, or expands beyond `FILE_RETRIEVAL_MAX_FILE_BYTES`
+of uncompressed bytes cannot be fully checked, so it is reported as failed and
+never replaces a result already saved.
+Action records and daily counts are kept in memory only, so a restart clears
+them; the action remains in the XSIAM Action Center. At most 1000 actions are
+held; only those whose files were saved are retired to make room, and when every
+held action is still waiting, new retrievals are refused (`action_capacity`).
+
 ## XSIAM Credential Broker
 
 The gateway does not dynamically create per-user XSIAM API keys. Instead, set

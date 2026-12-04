@@ -51,6 +51,8 @@ check dataset policy.
 | `get_issues`, `get_cases` | Issues (alerts) and cases. |
 | `get_tenant_info`, `get_assets`, `get_asset_by_id`, `get_filtered_endpoints`, `get_vulnerabilities`, `get_assessment_profile_results` | Tenant, asset, endpoint, vulnerability and assessment data. |
 | `list_endpoint_scripts`, `run_endpoint_script`, `get_endpoint_script_run` | Off by default. Run an allow-listed script from the XSIAM agent script library on named endpoints and read the capped result. Every run needs an explicit group, a response mode and the analyst's approval. See [endpoint script execution](docs/CONFIGURATION.md#endpoint-script-execution). |
+| `get_case_details`, `get_alert_playbook_run` | Read-only triage. A case's per-alert file, actor and causality hashes, command lines and file artifacts with WildFire verdicts, without spending XQL quota; and the playbook run on an alert, with conditions, the branch taken and the arguments of closing tasks. |
+| `retrieve_endpoint_files` | Off by default. Copy named files off one endpoint to a private directory on the gateway host; the agent gets paths, sizes and SHA-256 only. Needs an explicit group, a response mode and the analyst's approval. See [endpoint file retrieval](docs/CONFIGURATION.md#endpoint-file-retrieval). |
 
 ## Request path
 

@@ -26,6 +26,7 @@ from usecase.identity import (
 )
 from usecase.log_policy import ToolAuthorizationError
 from usecase.script_run import SCRIPT_RUN_RULES
+from usecase.triage import FILE_RETRIEVAL_RULES
 from usecase.xql_errors import (
     clear_current_xql_error_class,
     get_current_xql_error_class,
@@ -176,6 +177,8 @@ async def _summarize_tool_result(result: ToolResult, fastmcp_context: Any | None
             summary["cost_guard_rule"] = payload["rule"]
         if payload.get("error") == "script_run" and payload.get("rule") in SCRIPT_RUN_RULES:
             summary["script_run_rule"] = payload["rule"]
+        if payload.get("error") == "file_retrieval" and payload.get("rule") in FILE_RETRIEVAL_RULES:
+            summary["file_retrieval_rule"] = payload["rule"]
         helper_queries = _summarize_helper_queries(payload.get("provenance"))
         if helper_queries:
             summary["helper_queries"] = helper_queries
