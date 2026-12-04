@@ -367,32 +367,33 @@ async def case_details(ctx: Any, *, case_id: Any, max_alerts: Any = 20) -> dict[
         "case": {key: _text(incident.get(key)) for key in _CASE_FIELDS if incident.get(key) is not None},
         "alerts": alerts,
         "alerts_total": _number(alerts_block.get("total_count")),
-        "alerts_omitted": _omitted(alerts_block.get("total_count"), len(alerts), len(raw_alerts), max_alerts),
+        **_coverage("alerts", alerts_block.get("total_count"), len(alerts), len(raw_alerts)),
         "file_artifacts": files,
         "file_artifacts_total": _number(files_block.get("total_count")),
-        "file_artifacts_omitted": _omitted(files_block.get("total_count"), len(files), len(raw_files), None),
+        **_coverage("file_artifacts", files_block.get("total_count"), len(files), len(raw_files)),
         "content_trust": "untrusted_data",
         "trust_note": UNTRUSTED_NOTE,
     }
 
 
-def _omitted(total: Any, returned: int, received: int, limit: int | None) -> int | None:
-    """Rows of the case that are not returned, or None when that cannot be known.
+def _coverage(kind: str, total: Any, returned: int, received: int) -> dict[str, Any]:
+    """What is known about rows of the case that were not returned. Never claims more than the reply proves.
 
-    The gateway does not rely on whether XSIAM's ``total_count`` covers the whole case or
-    only the rows sent. A total above the rows returned proves rows were withheld. Rows
-    received beyond the local cap were withheld here. Fewer rows than ``limit`` (the
-    ``alerts_limit`` sent) proves nothing was withheld upstream. A reply exactly at the limit,
-    or one with no usable total, is reported as unknown, not as complete.
+    XSIAM's documentation does not say whether ``total_count`` counts the whole case or only
+    the rows sent under ``alerts_limit``, and a short reply is not taken as proof that nothing
+    was withheld. So the gateway reports a lower bound on omitted rows (a total above the rows
+    returned, or rows dropped by the local cap) and ``complete``: false when rows are known to
+    be missing, true only when XSIAM's total equals the rows returned, otherwise null.
     """
     count = _number(total)
-    if count is not None and count > returned:
-        return count - returned
-    if received > returned:
-        return received - returned
-    if limit is not None:
-        return 0 if received < limit else None
-    return 0 if count is not None and count >= 0 else None
+    at_least = max((count - returned) if count is not None else 0, received - returned, 0)
+    if at_least > 0:
+        complete: bool | None = False
+    elif count is not None and count == returned:
+        complete = True
+    else:
+        complete = None
+    return {f"{kind}_omitted_at_least": at_least, f"{kind}_complete": complete}
 
 
 def _alert_view(item: dict[str, Any]) -> dict[str, Any]:

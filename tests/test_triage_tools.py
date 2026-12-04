@@ -727,7 +727,8 @@ async def test_case_details_returns_an_allowlist_bounded_and_marked_untrusted(fe
         (triage.CASE_EXTRA_DATA_PATH, {"request_data": {"incident_id": CASE_ID, "alerts_limit": 1}})
     ]
     (alert,) = result["alerts"]
-    assert result["alerts_omitted"] == 1 and result["alerts_total"] == 2
+    assert result["alerts_omitted_at_least"] == 1 and result["alerts_complete"] is False
+    assert result["alerts_total"] == 2 and result["file_artifacts_complete"] is True
     assert alert["alert_id"] == ALERT_ID and alert["action_file_sha256"] == "a" * 64
     assert alert["causality_actor_process_image_sha256"] == "c" * 64
     assert alert["detection_timestamp"] == 1_800_000_000_000
@@ -870,9 +871,10 @@ async def test_omitted_alerts_come_from_the_case_total(monkeypatch, fetcher):
 
     result = await get_case_details(_ctx(), case_id=CASE_ID, max_alerts=1)
 
-    assert len(result["alerts"]) == 1 and result["alerts_omitted"] == 4
-    # No total from XSIAM: the omitted count is unknown, not zero.
-    assert result["file_artifacts_omitted"] is None
+    assert len(result["alerts"]) == 1 and result["alerts_omitted_at_least"] == 4
+    assert result["alerts_complete"] is False
+    # No total from XSIAM: completeness is unknown, not assumed.
+    assert result["file_artifacts_omitted_at_least"] == 0 and result["file_artifacts_complete"] is None
 
 
 def test_omitted_tasks_include_skipped_sub_playbooks(monkeypatch):
@@ -986,16 +988,19 @@ async def test_a_submission_across_utc_midnight_is_counted_on_one_day(monkeypatc
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("total", "rows", "limit", "expected"),
+    ("total", "rows", "limit", "at_least", "complete"),
     [
-        (5, 1, 1, 4),  # A total above the rows returned proves alerts were withheld.
-        (1, 1, 1, None),  # Exactly at the limit, total no higher: XSIAM may have withheld more.
-        (None, 1, 1, None),
-        (1, 1, 20, 0),  # Fewer rows than asked for: nothing was withheld.
-        (None, 2, 20, 0),
+        (5, 1, 1, 4, False),  # A total above the rows returned is a lower bound on what was withheld.
+        (1, 1, 1, 0, True),  # The total matches the rows returned.
+        (None, 1, 1, 0, None),  # No total: unknown.
+        (None, 2, 20, 0, None),  # A short reply alone is not taken as proof of completeness.
+        (3, 4, 20, 0, None),  # A total below the rows returned is inconsistent: unknown.
+        (None, 3, 2, 1, False),  # Rows beyond max_alerts were dropped by the gateway.
     ],
 )
-async def test_omitted_alerts_do_not_assume_total_count_semantics(monkeypatch, fetcher, total, rows, limit, expected):
+async def test_omitted_alerts_do_not_assume_total_count_semantics(
+    monkeypatch, fetcher, total, rows, limit, at_least, complete
+):
     block = {"data": [{"alert_id": str(70000 + index)} for index in range(rows)]}
     if total is not None:
         block["total_count"] = total
@@ -1003,7 +1008,8 @@ async def test_omitted_alerts_do_not_assume_total_count_semantics(monkeypatch, f
 
     result = await get_case_details(_ctx(), case_id=CASE_ID, max_alerts=limit)
 
-    assert result["alerts_omitted"] == expected
+    assert result["alerts_omitted_at_least"] == at_least
+    assert result["alerts_complete"] is complete
 
 
 @pytest.mark.asyncio
