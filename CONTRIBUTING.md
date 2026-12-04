@@ -51,7 +51,14 @@ message, and on the commits being pushed.
   The check prints a warning and is skipped.
 - For a branch built somewhere else (a cloud session, another machine), run
   `python3 scripts/check_client_data.py --range origin/main..HEAD` before
-  pushing. `--all` scans every tracked file.
+  pushing. `--range` checks every commit in the range (its message and the
+  full content of each file it touches), so text added and later removed is
+  still caught. `--all` scans every tracked file.
+- The pre-commit pre-push hook checks the first ref of a push. To check every
+  ref (`git push --all`, tags, a branch you are not on), install the native
+  hook instead of, or as well: `cp scripts/git-hooks/pre-push
+  "$(git rev-parse --git-common-dir)/hooks/pre-push"`.
+- A path that matches the denylist is shown as a hash, not as text.
 
 ## Contribution Rules
 

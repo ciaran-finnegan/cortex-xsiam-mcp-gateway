@@ -18,15 +18,27 @@ Set ``CLIENT_DATA_CHECK=off`` to skip the check (for outside contributors who
 hold no client data). A missing or empty denylist otherwise fails the check.
 
 Modes (exactly one):
-  --staged           added lines and paths in ``git diff --cached``
-  --commit-msg FILE  a commit message file
-  --range A..B       added lines, paths and commit messages in a revision range
+  --staged           the staged version of each changed file, and its path
+  --commit-msg FILE  a commit message file (every line, comments included)
+  --range A..B       every commit in the range: its message, the paths it adds
+                     or changes and the full content of each of those files
+  --pre-push         the ranges git is pushing, read from git's pre-push stdin
+                     (``<local ref> <local sha> <remote ref> <remote sha>``)
+                     or, with no stdin, ``PRE_COMMIT_FROM_REF`` and
+                     ``PRE_COMMIT_TO_REF``; deletions are skipped and a new
+                     branch is checked from the commits no remote has
   --all              every tracked file at HEAD
+
+Files are scanned as whole blobs (never parsed from diff text), decoded as
+UTF-8, UTF-16 (with or without a BOM) and Latin-1, so binary files, odd line
+endings and ``-diff`` attributes cannot hide text. A path that itself matches
+the denylist is shown as a short hash, not as text.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
 import re
 import subprocess
@@ -47,6 +59,21 @@ BLOCKED_EXTENSIONS = frozenset(
         ".pcap",
         ".pcapng",
         ".evtx",
+        ".doc",
+        ".xls",
+        ".ppt",
+        ".rtf",
+        ".odt",
+        ".ods",
+        ".odp",
+        ".zip",
+        ".7z",
+        ".pst",
+        ".ost",
+        ".har",
+        ".cap",
+        ".sqlite",
+        ".sqlite3",
     }
 )
 
@@ -109,6 +136,8 @@ def load_denylist(path: Path) -> list[Pattern]:
         raw = path.read_text(encoding="utf-8")
     except OSError as exc:
         raise ConfigError(f"private denylist not readable ({exc.strerror or 'error'})") from exc
+    except UnicodeError as exc:
+        raise ConfigError("private denylist is not valid UTF-8 text") from exc
     patterns: list[Pattern] = []
     for line_no, line in enumerate(raw.splitlines(), start=1):
         text = line.strip()
@@ -141,90 +170,173 @@ def check_text(text: str, location: str, patterns: list[Pattern]) -> list[Hit]:
     return hits
 
 
-def check_path(path: str, patterns: list[Pattern]) -> list[Hit]:
-    hits = check_text(path, f"{path} (file name)", patterns)
+ZEROS = "0" * 40
+GITLINK_MODES = frozenset({"160000"})  # gitlinks (submodules) have no blob here
+
+
+def path_label(path: str, patterns: list[Pattern]) -> str:
+    """The path, or a short hash of it when the path itself would be a hit."""
+    if check_text(path, "", patterns):
+        digest = hashlib.sha256(path.encode("utf-8", errors="replace")).hexdigest()[:10]
+        return f"<path sha256:{digest}>"
+    return path
+
+
+def check_path(path: str, patterns: list[Pattern], label: str | None = None) -> list[Hit]:
+    label = label or path_label(path, patterns)
+    hits = check_text(path, f"{label} (file name)", patterns)
     if PurePosixPath(path).suffix.lower() in BLOCKED_EXTENSIONS:
-        hits.append(Hit(f"{path} (file)", RULE_EXTENSION))
+        hits.append(Hit(f"{label} (file)", RULE_EXTENSION))
     return hits
 
 
-def git(args: list[str], cwd: Path | None = None, check: bool = True) -> bytes:
+def decodings(data: bytes) -> list[str]:
+    """Every plausible text reading of ``data``, without duplicates."""
+    texts = [data.decode("utf-8", errors="replace")]
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        texts.append(data.decode("utf-16", errors="replace"))
+    texts.append(data.decode("utf-16-le", errors="replace"))
+    texts.append(data.decode("utf-16-be", errors="replace"))
+    texts.append(data.decode("latin-1"))
+    seen: set[str] = set()
+    return [t for t in texts if not (t in seen or seen.add(t))]
+
+
+def scan_blob(data: bytes, label: str, patterns: list[Pattern]) -> list[Hit]:
+    """Check every line of ``data``. Lines split on LF only, so CR, form feed and
+    Unicode separators stay inside the line that is checked."""
+    hits: list[Hit] = []
+    for text in decodings(data):
+        for line_no, line in enumerate(text.split("\n"), start=1):
+            if line:
+                hits += check_text(line, f"{label}:{line_no}", patterns)
+    return hits
+
+
+def git(args: list[str], check: bool = True, stdin: bytes | None = None) -> bytes:
     result = subprocess.run(
         ["git", "-c", "core.quotepath=off", *args],
-        cwd=cwd,
         capture_output=True,
         check=False,
+        input=stdin,
     )
     if check and result.returncode != 0:
         raise ConfigError(f"git {args[0]} failed")
     return result.stdout
 
 
-HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+class Scanner:
+    """Scans (path, blob sha) pairs, reading each blob once."""
+
+    def __init__(self, patterns: list[Pattern]) -> None:
+        self.patterns = patterns
+        self.hits: list[Hit] = []
+        self._blobs: dict[str, list[tuple[int, Hit]]] = {}
+
+    def add_file(self, path: str, sha: str, mode: str = "100644") -> None:
+        label = path_label(path, self.patterns)
+        self.hits += check_path(path, self.patterns, label)
+        if mode in GITLINK_MODES or set(sha) == {"0"}:
+            return
+        if sha not in self._blobs:
+            data = git(["cat-file", "blob", sha])
+            self._blobs[sha] = [(0, h) for h in scan_blob(data, "@", self.patterns)]
+        for _, hit in self._blobs[sha]:
+            self.hits.append(Hit(hit.location.replace("@", label, 1), hit.rule))
+
+    def add_message(self, data: bytes, label: str) -> None:
+        self.hits += scan_blob(data, label, self.patterns)
 
 
-def added_lines(diff: str) -> list[tuple[str, int, str]]:
-    """Return (path, line number, text) for each added line in a -U0 diff."""
-    out: list[tuple[str, int, str]] = []
-    path: str | None = None
-    line_no = 0
-    for line in diff.splitlines():
-        if line.startswith("+++ "):
-            target = line[4:]
-            path = None if target == "/dev/null" else target[2:] if target.startswith("b/") else target
-        elif line.startswith("@@"):
-            match = HUNK.match(line)
-            line_no = int(match.group(1)) if match else 0
-        elif line.startswith("+") and path is not None:
-            out.append((path, line_no, line[1:]))
-            line_no += 1
+RAW = re.compile(rb"^:(\d+) (\d+) ([0-9a-f]+) ([0-9a-f]+) ([A-Z])\d*$")
+
+
+def raw_files(raw: bytes) -> list[tuple[str, str, str]]:
+    """Parse ``git diff --raw -z`` output into (path, new mode, new blob sha) for A, C, M, R, T."""
+    parts = raw.split(b"\0")
+    out: list[tuple[str, str, str]] = []
+    i = 0
+    while i < len(parts) and parts[i]:
+        match = RAW.match(parts[i])
+        if not match:
+            raise ConfigError("unexpected git diff output")
+        status = match.group(5).decode()
+        npaths = 2 if status in "CR" else 1
+        path = parts[i + npaths].decode("utf-8", errors="replace")
+        if status != "D":
+            out.append((path, match.group(2).decode(), match.group(4).decode()))
+        i += 1 + npaths
     return out
 
 
-def check_diff(diff_args: list[str], patterns: list[Pattern]) -> list[Hit]:
-    diff = git(["diff", "--no-color", "--no-ext-diff", "--no-renames", "-U0", *diff_args]).decode(
-        "utf-8", errors="replace"
-    )
-    names = git(
-        ["diff", "--no-ext-diff", "--no-renames", "--name-only", "--diff-filter=ACMR", "-z", *diff_args]
-    ).decode("utf-8", errors="replace")
-    hits: list[Hit] = []
-    for path in filter(None, names.split("\0")):
-        hits += check_path(path, patterns)
-    for path, line_no, text in added_lines(diff):
-        hits += check_text(text, f"{path}:{line_no}", patterns)
-    return hits
+def check_staged(patterns: list[Pattern]) -> list[Hit]:
+    scanner = Scanner(patterns)
+    raw = git(["diff", "--cached", "--raw", "-z", "--no-renames", "--no-ext-diff", "--no-abbrev", "--diff-filter=ACMRT"])
+    for path, mode, sha in raw_files(raw):
+        scanner.add_file(path, sha, mode)
+    return scanner.hits
 
 
-def check_message(text: str, label: str, patterns: list[Pattern]) -> list[Hit]:
-    hits: list[Hit] = []
-    for line_no, line in enumerate(text.splitlines(), start=1):
-        if line.startswith("#"):
-            continue
-        hits += check_text(line, f"{label}:{line_no}", patterns)
-    return hits
+def check_commits(shas: list[str], patterns: list[Pattern]) -> list[Hit]:
+    """Check each commit on its own: its message, and every file it adds or changes."""
+    scanner = Scanner(patterns)
+    for sha in shas:
+        scanner.add_message(git(["log", "-1", "--format=%B", sha]), f"commit {sha[:10]} message")
+        parents = git(["rev-list", "--parents", "-n", "1", sha]).decode().split()[1:]
+        base = [parents[0]] if parents else ["--root"]
+        raw = git(
+            ["diff-tree", "-r", "--raw", "-z", "--no-renames", "--no-ext-diff", "--no-abbrev", "--diff-filter=ACMRT", *base, sha]
+        )
+        for path, mode, blob in raw_files(raw):
+            scanner.add_file(path, blob, mode)
+    return scanner.hits
+
+
+def rev_list(args: list[str]) -> list[str]:
+    return git(["rev-list", "--reverse", *args]).decode().split()
 
 
 def check_range(rev_range: str, patterns: list[Pattern]) -> list[Hit]:
-    hits = check_diff([rev_range], patterns)
-    log = git(["log", "-z", "--format=%h%x1f%B", rev_range]).decode("utf-8", errors="replace")
-    for entry in filter(None, log.split("\0")):
-        short, _, body = entry.partition("\x1f")
-        hits += check_message(body, f"commit {short.strip()} message", patterns)
-    return hits
+    return check_commits(rev_list([rev_range, "--"]), patterns)
+
+
+def object_exists(sha: str) -> bool:
+    return subprocess.run(["git", "cat-file", "-e", f"{sha}^{{commit}}"], capture_output=True, check=False).returncode == 0
+
+
+def push_commits(local_sha: str, remote_sha: str) -> list[str]:
+    """Commits being pushed for one ref: new branches use what no remote has."""
+    if set(local_sha) == {"0"}:
+        return []  # deletion
+    if set(remote_sha or "0") != {"0"} and object_exists(remote_sha):
+        return rev_list([f"{remote_sha}..{local_sha}", "--"])
+    return rev_list([local_sha, "--not", "--remotes", "--"])
+
+
+def check_pre_push(stdin_text: str, patterns: list[Pattern]) -> list[Hit]:
+    shas: list[str] = []
+    lines = [ln.split() for ln in stdin_text.splitlines() if ln.strip()]
+    if lines:
+        for fields in lines:
+            if len(fields) != 4:
+                raise ConfigError("unexpected pre-push input")
+            shas += push_commits(fields[1], fields[3])
+    else:
+        to_ref = os.environ.get("PRE_COMMIT_TO_REF", "")
+        if not to_ref:
+            raise ConfigError("pre-push got no refs on stdin and no PRE_COMMIT_TO_REF")
+        shas += push_commits(to_ref, os.environ.get("PRE_COMMIT_FROM_REF", ""))
+    return check_commits(list(dict.fromkeys(shas)), patterns)
 
 
 def check_all(patterns: list[Pattern]) -> list[Hit]:
-    names = git(["ls-tree", "-r", "-z", "--name-only", "HEAD"]).decode("utf-8", errors="replace")
-    hits: list[Hit] = []
-    for path in filter(None, names.split("\0")):
-        hits += check_path(path, patterns)
-        data = git(["show", f"HEAD:{path}"], check=False)
-        if b"\0" in data[:8192]:
-            continue
-        for line_no, line in enumerate(data.decode("utf-8", errors="replace").splitlines(), start=1):
-            hits += check_text(line, f"{path}:{line_no}", patterns)
-    return hits
+    scanner = Scanner(patterns)
+    listing = git(["ls-tree", "-r", "-z", "HEAD"]).split(b"\0")
+    for entry in filter(None, listing):
+        meta, _, path = entry.partition(b"\t")
+        mode, _kind, sha = meta.decode().split()
+        scanner.add_file(path.decode("utf-8", errors="replace"), sha, mode)
+    return scanner.hits
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -233,6 +345,7 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument("--staged", action="store_true")
     mode.add_argument("--commit-msg", metavar="FILE")
     mode.add_argument("--range", metavar="A..B", dest="rev_range")
+    mode.add_argument("--pre-push", action="store_true", dest="pre_push")
     mode.add_argument("--all", action="store_true")
     args = parser.parse_args(argv)
 
@@ -244,20 +357,28 @@ def main(argv: list[str] | None = None) -> int:
     try:
         patterns = load_denylist(denylist)
         if args.staged:
-            hits = check_diff(["--cached"], patterns)
+            hits = check_staged(patterns)
         elif args.commit_msg:
-            text = Path(args.commit_msg).read_text(encoding="utf-8", errors="replace")
-            hits = check_message(text, "commit message", patterns)
+            try:
+                data = Path(args.commit_msg).read_bytes()
+            except OSError as exc:
+                raise ConfigError(f"commit message not readable ({exc.strerror or 'error'})") from exc
+            hits = scan_blob(data, "commit message", patterns)
+        elif args.pre_push:
+            stdin_text = "" if sys.stdin is None or sys.stdin.isatty() else sys.stdin.read()
+            hits = check_pre_push(stdin_text, patterns)
         elif args.rev_range:
             hits = check_range(args.rev_range, patterns)
         else:
             hits = check_all(patterns)
     except ConfigError as exc:
-        print(
-            f"check_client_data: {exc}. Create the private denylist at {denylist} "
-            "(one regex per line), or set CLIENT_DATA_CHECK=off if you hold no client data.",
-            file=sys.stderr,
+        hint = (
+            f" Create the private denylist at {denylist} (one regex per line),"
+            " or set CLIENT_DATA_CHECK=off if you hold no client data."
+            if "denylist" in str(exc)
+            else ""
         )
+        print(f"check_client_data: {exc}.{hint}", file=sys.stderr)
         return 1
 
     if hits:

@@ -19,10 +19,10 @@ repos:
         stages: [commit-msg]
       - id: client-data-push
         name: client data guard (commits being pushed)
-        entry: >-
-          sh -c 'if git rev-parse --verify -q "@{u}" >/dev/null;
-          then r="@{u}..HEAD"; else r="origin/main..HEAD"; fi;
-          exec python3 scripts/check_client_data.py --range "$r"'
+        # pre-commit passes the pushed refs as PRE_COMMIT_FROM_REF and
+        # PRE_COMMIT_TO_REF (only the first ref of a multi-ref push). For every
+        # ref, use scripts/git-hooks/pre-push (see CONTRIBUTING.md).
+        entry: python3 scripts/check_client_data.py --pre-push
         language: system
         pass_filenames: false
         always_run: true
