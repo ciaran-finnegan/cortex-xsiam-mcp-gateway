@@ -150,7 +150,7 @@ async def test_claude_code_structured_search_dry_run_builds_policy_checked_xql(m
     assert response["query"] == (
         'dataset = auth_logs | filter actor_effective_username contains "alice" '
         '| filter event_sub_type contains "fail" '
-        "| fields event_id, actor_effective_username, agent_hostname | limit 25"
+        "| fields event_id, actor_effective_username, agent_hostname | limit 26"
     )
     assert "translation" not in response
 
@@ -213,8 +213,9 @@ async def test_search_logs_compatibility_path_projects_and_bounds_upstream_rows(
     monkeypatch.setattr(get_config(), "dataset_query_max_rows", 2)
 
     async def fake_run(ctx, query, limit, **kwargs):
-        assert query.endswith("| fields event_id | limit 2")
-        assert limit == 2
+        # One row past the cap is fetched so has_more is exact.
+        assert query.endswith("| fields event_id | limit 3")
+        assert limit == 3
         return {
             "query_id": "query-1",
             "reply": {
@@ -223,6 +224,7 @@ async def test_search_logs_compatibility_path_projects_and_bounds_upstream_rows(
                     "data": [
                         {"event_id": "1", "unrequested": "hidden"},
                         {"event_id": "2", "unrequested": "hidden"},
+                        {"event_id": "3", "unrequested": "hidden"},
                     ]
                 },
             },
@@ -242,6 +244,8 @@ async def test_search_logs_compatibility_path_projects_and_bounds_upstream_rows(
     assert response["success"] == "true"
     assert response["returned"] == 2
     assert response["rows"] == [{"event_id": "1"}, {"event_id": "2"}]
+    assert response["has_more"] is True
+    assert response["has_more_certain"] is True
     assert "reply" not in response
 
 

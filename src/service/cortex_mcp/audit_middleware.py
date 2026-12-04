@@ -29,6 +29,8 @@ from usecase.script_run import SCRIPT_RUN_RULES
 from usecase.xql_errors import (
     clear_current_xql_error_class,
     get_current_xql_error_class,
+    get_current_xql_start_attempts,
+    get_current_xql_upstream_error,
     reset_current_xql_error_class,
 )
 
@@ -84,6 +86,8 @@ class ToolAuditMiddleware(Middleware):
                         error=e,
                         credential_summary=_credential_summary(selection),
                         xql_error_class=get_current_xql_error_class(),
+                        xql_upstream_error=get_current_xql_upstream_error(),
+                        xql_start_attempts=get_current_xql_start_attempts(),
                     )
                 )
                 raise
@@ -101,6 +105,8 @@ class ToolAuditMiddleware(Middleware):
                     result_summary=await _summarize_tool_result(result, context.fastmcp_context),
                     credential_summary=_credential_summary(selection),
                     xql_error_class=get_current_xql_error_class(),
+                    xql_upstream_error=get_current_xql_upstream_error(),
+                    xql_start_attempts=get_current_xql_start_attempts(),
                 )
             )
             return result

@@ -31,10 +31,12 @@ from usecase.dataset_query import (
 from usecase.helper_runtime import (
     DEFAULT_WINDOW_HOURS,
     HelperRun,
+    HelperUpstreamError,
     allowed_dataset_names,
     execute_query,
     refusal_response,
     run_plan,
+    upstream_error_response,
     window_timeframe,
 )
 from usecase.identity import resolve_mcp_context
@@ -211,7 +213,7 @@ async def dataset_health(
             *(_check_dataset(run, target, clamped_hours, include_samples) for target in targets), return_exceptions=True
         )
         for report in reports:
-            if isinstance(report, (DatasetAuthorizationError, ValueError, CostGuardRefusal)):
+            if isinstance(report, (DatasetAuthorizationError, ValueError, CostGuardRefusal, HelperUpstreamError)):
                 raise report
             if isinstance(report, BaseException):
                 logger.warning("dataset_health check failed: %s", type(report).__name__)
@@ -228,6 +230,8 @@ async def dataset_health(
         return response
     except CostGuardRefusal as e:
         return refusal_response(e, run)
+    except HelperUpstreamError as e:
+        return upstream_error_response(e, run)
     except (ValueError, DatasetAuthorizationError) as e:
         return {"success": False, "error": str(e), **({"provenance": run.provenance()} if run else {})}
     except CatalogueError:

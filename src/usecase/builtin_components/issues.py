@@ -32,10 +32,10 @@ from usecase.log_policy import (
     ensure_dataset_authorized,
     ensure_raw_xql_authorized,
 )
-from usecase.xql_builder import enforce_terminal_xql_limit
+from usecase.xql_builder import enforce_terminal_xql_limit, terminal_xql_limit
 from usecase.xql_discovery import extract_xql_rows
 from usecase.xql_executor import run_xql_query
-from usecase.xql_results import bound_result_rows, result_metadata
+from usecase.xql_results import bound_result_rows, completeness_fields, result_metadata
 
 logger = logging.getLogger(__name__)
 
@@ -163,6 +163,9 @@ async def execute_xql_query(ctx: Context,
         normalized_timeframe = normalize_timeframe(timeframe)
         safe_limit = min(max(int(result_limit), 1), get_config().dataset_query_max_rows)
         bounded_query = enforce_terminal_xql_limit(query, safe_limit)
+        # The analyst's query runs as written, so a result that reaches its own limit is reported as
+        # possibly incomplete rather than fetching a lookahead row.
+        page_limit = terminal_xql_limit(bounded_query)
         response_data = await run_xql_query(
             ctx,
             bounded_query,
@@ -174,9 +177,18 @@ async def execute_xql_query(ctx: Context,
         )
         if response_data.get("error"):
             return create_response(data=response_data, is_error=True)
-        rows, truncation = bound_result_rows(extract_xql_rows(response_data)[:safe_limit])
+        raw_rows = extract_xql_rows(response_data)
+        rows, truncation = bound_result_rows(raw_rows[:page_limit])
+        completeness = completeness_fields(
+            fetched=len(raw_rows),
+            page_limit=page_limit,
+            returned=len(rows),
+            lookahead=False,
+            response_data=response_data,
+        )
         return create_response(
             data={
+                **completeness,
                 "rows": rows,
                 "returned": len(rows),
                 "query_id": response_data.get("query_id"),
