@@ -50,7 +50,7 @@ from usecase.xql_discovery import (
 )
 from usecase.xql_errors import xql_error_details
 from usecase.xql_executor import run_xql_query
-from usecase.xql_results import bound_result_rows, result_metadata
+from usecase.xql_results import bound_result_rows, completeness_fields, result_metadata
 
 logger = logging.getLogger(__name__)
 
@@ -161,8 +161,9 @@ async def search_logs(
         context = _get_lifespan_context(ctx)
         policy_decision = ensure_dataset_authorized(context, dataset)
         normalized_timeframe = normalize_timeframe(timeframe)
-        safe_limit = min(max(int(limit), 1), get_config().dataset_query_max_rows)
-        xql = build_structured_xql(dataset, filters, fields, safe_limit)
+        # One slot is kept for a lookahead row, so a result cut at the limit is told apart from a complete one.
+        safe_limit = min(max(int(limit), 1), get_config().dataset_query_max_rows, MAX_XQL_RESULT_LIMIT - 1)
+        xql = build_structured_xql(dataset, filters, fields, safe_limit + 1)
 
         if dry_run:
             return create_response(
@@ -178,7 +179,7 @@ async def search_logs(
         response_data = await _run_xql_query(
             ctx,
             xql,
-            safe_limit,
+            safe_limit + 1,
             timeframe=normalized_timeframe.to_api(),
             approval=approval,
             tool="search_logs",
@@ -193,12 +194,21 @@ async def search_logs(
                 },
                 is_error=True,
             )
+        raw_rows = extract_xql_rows(response_data)
         rows, truncation = bound_result_rows(
-            extract_xql_rows(response_data)[:safe_limit],
+            raw_rows[:safe_limit],
             allowed_fields=tuple(fields),
+        )
+        completeness = completeness_fields(
+            fetched=len(raw_rows),
+            page_limit=safe_limit,
+            returned=len(rows),
+            lookahead=True,
+            response_data=response_data,
         )
         return create_response(
             data={
+                **completeness,
                 "dataset": dataset,
                 "rows": rows,
                 "returned": len(rows),

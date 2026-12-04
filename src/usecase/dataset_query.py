@@ -184,14 +184,17 @@ def build_dataset_xql(
     plan: DatasetQueryPlan,
     *,
     seek_values: list[Any] | None = None,
+    lookahead: bool = False,
 ) -> CompiledDatasetQuery:
+    """Compile a typed plan to XQL.
+
+    With ``lookahead``, or for a continuable row query, the query fetches one row or group more
+    than the page, so the caller can tell a complete result from one cut at the limit.
+    """
     config = get_config()
     dataset = validate_identifier(plan.dataset, "dataset")
-    maximum_page_size = (
-        MAX_XQL_RESULT_LIMIT - 1
-        if plan.mode == "rows" and plan.enable_continuation
-        else MAX_XQL_RESULT_LIMIT
-    )
+    fetch_extra = lookahead or (plan.mode == "rows" and plan.enable_continuation)
+    maximum_page_size = MAX_XQL_RESULT_LIMIT - 1 if fetch_extra else MAX_XQL_RESULT_LIMIT
     safe_limit = min(
         max(int(plan.limit), 1),
         config.dataset_query_max_rows,
@@ -259,7 +262,7 @@ def build_dataset_xql(
         if plan.order_by:
             query_parts.append("| sort " + _sort_terms(plan.order_by))
 
-    fetch_limit = safe_limit + 1 if plan.mode == "rows" and plan.enable_continuation else safe_limit
+    fetch_limit = safe_limit + 1 if fetch_extra else safe_limit
     query_parts.append(f"| limit {fetch_limit}")
     xql = " ".join(query_parts)
     if len(xql) > config.xql_max_query_chars:

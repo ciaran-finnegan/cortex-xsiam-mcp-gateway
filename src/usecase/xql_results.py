@@ -5,6 +5,50 @@ from config.config import get_config
 
 TRUNCATION_MARKER = "...<truncated>"
 
+# Fixed gateway text, never built from row content: it is read by the agent.
+INCOMPLETE_RESULT_WARNING = (
+    "INCOMPLETE RESULT: more rows or groups matched than this response returns. Do not conclude that an "
+    "event, value or entity is absent because it is not in these rows. Narrow the filter or timeframe, "
+    "aggregate with a count, or follow the continuation."
+)
+
+
+def completeness_fields(
+    *,
+    fetched: int,
+    page_limit: int,
+    returned: int,
+    lookahead: bool,
+    response_data: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Return the warning, ``has_more`` and ``total_matches`` fields for a row-returning result.
+
+    ``fetched`` is the number of rows XSIAM returned, ``page_limit`` the rows the caller asked for, and
+    ``returned`` the rows left after the response budget. With ``lookahead`` the query fetched one row
+    more than the page, so ``fetched > page_limit`` proves more rows exist. Without it, a result that
+    reaches the limit is reported as possibly incomplete. ``total_matches`` is a count, never row
+    content: ``relation`` ``eq`` is exact, ``gte`` a lower bound. XSIAM's ``number_of_results`` counts
+    results after the query's own limit stage, so it raises the bound but cannot replace a count.
+    """
+    if lookahead:
+        has_more = fetched > page_limit
+    else:
+        has_more = fetched >= page_limit
+    budget_cut = returned < min(fetched, page_limit)
+    reported = 0
+    reply = (response_data or {}).get("reply")
+    if isinstance(reply, dict) and isinstance(reply.get("number_of_results"), int) and not isinstance(
+        reply.get("number_of_results"), bool
+    ):
+        reported = max(reply["number_of_results"], 0)
+    total = {"value": max(fetched, reported), "relation": "gte" if has_more else "eq"}
+    fields: dict[str, Any] = {}
+    if has_more or budget_cut:
+        fields["incomplete_result_warning"] = INCOMPLETE_RESULT_WARNING
+    fields["has_more"] = has_more or budget_cut
+    fields["total_matches"] = total
+    return fields
+
 
 def bound_result_rows(
     rows: list[dict[str, Any]],

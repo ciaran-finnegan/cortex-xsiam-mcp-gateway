@@ -127,6 +127,7 @@ async def test_entity_activity_for_user_checks_only_allowed_datasets_with_user_f
     active = response["datasets_with_activity"]
     assert [item["dataset"] for item in active] == [SIGNIN]
     assert active[0]["events"] == 12 and active[0]["breakdown_by"] == "appDisplayName" and len(active[0]["samples"]) == 1
+    assert active[0]["samples_has_more"] is False
     assert "_sample" not in active[0]
     assert response["datasets_without_activity"] == [TRAFFIC]
     assert {call["dataset"] for call in fake.calls} == {SIGNIN, TRAFFIC}
@@ -287,3 +288,19 @@ async def test_entity_activity_reports_an_upstream_failure_instead_of_no_activit
     assert response["retryable"] is True and response["error_reference"] == "0" * 32
     assert "datasets_without_activity" not in response
     assert any(query.get("error_class") == "upstream_server_error" for query in response["provenance"]["queries"])
+
+
+@pytest.mark.asyncio
+async def test_entity_activity_flags_samples_that_reach_the_sample_limit(monkeypatch):
+    sample = {"_time": 1700000000000, "userPrincipalName": "user-a@example.com", "appDisplayName": "Portal"}
+    fake = FakeXsiam(
+        rows={
+            (SIGNIN, "summary"): [{"appDisplayName": "Portal", "events": 40, "last_seen": 1700000000000}],
+            (SIGNIN, "rows"): [dict(sample) for _ in range(activity.MAX_SAMPLE_ROWS)],
+        }
+    )
+    _install(monkeypatch, fake, [SIGNIN], [SIGNIN])
+
+    response = await activity.entity_activity(_ctx(), value="user-a@example.com")
+
+    assert response["datasets_with_activity"][0]["samples_has_more"] is True

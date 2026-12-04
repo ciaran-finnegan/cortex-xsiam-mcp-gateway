@@ -161,6 +161,7 @@ async def _add_samples(run: HelperRun, summary: dict[str, Any], timeframe) -> No
         for name in plan_parts["roles"].get(role, [])[:1]:
             if name not in fields and len(fields) < 8:
                 fields.append(name)
+    meta: dict[str, Any] = {}
     summary["samples"] = await run_plan(
         run,
         DatasetQueryPlan(
@@ -174,7 +175,10 @@ async def _add_samples(run: HelperRun, summary: dict[str, Any], timeframe) -> No
             limit=MAX_SAMPLE_ROWS,
         ),
         "recent_samples",
+        meta=meta,
     )
+    # The samples are the most recent records only; more may match.
+    summary["samples_has_more"] = bool(meta.get("has_more"))
 
 
 async def entity_activity(

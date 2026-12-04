@@ -225,7 +225,7 @@ Modes only narrow what `TOOL_ACCESS_POLICY` grants. See
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `DATASET_QUERY_MAX_ROWS` | `100` | Maximum rows or aggregate groups returned by one call; valid range 1-1000. Continuation pages reserve one XSIAM result slot for lookahead, so their effective maximum is 999. |
+| `DATASET_QUERY_MAX_ROWS` | `100` | Maximum rows or aggregate groups returned by one call; valid range 1-1000. `query_dataset`, `continue_dataset_query`, `search_logs` and `execute_xql_query` reserve one XSIAM result slot for a lookahead row that tells a cut result from a complete one, so their effective maximum is 999. |
 | `DATASET_QUERY_MAX_FIELDS` | `25` | Maximum projected fields. Unrequested fields are removed server-side. |
 | `DATASET_QUERY_MAX_FILTERS` | `20` | Maximum typed filters. |
 | `DATASET_QUERY_MAX_METRICS` | `8` | Maximum aggregate metrics. |

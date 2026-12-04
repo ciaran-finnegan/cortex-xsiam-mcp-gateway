@@ -488,7 +488,7 @@ async def test_query_dataset_returns_a_reserved_word_field_under_its_bare_name(m
         limit=1,
     )
 
-    assert seen["query"] == "dataset = identity_audit_raw | filter (`target` != null) | fields action, `target` | limit 1"
+    assert seen["query"] == "dataset = identity_audit_raw | filter (`target` != null) | fields action, `target` | limit 2"
     assert response["success"] is True
     assert response["rows"] == [{"action": "REVOKE", "target": '{"name":"analyst.one"}'}]
 
@@ -546,3 +546,55 @@ def test_fields_discovery_saw_as_arrays_convert_to_string_for_contains(monkeypat
     )
 
     assert '| filter (to_string(categories) contains "news")' in build_dataset_xql(plan).xql
+
+
+def _rows_reply(count, number_of_results=None):
+    reply = {"status": "SUCCESS", "results": {"data": [{"host_name": f"h{index}", "n": index} for index in range(count)]}}
+    if number_of_results is not None:
+        reply["number_of_results"] = number_of_results
+    return {"query_id": "query-limit", "reply": reply}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["rows", "aggregate"])
+async def test_query_dataset_flags_a_result_cut_at_the_limit_and_not_one_under_it(monkeypatch, mode):
+    monkeypatch.setattr(get_config(), "log_search_dataset_policy", '{"DataReader":["host_inventory"]}')
+    replies = iter([_rows_reply(4), _rows_reply(2)])
+    queries = []
+
+    async def fake_run(ctx, query, result_limit, **kwargs):
+        queries.append((query, result_limit))
+        return next(replies)
+
+    monkeypatch.setattr(datasets, "run_xql_query", fake_run)
+    shape = (
+        {"fields": ["host_name"]}
+        if mode == "rows"
+        else {"metrics": [QueryMetric(function="count", alias="n")], "group_by": ["host_name"]}
+    )
+    call = dict(dataset="host_inventory", mode=mode, timeframe=QueryTimeframe(relative_ms=60_000), limit=3, **shape)
+
+    cut = await datasets.query_dataset(_ctx(), **call)
+    complete = await datasets.query_dataset(_ctx(), **call)
+
+    # One lookahead row beyond the requested limit tells the two apart.
+    assert [limit for _query, limit in queries] == [4, 4] and queries[0][0].endswith("| limit 4")
+    assert next(iter(cut)) == "incomplete_result_warning"
+    assert "Do not conclude" in cut["incomplete_result_warning"]
+    assert cut["returned"] == 3 and cut["has_more"] is True
+    assert cut["total_matches"] == {"value": 4, "relation": "gte"}
+    assert "incomplete_result_warning" not in complete
+    assert complete["has_more"] is False and complete["total_matches"] == {"value": 2, "relation": "eq"}
+    expected_reason = "continuation_not_enabled" if mode == "rows" else "aggregate_raise_limit_or_narrow"
+    assert cut["continuation"] == {"available": False, "reason": expected_reason}
+
+
+@pytest.mark.asyncio
+async def test_query_dataset_dry_run_shows_the_lookahead_limit_that_would_run(monkeypatch):
+    monkeypatch.setattr(get_config(), "log_search_dataset_policy", '{"DataReader":["host_inventory"]}')
+
+    response = await datasets.query_dataset(
+        _ctx(), dataset="host_inventory", fields=["host_name"], timeframe=QueryTimeframe(relative_ms=60_000), limit=3, dry_run=True
+    )
+
+    assert response["xql"].endswith("| limit 4")

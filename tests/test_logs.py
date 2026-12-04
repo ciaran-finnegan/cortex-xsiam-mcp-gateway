@@ -1,6 +1,11 @@
-import pytest
+import json
 
+import pytest
+from fake_context import fake_context
+
+from config.config import get_config
 from entities.MCPContext import MCPContext
+from usecase.builtin_components import issues, logs
 from usecase.log_policy import DatasetAuthorizationError, ensure_dataset_authorized
 from usecase.xql_builder import build_structured_xql
 
@@ -92,3 +97,64 @@ def test_build_structured_xql_converts_alerts_user_name_to_string_for_contains()
     )
 
     assert query == 'dataset = alerts | filter to_string(user_name) contains "user-a" | fields alert_name, user_name | limit 5'
+
+
+def _log_ctx():
+    return fake_context(groups=("Security",), auth_headers={"Authorization": "test-key", "X-XDR-AUTH-ID": "test-id"})
+
+
+def _reply(count, number_of_results=None):
+    reply = {"status": "SUCCESS", "results": {"data": [{"event_id": str(index)} for index in range(count)]}}
+    if number_of_results is not None:
+        reply["number_of_results"] = number_of_results
+    return {"query_id": "query-1", "reply": reply}
+
+
+@pytest.mark.asyncio
+async def test_search_logs_flags_a_result_cut_at_the_limit_and_not_one_under_it(monkeypatch):
+    monkeypatch.setattr(get_config(), "log_search_dataset_policy", '{"Security":["host_inventory"]}')
+    replies = iter([_reply(4), _reply(3)])
+    submitted = []
+
+    async def fake_run(ctx, query, result_limit, **kwargs):
+        submitted.append((query, result_limit))
+        return next(replies)
+
+    monkeypatch.setattr(logs, "run_xql_query", fake_run)
+    arguments = {"dataset": "host_inventory", "fields": ["event_id"], "timeframe": {"relative_ms": 3_600_000}, "limit": 3}
+
+    cut = json.loads(await logs.search_logs(_log_ctx(), **arguments))
+    complete = json.loads(await logs.search_logs(_log_ctx(), **arguments))
+
+    assert submitted[0] == ("dataset = host_inventory | fields event_id | limit 4", 4)
+    assert next(iter(cut)) == "incomplete_result_warning"
+    assert cut["returned"] == 3 and cut["has_more"] is True
+    assert cut["total_matches"] == {"value": 4, "relation": "gte"}
+    assert "incomplete_result_warning" not in complete
+    assert complete["has_more"] is False and complete["total_matches"] == {"value": 3, "relation": "eq"}
+
+
+@pytest.mark.asyncio
+async def test_execute_xql_query_flags_a_result_cut_at_its_limit_and_not_one_under_it(monkeypatch):
+    monkeypatch.setattr(get_config(), "identity_auth_mode", "none")
+    monkeypatch.setattr(get_config(), "raw_xql_privileged_groups", "Security")
+    monkeypatch.setattr(get_config(), "log_search_dataset_policy", '{"Security":["*"]}')
+    replies = iter([_reply(3), _reply(2, number_of_results=2)])
+    submitted = []
+
+    async def fake_run(ctx, query, result_limit, **kwargs):
+        submitted.append((query, result_limit))
+        return next(replies)
+
+    monkeypatch.setattr(issues, "run_xql_query", fake_run)
+    query = "dataset = host_inventory | fields event_id | limit 2"
+
+    cut = json.loads(await issues.execute_xql_query(_log_ctx(), query, timeframe={"relative_ms": 3_600_000}))
+    complete = json.loads(await issues.execute_xql_query(_log_ctx(), query, timeframe={"relative_ms": 3_600_000}))
+
+    # The caller's own limit stays the page size; one more row is fetched to see past it.
+    assert submitted[0] == ("dataset = host_inventory | fields event_id | limit 3", 3)
+    assert next(iter(cut)) == "incomplete_result_warning"
+    assert cut["returned"] == 2 and cut["has_more"] is True
+    assert "incomplete_result_warning" not in complete
+    assert complete["has_more"] is False and complete["total_matches"] == {"value": 2, "relation": "eq"}

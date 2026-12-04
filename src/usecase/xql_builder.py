@@ -62,8 +62,8 @@ def _format_xql_value(value) -> str:
 # Operators that compare text. XSIAM refuses them on a field that is not a plain string.
 STRING_MATCH_OPERATORS = frozenset({"contains", "not_contains", "regex", "not_regex"})
 
-# Fields that hold arrays rather than strings on XSIAM tenants, so contains and regex fail on them
-# unless the field is converted with to_string first. alerts.host_name and alerts.user_name were seen
+# Fields that are not plain strings on XSIAM tenants (arrays on the tenants seen so far), so contains
+# and regex fail on them unless the field is converted with to_string first. alerts.host_name and alerts.user_name were seen
 # failing a typed contains filter while the same filter on to_string(...) ran. Converting a field that
 # is already a string is harmless, so a wrong entry costs nothing.
 BUILTIN_STRING_CAST_FIELDS: dict[str, frozenset[str]] = {
@@ -195,6 +195,22 @@ def enforce_terminal_xql_limit(query: str, maximum: int) -> str:
         raise ValueError("Raw XQL terminal limit must be at least 1")
     safe_limit = min(requested, max(int(maximum), 1), MAX_XQL_RESULT_LIMIT)
     return normalized[: match.start(1)] + str(safe_limit)
+
+
+def terminal_xql_limit(bounded_query: str) -> int:
+    """Return the terminal limit of a query that ``enforce_terminal_xql_limit`` has already bounded."""
+    match = TERMINAL_LIMIT_RE.search(bounded_query)
+    if not match:
+        raise ValueError("Raw XQL must end with a numeric '| limit N' stage")
+    return int(match.group(1))
+
+
+def replace_terminal_xql_limit(bounded_query: str, limit: int) -> str:
+    """Set the terminal limit of an already bounded query, capped at the XSIAM result limit."""
+    match = TERMINAL_LIMIT_RE.search(bounded_query)
+    if not match:
+        raise ValueError("Raw XQL must end with a numeric '| limit N' stage")
+    return bounded_query[: match.start(1)] + str(min(max(int(limit), 1), MAX_XQL_RESULT_LIMIT))
 
 
 def build_structured_xql(

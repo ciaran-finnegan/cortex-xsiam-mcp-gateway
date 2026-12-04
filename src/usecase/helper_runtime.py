@@ -298,8 +298,13 @@ async def run_generated_xql(
     return rows
 
 
-async def run_plan(run: HelperRun, plan: DatasetQueryPlan, purpose: str) -> list[dict[str, Any]]:
+async def run_plan(
+    run: HelperRun, plan: DatasetQueryPlan, purpose: str, *, meta: dict[str, Any] | None = None
+) -> list[dict[str, Any]]:
     """Execute one typed plan under policy and output budgets. Returns bounded rows; errors return [].
+
+    When ``meta`` is given, it receives ``has_more``: true when the rows reached the plan's limit or
+    the response budget cut them, so more may exist.
 
     The plan must carry a timeframe: the gateway applies no default window, so a helper that
     builds a plan without one is a programming error, not a query to run.
@@ -315,11 +320,14 @@ async def run_plan(run: HelperRun, plan: DatasetQueryPlan, purpose: str) -> list
         record["error"] = True
         run.queries.append(record)
         return []
+    raw_rows = extract_xql_rows(response)
     rows, _budget = bound_result_rows(
-        extract_xql_rows(response)[: compiled.page_limit],
+        raw_rows[: compiled.page_limit],
         hidden_fields=compiled.hidden_fields,
         allowed_fields=_output_fields(plan),
     )
+    if meta is not None:
+        meta["has_more"] = len(raw_rows) >= compiled.page_limit or len(rows) < min(len(raw_rows), compiled.page_limit)
     record["returned"] = len(rows)
     run.queries.append(record)
     return rows
