@@ -490,6 +490,30 @@ async def test_builtin_deny_list(fetcher, audit_events, path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/etc//shadow",
+        "//etc/shadow",
+        "/etc/./shadow",
+        "/proc/self/root/etc/shadow",
+        "C:\\Windows\\System32\\config\\\\SAM",
+        "C:\\Windows/System32//config\\SAM",
+        "C:\\Windows\\System32\\config\\SAM.",
+        "C:\\Windows\\System32\\config\\SAM ",
+        "C:\\Windows\\System32\\config\\SAM::$DATA",
+        "C:\\Windows\\System32\\config\\SECURI~1",
+        "C:\\Users\\user1\\.ssh.\\id_rsa",
+    ],
+)
+async def test_equivalent_spellings_cannot_bypass_the_deny_list(fetcher, path):
+    result = await _call(paths=[path])
+
+    assert result["rule"] in ("invalid_request", "path_denied")
+    assert fetcher.requests == []
+
+
+@pytest.mark.asyncio
 async def test_operator_deny_list_adds_to_the_builtin_one(monkeypatch, fetcher):
     monkeypatch.setattr(get_config(), "file_retrieval_denied_paths", json.dumps(["C:\\ProgramData\\acme\\*.log"]))
 

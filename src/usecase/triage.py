@@ -159,6 +159,7 @@ _CASE_ID = re.compile(r"[0-9]{1,18}")
 _ALERT_ID = re.compile(r"[0-9]{1,18}")
 _WINDOWS_PATH = re.compile(r"[A-Za-z]:\\[^*?\"<>|]*")
 _POSIX_PATH = re.compile(r"/[^*?]*")
+_SHORT_NAME = re.compile(r"~[0-9]")
 
 # Credential stores, directory databases and browser or key material. Always refused; the
 # operator's FILE_RETRIEVAL_DENIED_PATHS adds to this list. Matched case-insensitively against
@@ -189,6 +190,8 @@ BUILTIN_DENIED_PATHS: tuple[str, ...] = (
     "/etc/shadow",
     "/etc/gshadow",
     "/etc/sudoers",
+    # /proc/<pid>/root and /proc/<pid>/cwd reach any file under another spelling.
+    "/proc/*",
     "*/lsass*.dmp",
 )
 
@@ -636,9 +639,7 @@ def validate_paths(paths: Any, *, limit: int, denied: tuple[str, ...]) -> list[s
             raise ValueError(
                 "paths must be exact absolute paths (C:\\dir\\file or /dir/file) with no wildcard characters"
             )
-        segments = re.split(r"[\\/]", path)
-        if any(segment in ("..", ".") for segment in segments) or path.endswith(("/", "\\")):
-            raise ValueError("paths must name a file: no '.' or '..' segments and no trailing separator")
+        _check_canonical(path)
         normalised = _normalise_path(path)
         if any(fnmatch.fnmatchcase(normalised, pattern) for pattern in denied):
             raise PermissionError(path)
@@ -647,6 +648,29 @@ def validate_paths(paths: Any, *, limit: int, denied: tuple[str, ...]) -> list[s
         if len(unique) > limit:
             raise OverflowError(f"an action may retrieve at most {limit} files (FILE_RETRIEVAL_MAX_PATHS)")
     return unique
+
+
+def _check_canonical(path: str) -> None:
+    """Refuse any spelling that names a file other than literally, so the deny list sees the canonical path.
+
+    Both platforms: no empty, '.' or '..' segment (so no doubled separator) and no trailing
+    separator. Windows: no alternate data stream or second colon, no segment ending in a dot or
+    a space (Windows strips them), and no 8.3 short-name segment such as ``SECURI~1``.
+    """
+    windows = bool(_WINDOWS_PATH.fullmatch(path))
+    body = path[3:] if windows else path[1:]
+    segments = re.split(r"[\\/]", body)
+    if any(segment in ("", ".", "..") for segment in segments):
+        raise ValueError(
+            "paths must be canonical: no repeated separators, no '.' or '..' segments and no trailing separator"
+        )
+    if windows:
+        if ":" in body:
+            raise ValueError("Windows paths must not name an alternate data stream (no ':' after the drive)")
+        if any(segment.endswith((".", " ")) for segment in segments):
+            raise ValueError("Windows path segments must not end with a dot or a space")
+        if any(_SHORT_NAME.search(segment) for segment in segments):
+            raise ValueError("Windows paths must use long names, not 8.3 short names such as PROGRA~1")
 
 
 async def _check_file_access(attempt: _Attempt) -> None:
