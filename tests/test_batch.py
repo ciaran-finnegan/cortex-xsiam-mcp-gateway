@@ -162,3 +162,20 @@ async def test_command_refuses_to_run_without_environment_credentials(monkeypatc
         await cli.run_batch_command(args)
 
     assert exit_info.value.code == 2
+
+
+def test_json_string_failures_count_as_failed_calls():
+    from types import SimpleNamespace
+
+    from batch import _summarise
+
+    def reply(text):
+        return SimpleNamespace(structured_content=None, content=[SimpleNamespace(text=text)], is_error=False)
+
+    denied = _summarise("search_logs", reply('{"error": "Dataset not allowed", "success": "false"}'))
+    fine = _summarise("search_logs", reply('{"rows": [], "success": "true"}'))
+    plain = _summarise("search_logs", reply("not json"))
+
+    assert denied["ok"] is False and denied["result"]["error"] == "Dataset not allowed"
+    assert fine["ok"] is True and fine["result"]["rows"] == []
+    assert plain["ok"] is True and plain["result"] == "not json"

@@ -59,12 +59,22 @@ def parse_batch_input(text: str) -> list[BatchCall]:
 
 
 def _summarise(tool: str, result: Any) -> dict[str, Any]:
-    """Shape one call's outcome. The result is the tool's own response, unchanged."""
-    if isinstance(result.structured_content, dict):
-        payload: Any = result.structured_content
-    else:
+    """Shape one call's outcome. The result is the tool's own response, unchanged.
+
+    Some tools return a JSON string with ``"success": "false"`` instead of setting the MCP
+    error flag, so a text payload is decoded and both spellings of failure are recognised.
+    """
+    payload: Any = result.structured_content if isinstance(result.structured_content, dict) else None
+    if payload is None:
         payload = "\n".join(getattr(block, "text", "") for block in result.content if getattr(block, "text", None))
-    failed = bool(result.is_error) or (isinstance(payload, dict) and payload.get("success") is False)
+        try:
+            decoded = json.loads(payload)
+        except json.JSONDecodeError:
+            decoded = None
+        if isinstance(decoded, dict):
+            payload = decoded
+    success = payload.get("success") if isinstance(payload, dict) else None
+    failed = bool(result.is_error) or success is False or (isinstance(success, str) and success.strip().lower() == "false")
     return {"tool": tool, "ok": not failed, "is_error": bool(result.is_error), "result": payload}
 
 
