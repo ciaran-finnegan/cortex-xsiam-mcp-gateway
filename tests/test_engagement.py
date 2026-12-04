@@ -13,7 +13,7 @@ from entities.MCPContext import MCPContext
 from pkg.util import MAIN_DIR
 from service.cortex_mcp import audit_middleware
 from service.cortex_mcp.server import SERVER_INSTRUCTIONS, create_mcp_server
-from usecase import engagement, xql_executor
+from usecase import cost_guard, engagement, xql_executor
 from usecase.builtin_components.datasets import DatasetsModule
 from usecase.builtin_components.engagement import EngagementModule
 from usecase.builtin_components.issues import IssuesModule
@@ -896,3 +896,101 @@ async def test_server_instructions_and_mode_specific_guidance(gateway):
     assert hunt["engagement"]["default_result_shape"] == "aggregate"
     assert any("Aggregate first" in step for step in hunt["engagement"]["workflow"])
     assert hunt["workflow"] == unset["workflow"]
+
+
+# --- Session budget enforcement and case spend ---
+
+
+def _budget_policy(monkeypatch, units):
+    monkeypatch.setattr(
+        get_config(), "engagement_mode_policy", json.dumps({"operations": {"session_budget_units": units}})
+    )
+
+
+@pytest.mark.asyncio
+async def test_session_budget_refuses_with_the_cost_guard_shape_and_cannot_be_approved(gateway, monkeypatch):
+    _budget_policy(monkeypatch, 0.5)
+    guard_events = []
+
+    async def capture_guard_event(event):
+        guard_events.append(event)
+
+    monkeypatch.setattr(cost_guard, "emit_audit_event", capture_guard_event)
+    server = gateway(fetcher=QueryFetcher(query_cost=0.4))
+    arguments = {"dataset": "host_inventory", "fields": ["host_name"], "timeframe": WINDOW}
+    async with Client(server) as client:
+        await client.call_tool("set_engagement", {"mode": "operations"})
+        first = _payload(await client.call_tool("query_dataset", arguments))
+        second = _payload(
+            await client.call_tool("query_dataset", {**arguments, "fields": ["host_name", "os"], "approval": "yes, approved"})
+        )
+        state = _payload(await client.call_tool("get_engagement", {}))
+
+    assert first["success"] is True and first["quota"]["actual_units"] == 0.4
+    assert second["error"] == "cost_guard" and second["rule"] == "budget"
+    assert second["executed"] is False and second["approval"] is not None
+    assert "session budget" in second["message"]
+    assert state["session_spend"]["units"] == 0.4
+    assert state["session_spend"]["budget_remaining_units"] == 0.1
+    assert [event["cost_guard"]["rule"] for event in guard_events if event["cost_guard"].get("rule")] == ["budget"]
+
+
+@pytest.mark.asyncio
+async def test_case_spend_follows_the_case_across_sessions(gateway, monkeypatch, tmp_path):
+    monkeypatch.setattr(get_config(), "engagement_store_dir", str(tmp_path / "cases"))
+    _budget_policy(monkeypatch, 0.5)
+    server = gateway(fetcher=QueryFetcher(query_cost=0.4))
+    arguments = {"dataset": "host_inventory", "fields": ["host_name"], "timeframe": WINDOW}
+    async with Client(server) as client:
+        await client.call_tool("set_engagement", {"mode": "operations", "case_id": "BUD-1"})
+        assert _payload(await client.call_tool("query_dataset", arguments))["success"] is True
+    async with Client(server) as client:
+        await client.call_tool("set_engagement", {"mode": "operations", "case_id": "BUD-1"})
+        state = _payload(await client.call_tool("get_engagement", {}))
+        refused = _payload(await client.call_tool("query_dataset", {**arguments, "fields": ["host_name", "os"]}))
+    async with Client(server) as client:
+        await client.call_tool("set_engagement", {"mode": "operations", "case_id": "BUD-2"})
+        other_case = _payload(await client.call_tool("query_dataset", {**arguments, "fields": ["os"]}))
+
+    assert state["session_spend"]["units"] == 0.0
+    assert state["case_spend"] == {"case_id": "BUD-1", "units": 0.4, "query_count": 1}
+    assert state["session_spend"]["budget_remaining_units"] == 0.1
+    assert state["budget_basis"] == "case"
+    assert refused["error"] == "cost_guard" and refused["rule"] == "budget"
+    assert "case" in refused["message"]
+    assert other_case["success"] is True
+
+
+def test_case_spend_is_principal_scoped_and_survives_the_query_cap(tmp_path):
+    store = engagement.CaseStore(tmp_path)
+    owner = MCPContext(auth_headers={}, principal_id="analyst-a@example.test", groups=("Security",))
+    other = MCPContext(auth_headers={}, principal_id="analyst-b@example.test", groups=("Security",))
+    for _ in range(engagement.MAX_CASE_QUERIES + 5):
+        store.update(owner, "BUD-3", lambda case: engagement._record_case_query(case, {"units": 0.01}))
+
+    case = store.read(owner, "BUD-3")
+    assert len(case["queries"]) == engagement.MAX_CASE_QUERIES
+    assert case["spend"]["units"] == round(0.01 * (engagement.MAX_CASE_QUERIES + 5), 6)
+    assert store.read(other, "BUD-3") is None
+    store.update(other, "BUD-3", lambda c: engagement._record_case_query(c, {"units": 1.0}))
+    assert store.read(owner, "BUD-3")["spend"]["units"] == case["spend"]["units"]
+    assert store.read(other, "BUD-3")["spend"]["units"] == 1.0
+
+
+@pytest.mark.asyncio
+async def test_seed_estimate_notice_appears_once_per_session_without_a_tenant_pack(gateway, monkeypatch, tmp_path):
+    monkeypatch.setattr(get_config(), "tenant_pack_dir", "")
+    server = gateway(fetcher=QueryFetcher())
+    async with Client(server) as client:
+        first = _payload(await client.call_tool("set_engagement", {"mode": "operations"}))
+        second = _payload(await client.call_tool("set_engagement", {"mode": "threat_hunt"}))
+    async with Client(server) as client:
+        new_session = _payload(await client.call_tool("set_engagement", {"mode": "operations"}))
+    monkeypatch.setattr(get_config(), "tenant_pack_dir", str(tmp_path / "pack"))
+    async with Client(server) as client:
+        with_pack = _payload(await client.call_tool("set_engagement", {"mode": "operations"}))
+
+    assert "seed values" in first["cost_estimates_notice"]
+    assert "cost_estimates_notice" not in second
+    assert "cost_estimates_notice" in new_session
+    assert "cost_estimates_notice" not in with_pack

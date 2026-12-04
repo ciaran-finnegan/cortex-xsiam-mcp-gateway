@@ -326,8 +326,16 @@ tier map and bands against the `actual_units` each result records.
 When learning is enabled and the learned cost table has an active entry for a
 single-dataset query's dataset, window bucket and selectivity, the guard uses
 its units instead of the seed band: `high_units` is the learned high, but never
-below the seed band's low bound, so learned data can raise an estimate freely
-and lower it only to that floor. An entry built only from the
+below the seed band's low bound unless the entry was measured by the gateway
+from at least 3 observations, in which case it may go below the seed band but
+never below its own measured high (or 0.001 units). Learned data can therefore
+raise an estimate freely and correct a seed band that runs far above real cost.
+The reserve check still uses the estimate's high bound. With no tenant pack
+(`TENANT_PACK_DIR`) or with learning off, every estimate is a seed value: the
+gateway warns at start-up and `set_engagement` says so once per session
+(`cost_estimates_notice`). `actual_units_approximate` is true in a result's
+`quota` block when `actual_units` comes from the drop in remaining quota, which
+other gateway processes on the same tenant also move. An entry built only from the
 [history backfill](LEARNING.md#history-backfill) can raise the estimate but not
 lower it. The class, and so the long-running-slot rule, stays the seed class. The estimate's `factors` then carry
 `units_source: "learned"` and the entry id.

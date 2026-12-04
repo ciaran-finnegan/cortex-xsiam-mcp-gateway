@@ -324,7 +324,8 @@ def check_pre_push(stdin_text: str, patterns: list[Pattern]) -> list[Hit]:
     else:
         to_ref = os.environ.get("PRE_COMMIT_TO_REF", "")
         if not to_ref:
-            raise ConfigError("pre-push got no refs on stdin and no PRE_COMMIT_TO_REF")
+            # git sends no refs when there is nothing new to push ("Everything up-to-date").
+            return []
         shas += push_commits(to_ref, os.environ.get("PRE_COMMIT_FROM_REF", ""))
     return check_commits(list(dict.fromkeys(shas)), patterns)
 

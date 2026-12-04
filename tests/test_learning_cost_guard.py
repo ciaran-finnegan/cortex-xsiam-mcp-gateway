@@ -98,15 +98,17 @@ def test_learner_recalibration_query_is_light_by_default():
 
 
 @pytest.mark.parametrize(
-    "learned_high, learned_median, expected_high, expected_low",
+    "learned_high, learned_median, observations, expected_high, expected_low",
     [
-        (6.0, 4.0, 6.0, 4.0),  # learned above the seed band raises the estimate
-        (1.2, 0.8, 1.2, 0.8),  # learned inside the band lowers it
-        (0.01, 0.005, 0.05, 0.05),  # learned below the band stops at the seed low bound
+        (6.0, 4.0, 4, 6.0, 4.0),  # learned above the seed band raises the estimate
+        (1.2, 0.8, 4, 1.2, 0.8),  # learned inside the band lowers it
+        (0.01, 0.005, 2, 0.05, 0.05),  # too few observations stop at the seed low bound
+        (0.01, 0.005, 4, 0.01, 0.005),  # enough measured observations may go below the seed band
+        (0.0, 0.0, 9, 0.001, 0.001),  # but never to zero
     ],
 )
-def test_learned_cost_replaces_the_seed_units_within_the_seed_floor(
-    monkeypatch, learned_high, learned_median, expected_high, expected_low
+def test_learned_cost_replaces_the_seed_units_and_may_go_below_the_seed_band_when_measured(
+    monkeypatch, learned_high, learned_median, observations, expected_high, expected_low
 ):
     lookups = []
 
@@ -116,7 +118,7 @@ def test_learned_cost_replaces_the_seed_units_within_the_seed_floor(
             "entry_id": "cost_table:synthetic",
             "median_units": learned_median,
             "high_units": learned_high,
-            "observations": 4,
+            "observations": observations,
             "confidence": "medium",
             "units_source": "query_cost",
         }
@@ -131,6 +133,7 @@ def test_learned_cost_replaces_the_seed_units_within_the_seed_floor(
     assert lookups == [("sample_auth_logs", "le_30d", "selective")]
     assert estimate.cost_class == "medium"
     assert (estimate.high_units, estimate.low_units) == (expected_high, expected_low)
+    assert estimate.high_units >= learned_high  # never below the measured cost of the shape
     assert estimate.factors["units_source"] == "learned"
     assert estimate.factors["learned_entry_id"] == "cost_table:synthetic"
 

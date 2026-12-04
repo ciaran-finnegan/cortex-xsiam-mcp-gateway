@@ -457,10 +457,33 @@ def test_pre_push_env_vars_from_pre_commit(repo: Path, denylist: Path) -> None:
     assert clean.returncode == 0
 
 
-def test_pre_push_with_no_refs_fails_closed(repo: Path, denylist: Path) -> None:
+def test_pre_push_with_nothing_to_send_passes(repo: Path, denylist: Path) -> None:
+    # git passes no refs on stdin when there is nothing new to push.
     result = push_check(repo, denylist, "")
+    assert result.returncode == 0
+    assert "no refs" not in result.stderr
+
+
+def test_pre_push_with_nothing_to_send_still_needs_the_denylist(repo: Path, tmp_path: Path) -> None:
+    result = push_check(repo, tmp_path / "missing.txt", "")
     assert result.returncode == 1
-    assert "PRE_COMMIT_TO_REF" in result.stderr
+
+
+def test_native_pre_push_hook_passes_an_up_to_date_push(repo: Path, denylist: Path, tmp_path: Path) -> None:
+    bare = tmp_path / "remote.git"
+    run(tmp_path, "git", "init", "-q", "--bare", str(bare))
+    run(repo, "git", "remote", "add", "origin", str(bare))
+    run(repo, "git", "push", "-q", "origin", "main")
+    (repo / "scripts").mkdir()
+    shutil.copy(SCRIPT, repo / "scripts" / "check_client_data.py")
+    hook = repo / ".git" / "hooks" / "pre-push"
+    shutil.copy(SCRIPT.parent / "git-hooks" / "pre-push", hook)
+    hook.chmod(0o755)
+    env = {**os.environ, "CLIENT_DATA_DENYLIST": str(denylist)}
+    env.pop("CLIENT_DATA_CHECK", None)
+    result = subprocess.run(["git", "push", "origin", "main"], cwd=repo, env=env, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert "no refs" not in result.stderr
 
 
 def test_native_pre_push_hook_blocks_real_push(repo: Path, denylist: Path, tmp_path: Path) -> None:

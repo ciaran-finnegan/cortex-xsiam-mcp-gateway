@@ -91,6 +91,7 @@ async def async_main(transport: Transport):
 
     validate_transport_security(transport)
     cost_guard.warn_if_daily_quota_unset()
+    cost_guard.warn_if_estimates_are_seed_values()
 
     loop = asyncio.get_running_loop()
 

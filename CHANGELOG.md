@@ -4,6 +4,21 @@ This project follows a lightweight changelog format until stable releases begin.
 
 ## Unreleased
 
+- The mode's `session_budget_units` is now enforced by the cost guard (rule
+  `budget`, same refusal shape and audit event as the other rules, not
+  approvable, reserve unchanged). With `ENGAGEMENT_STORE_DIR` set, query spend is
+  also kept in the principal-scoped case file, so the budget follows a case
+  across sessions; `get_engagement` returns `case_spend` and `budget_basis`
+  beside `session_spend` (#91).
+- Learned cost entries measured by the gateway from at least 3 observations may
+  now lower an estimate below its seed band (never below the measured high), so
+  an over-high seed band can be corrected. `set_engagement` returns
+  `cost_estimates_notice` once per session, and start-up warns, when no tenant
+  pack is configured and estimates are seed values. `quota.actual_units_approximate`
+  marks a quota-delta figure (#92).
+- Fixed `scripts/check_client_data.py --pre-push` failing with "got no refs on
+  stdin" when there is nothing new to push; CONTRIBUTING.md notes that branches
+  older than the hook need `dev` merged in before committing.
 - Added `get_case_details` and `get_alert_playbook_run` (read-only) and
   `retrieve_endpoint_files` (off by default, group-, mode- and approval-gated,
   results saved privately on the gateway host and described by size and

@@ -407,6 +407,67 @@ async def get_session_spend(ctx: Any, principal: MCPContext) -> dict[str, Any]:
     return summarize_spend((record or {}).get("queries", []))
 
 
+def _case_spend_units(case: dict[str, Any]) -> float:
+    """Units recorded against a case. A running total outlives the capped query list."""
+    spend = case.get("spend")
+    if isinstance(spend, dict) and isinstance(spend.get("units"), (int, float)):
+        return round(float(spend["units"]), 6)
+    return float(summarize_spend(case.get("queries", []))["units"])
+
+
+def _record_case_query(case: dict[str, Any], entry: dict[str, Any]) -> None:
+    total = _case_spend_units(case)
+    count = int((case.get("spend") or {}).get("query_count", len(case.get("queries", []))))
+    units = entry.get("units")
+    case["spend"] = {
+        "units": round(total + (float(units) if isinstance(units, (int, float)) else 0.0), 6),
+        "query_count": count + 1,
+    }
+    _append_capped(case, "queries", entry, MAX_CASE_QUERIES)
+
+
+async def get_case_spend(ctx: Any, principal: MCPContext) -> dict[str, Any] | None:
+    """Units recorded on the current case across every session, or None without a case file.
+
+    Reads only the caller's own case file, so spend never crosses principals.
+    """
+    store = get_engagement_store()
+    if store is None:
+        return None
+    record = await _load_session_record(ctx, owner_key(principal))
+    case_id = Engagement.model_validate((record or {}).get("engagement") or {}).case_id
+    if not case_id:
+        return None
+    case = store.read(principal, case_id)
+    return {
+        "case_id": case_id,
+        "units": _case_spend_units(case) if case else 0.0,
+        "query_count": int(((case or {}).get("spend") or {}).get("query_count", len((case or {}).get("queries", [])))),
+    }
+
+
+async def take_seed_estimate_notice(ctx: Any, principal: MCPContext) -> str | None:
+    """Return the seed-estimate notice once per session when no tenant pack is configured."""
+    config = get_config()
+    if config.tenant_pack_dir.strip() and config.learning_enabled:
+        return None
+    owner = owner_key(principal)
+    async with _session_lock(ctx):
+        record = await _load_session_record(ctx, owner)
+        if record is None or record.get("seed_notice_shown"):
+            return None
+        record["seed_notice_shown"] = True
+        await _save_session_record(ctx, owner, record)
+    return SEED_ESTIMATE_NOTICE
+
+
+SEED_ESTIMATE_NOTICE = (
+    "No tenant pack is configured (TENANT_PACK_DIR) or learning is off, so query cost estimates are seed values "
+    "and are not corrected from measured cost. Seed estimates can run well above the real cost; the quota block "
+    "of each result shows the measured actual_units."
+)
+
+
 def summarize_spend(queries: list[dict[str, Any]]) -> dict[str, Any]:
     known = [entry["units"] for entry in queries if isinstance(entry.get("units"), (int, float))]
     return {
@@ -453,7 +514,7 @@ async def record_query_telemetry(
             await _save_session_record(ctx, owner, record)
         store = get_engagement_store()
         if store is not None and scope.case_id:
-            store.update(principal, scope.case_id, lambda case: _append_capped(case, "queries", entry, MAX_CASE_QUERIES))
+            store.update(principal, scope.case_id, lambda case: _record_case_query(case, entry))
     except EngagementError:
         # No MCP session to record into, for example a direct call outside a request.
         return

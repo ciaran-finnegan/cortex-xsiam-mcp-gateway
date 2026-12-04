@@ -88,7 +88,7 @@ skips listing gains nothing.
 | Tool | Purpose |
 | --- | --- |
 | `set_engagement(mode, source, case_id, iocs, internal, front_ends, servers, window, notes)` | Record mode, source, and scope for this session. Omitted scope fields are restored from an existing case; an explicit empty list clears one. |
-| `get_engagement()` | Current scope, `confirm_with_user`, the mode's policy, and this session's recorded spend against the mode budget. |
+| `get_engagement()` | Current scope, `confirm_with_user`, the mode's policy, this session's recorded spend and the case's spend against the mode budget. |
 | `record_fact(key, value, evidence_query_id, confidence)` | Record a finding. `evidence_query_id` must be a query this engagement ran. |
 | `get_engagement_log(case_id)` | Facts and the query log for a case, or for this session when `case_id` is omitted. |
 
@@ -170,14 +170,19 @@ The cost guard in `run_xql_query` makes spend decisions (see the cost guard
 section of `CONFIGURATION.md`). It reads the current mode's
 `approval_threshold_units` and `reserve_units`, the session spend, and the
 engagement's `servers` list for its host-filter alternative. `session_budget_units`
-is not enforced yet. This module supplies those inputs and makes none of the
-decisions:
+and refuses a query whose estimate would take recorded spend past it (rule
+`budget`; approval cannot override it, and it never replaces the reserve). With
+`ENGAGEMENT_STORE_DIR` set, spend is also recorded in the case file, so the
+budget follows the case across sessions and the larger of session and case
+spend applies. Case spend is read only from the caller's own case file. This
+module supplies those inputs and makes none of the decisions:
 
 | Hook | Returns |
 | --- | --- |
 | `usecase.engagement.get_mode_policy(mode=None)` | The `ModePolicy` for a mode, defaulting to the current tool call's mode. |
 | `usecase.engagement.current_mode()` | Mode of the current tool call. |
 | `usecase.engagement.get_session_spend(ctx, principal)` | Query count and recorded units for this session. |
+| `usecase.engagement.get_case_spend(ctx, principal)` | Units and query count recorded on the current case across sessions, or `None` without a case file. |
 | `MCPContext.mode`, `MCPContext.case_id` | Set on every principal returned by `resolve_mcp_context`. |
 
 `ModePolicy` fields: `default_window_ms`, `approval_threshold_units`,
