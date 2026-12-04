@@ -796,3 +796,93 @@ async def test_playbook_lookup_rejects_a_non_numeric_alert_id(fetcher):
 
     assert result["rule"] == "invalid_request"
     assert fetcher.requests == []
+
+
+# --- Review follow-ups ---
+
+
+@pytest.mark.asyncio
+async def test_padded_path_is_refused_not_trimmed(fetcher):
+    assert (await _call(paths=["/var/log/agent.log "]))["rule"] == "invalid_request"
+    assert (await _call(paths=[" /var/log/agent.log"]))["rule"] == "invalid_request"
+    fetcher.os_type = "AGENT_OS_LINUX"
+    assert (await _call(paths=["/var/log/agent.log"]))["rule"] == "approval_required"
+
+
+@pytest.mark.asyncio
+async def test_active_retrievals_are_never_evicted(monkeypatch, fetcher, download):
+    monkeypatch.setattr(triage, "MAX_FILE_ACTIONS", 1)
+    ctx = _ctx()
+    await _approved(ctx)
+
+    refused = await _call(ctx, paths=[PATHS[0]])
+    assert refused["rule"] == "action_capacity"
+    assert fetcher.paths().count(triage.FILE_RETRIEVAL_PATH) == 1
+
+    done = await retrieve_endpoint_files(ctx, action_id=ACTION_ID)
+    assert done["files"]["saved"] is True
+    # Once its files are saved, the action can be retired to make room.
+    assert (await _approved(ctx, paths=[PATHS[0]]))["success"] is True
+
+
+@pytest.mark.asyncio
+async def test_invalid_archive_is_a_failed_download_and_keeps_a_good_result(
+    monkeypatch, fetcher, download, audit_events, results_dir
+):
+    ctx = _ctx()
+    await _approved(ctx)
+    first = await retrieve_endpoint_files(ctx, action_id=ACTION_ID)
+    assert first["files"]["saved"] is True
+    monkeypatch.setattr(
+        script_run,
+        "_download_client",
+        lambda: httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda request: httpx.Response(200, content=b"not a zip archive")),
+            follow_redirects=False,
+        ),
+    )
+
+    second = await retrieve_endpoint_files(ctx, action_id=ACTION_ID)
+
+    assert second["files"]["saved"] is False and "not a readable zip" in second["files"]["error"]
+    saved = results_dir / f"file-retrieval-{ACTION_ID}-{ENDPOINT}.zip"
+    assert saved.read_bytes() == ZIP
+    assert sorted(path.name for path in results_dir.iterdir()) == [saved.name]
+    assert (audit_events[-1]["decision"], audit_events[-1]["outcome"]) == ("download", "error")
+
+
+@pytest.mark.asyncio
+async def test_malformed_case_reply_is_audited_as_a_read_error(monkeypatch, fetcher, audit_events):
+    malformed = {"reply": {"alerts": {"data": 1}, "file_artifacts": {"data": []}}}
+    monkeypatch.setitem(CASE_REPLY, "reply", malformed["reply"])
+
+    result = await get_case_details(_ctx(), case_id=CASE_ID)
+
+    assert result["success"] is False
+    assert (audit_events[-1]["decision"], audit_events[-1]["outcome"]) == ("read", "error")
+    assert audit_events[-1]["triage"]["error_type"] == "MalformedReply"
+
+
+@pytest.mark.asyncio
+async def test_omitted_alerts_come_from_the_case_total(monkeypatch, fetcher):
+    limited = {"alerts": {"total_count": 5, "data": [{"alert_id": ALERT_ID}]}, "file_artifacts": {"data": []}}
+    monkeypatch.setitem(CASE_REPLY, "reply", limited)
+
+    result = await get_case_details(_ctx(), case_id=CASE_ID, max_alerts=1)
+
+    assert len(result["alerts"]) == 1 and result["alerts_omitted"] == 4
+    # No total from XSIAM: the omitted count is unknown, not zero.
+    assert result["file_artifacts_omitted"] is None
+
+
+def test_omitted_tasks_include_skipped_sub_playbooks(monkeypatch):
+    monkeypatch.setattr(triage, "MAX_PLAYBOOK_TASKS", 2)
+    trace = triage.playbook_trace(PLAYBOOK_REPLY)
+    # Task 3 and the closing task inside its sub-playbook are both left out.
+    assert len(trace["tasks"]) == 2 and trace["tasks_omitted"] == 2
+
+    monkeypatch.setattr(triage, "MAX_PLAYBOOK_TASKS", 200)
+    monkeypatch.setattr(triage, "MAX_PLAYBOOK_DEPTH", 1)
+    trace = triage.playbook_trace(PLAYBOOK_REPLY)
+    assert len(trace["tasks"]) == 3 and trace["tasks_omitted"] == 1
+    assert trace["sub_playbooks_not_expanded"] == 1

@@ -116,7 +116,8 @@ async def retrieve_endpoint_files(
     gateway asks the analyst directly. Otherwise the first call is refused with rule
     approval_required and the endpoint, each path and the reason to show the analyst. Call
     again with the same arguments and their own typed words as approval; an approval covers
-    that exact request only, for 15 minutes. Never write an approval yourself.
+    that exact request only, for 15 minutes. Never write an approval yourself. The gateway
+    cannot tell who typed an approval argument; only elicitation asks the analyst directly.
 
     Then call with only action_id for status. Once the action completes, the same call saves
     the files on the gateway host and returns each file's local path, size and SHA-256, never

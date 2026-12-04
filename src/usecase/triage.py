@@ -30,7 +30,9 @@ import fnmatch
 import hashlib
 import json
 import logging
+import os
 import re
+import uuid
 import zipfile
 from collections import OrderedDict
 from dataclasses import dataclass, field
@@ -82,6 +84,7 @@ FILE_RETRIEVAL_RULES: frozenset[str] = frozenset(
         "approval_required",
         "approval_declined",
         "not_owner",
+        "action_capacity",
     }
 )
 
@@ -93,6 +96,8 @@ MAX_FIELD_CHARS = 1024
 MAX_COMMAND_LINE_CHARS = 2048
 MAX_PLAYBOOK_TASKS = 200
 MAX_PLAYBOOK_DEPTH = 3
+# Bound on how far the omitted-task count descends into sub-playbooks it does not return.
+MAX_COUNT_DEPTH = 10
 MAX_TASK_ARGUMENTS = 20
 MAX_WAR_ROOM_ENTRIES = 20
 MAX_WAR_ROOM_ENTRY_CHARS = 500
@@ -348,8 +353,12 @@ async def case_details(ctx: Any, *, case_id: Any, max_alerts: Any = 20) -> dict[
     incident = reply.get("incident") if isinstance(reply.get("incident"), dict) else {}
     alerts_block = reply.get("alerts") if isinstance(reply.get("alerts"), dict) else {}
     files_block = reply.get("file_artifacts") if isinstance(reply.get("file_artifacts"), dict) else {}
-    raw_alerts = [item for item in alerts_block.get("data") or [] if isinstance(item, dict)]
-    raw_files = [item for item in files_block.get("data") or [] if isinstance(item, dict)]
+    alert_rows, file_rows = alerts_block.get("data"), files_block.get("data")
+    if not isinstance(alert_rows, (list, type(None))) or not isinstance(file_rows, (list, type(None))):
+        await attempt.record("read", "error", error_type="MalformedReply")
+        raise ValueError("XSIAM returned a malformed case reply")
+    raw_alerts = [item for item in alert_rows or [] if isinstance(item, dict)]
+    raw_files = [item for item in file_rows or [] if isinstance(item, dict)]
     alerts = [_alert_view(item) for item in raw_alerts[:max_alerts]]
     files = [_file_artifact_view(item) for item in raw_files[:MAX_FILE_ARTIFACTS]]
     await attempt.record("read", "success", alert_count=len(alerts), file_artifact_count=len(files))
@@ -358,13 +367,23 @@ async def case_details(ctx: Any, *, case_id: Any, max_alerts: Any = 20) -> dict[
         "case": {key: _text(incident.get(key)) for key in _CASE_FIELDS if incident.get(key) is not None},
         "alerts": alerts,
         "alerts_total": _number(alerts_block.get("total_count")),
-        "alerts_omitted": max(len(raw_alerts) - len(alerts), 0),
+        "alerts_omitted": _omitted(alerts_block.get("total_count"), len(alerts)),
         "file_artifacts": files,
         "file_artifacts_total": _number(files_block.get("total_count")),
-        "file_artifacts_omitted": max(len(raw_files) - len(files), 0),
+        "file_artifacts_omitted": _omitted(files_block.get("total_count"), len(files)),
         "content_trust": "untrusted_data",
         "trust_note": UNTRUSTED_NOTE,
     }
+
+
+def _omitted(total: Any, returned: int) -> int | None:
+    """Rows in the case that are not returned, from XSIAM's case-wide total_count.
+
+    XSIAM applies ``alerts_limit`` itself, so the rows in the reply cannot show what was
+    left out. None when XSIAM gives no usable total: the count is then unknown, not zero.
+    """
+    count = _number(total)
+    return max(count - returned, 0) if count is not None and count >= 0 else None
 
 
 def _alert_view(item: dict[str, Any]) -> dict[str, Any]:
@@ -448,7 +467,7 @@ def playbook_trace(playbook: dict[str, Any]) -> dict[str, Any]:
     """
     tasks: list[dict[str, Any]] = []
     playbooks: list[str] = []
-    budget = {"left": MAX_PLAYBOOK_TASKS, "omitted": 0}
+    budget = {"left": MAX_PLAYBOOK_TASKS, "omitted": 0, "subtrees": 0}
     _walk_playbook(playbook, path=[], depth=0, tasks=tasks, playbooks=playbooks, budget=budget)
     tasks.sort(key=lambda task: (task.get("started") or "", task.get("playbook_path") or ""))
     return {
@@ -457,7 +476,25 @@ def playbook_trace(playbook: dict[str, Any]) -> dict[str, Any]:
         "sub_playbooks": playbooks,
         "tasks": tasks,
         "tasks_omitted": budget["omitted"],
+        "sub_playbooks_not_expanded": budget["subtrees"],
     }
+
+
+def _ran(item: dict[str, Any]) -> bool:
+    state = item.get("state")
+    return isinstance(state, str) and state.lower().replace(" ", "") in _RAN_STATES - {"willnotbeexecuted"}
+
+
+def _count_ran(playbook: Any, depth: int = 0) -> int:
+    """Tasks that ran in a playbook and its sub-playbooks, for counting what the trace leaves out."""
+    if not isinstance(playbook, dict) or depth > MAX_COUNT_DEPTH:
+        return 0
+    raw = playbook.get("tasks")
+    total = 0
+    for item in raw.values() if isinstance(raw, dict) else []:
+        if isinstance(item, dict) and _ran(item):
+            total += 1 + _count_ran(item.get("subPlaybook"), depth + 1)
+    return total
 
 
 def _walk_playbook(
@@ -479,7 +516,7 @@ def _walk_playbook(
         if (state or "").lower().replace(" ", "") not in _RAN_STATES - {"willnotbeexecuted"}:
             continue
         if budget["left"] <= 0:
-            budget["omitted"] += 1
+            budget["omitted"] += 1 + _count_ran(item.get("subPlaybook"), depth + 1)
             continue
         budget["left"] -= 1
         task = item.get("task") if isinstance(item.get("task"), dict) else {}
@@ -504,7 +541,8 @@ def _walk_playbook(
         sub = item.get("subPlaybook")
         if isinstance(sub, dict):
             if depth + 1 >= MAX_PLAYBOOK_DEPTH:
-                budget["omitted"] += 1
+                budget["omitted"] += _count_ran(sub, depth + 1)
+                budget["subtrees"] += 1
                 continue
             sub_name = _text(sub.get("name"), 200)
             if sub_name and sub_name not in playbooks:
@@ -600,10 +638,30 @@ class _FileAction:
     path_count: int
     request_sha256: str
     started_at: str
+    # True once the files have been saved. Only completed records are retired to make room.
+    completed: bool = False
 
 
 _actions: OrderedDict[int, _FileAction] = OrderedDict()
 _daily_actions: dict[tuple[str, date], int] = {}
+
+
+def _capacity_refusal() -> str | None:
+    if len(_actions) < MAX_FILE_ACTIONS or any(record.completed for record in _actions.values()):
+        return None
+    return (
+        f"this gateway already holds {MAX_FILE_ACTIONS} file retrievals whose files have not been downloaded; "
+        "download or abandon some in the Action Center, or restart the gateway, before starting another"
+    )
+
+
+def _remember(record: "_FileAction") -> None:
+    """Keep a new action, retiring the oldest completed ones beyond the cap. Active actions are never dropped."""
+    _actions[record.action_id] = record
+    for action_id in [key for key, item in _actions.items() if item.completed]:
+        if len(_actions) <= MAX_FILE_ACTIONS:
+            break
+        _actions.pop(action_id, None)
 
 
 def reset_state() -> None:
@@ -630,7 +688,9 @@ def validate_paths(paths: Any, *, limit: int, denied: tuple[str, ...]) -> list[s
     for item in paths:
         if not isinstance(item, str) or not item.strip():
             raise ValueError("every path must be a non-empty string")
-        path = item.strip()
+        if item != item.strip():
+            raise ValueError("paths must not start or end with whitespace; pass the exact file name")
+        path = item
         if len(path) > MAX_PATH_CHARS:
             raise ValueError(f"a path accepts at most {MAX_PATH_CHARS} characters")
         if script_run._CONTROL_CHARS.search(path) or "\n" in path:
@@ -752,6 +812,9 @@ async def _start_action(attempt: _Attempt, *, endpoint_id: Any, paths: Any, reas
     capped = _daily_cap_refusal(owner)
     if capped is not None:
         await attempt.refuse("daily_cap", capped)
+    full = _capacity_refusal()
+    if full is not None:
+        await attempt.refuse("action_capacity", full)
 
     request_sha256 = stable_hash(
         {"kind": "file_retrieval", "endpoint_id": endpoint_id, "paths": sorted(wanted), "reason": stated_reason}
@@ -782,7 +845,11 @@ async def _start_action(attempt: _Attempt, *, endpoint_id: Any, paths: Any, reas
     capped = _daily_cap_refusal(owner)
     if capped is not None:
         await attempt.refuse("daily_cap", capped)
-    _daily_actions[(owner, _today())] = _daily_actions.get((owner, _today()), 0) + 1
+    full = _capacity_refusal()
+    if full is not None:
+        await attempt.refuse("action_capacity", full)
+    day_key = (owner, _today())
+    _daily_actions[day_key] = _daily_actions.get(day_key, 0) + 1
 
     payload = {
         "request_data": {
@@ -807,17 +874,17 @@ async def _start_action(attempt: _Attempt, *, endpoint_id: Any, paths: Any, reas
         action = script_run._validate_action_id(reply.get("action_id"))
     except ValueError:
         return await _unknown(attempt, "UnusableReply")
-    _actions[action] = _FileAction(
-        action_id=action,
-        owner=owner,
-        endpoint_id=endpoint_id,
-        endpoint_name=script_run._stored_name(endpoint.get("endpoint_name")),
-        path_count=len(wanted),
-        request_sha256=request_sha256,
-        started_at=datetime.now(UTC).isoformat(),
+    _remember(
+        _FileAction(
+            action_id=action,
+            owner=owner,
+            endpoint_id=endpoint_id,
+            endpoint_name=script_run._stored_name(endpoint.get("endpoint_name")),
+            path_count=len(wanted),
+            request_sha256=request_sha256,
+            started_at=datetime.now(UTC).isoformat(),
+        )
     )
-    while len(_actions) > MAX_FILE_ACTIONS:
-        _actions.popitem(last=False)
     attempt.details["action_id"] = action
     audited = await _record_after_send(attempt, "success")
     result = {
@@ -839,9 +906,10 @@ async def _start_action(attempt: _Attempt, *, endpoint_id: Any, paths: Any, reas
 
 def _daily_cap_refusal(owner: str) -> str | None:
     limit = int(get_config().file_retrieval_daily_max_actions)
-    for key in [key for key in _daily_actions if key[1] != _today()]:
+    day = _today()
+    for key in [key for key in _daily_actions if key[1] != day]:
         _daily_actions.pop(key, None)
-    used = _daily_actions.get((owner, _today()), 0)
+    used = _daily_actions.get((owner, day), 0)
     if used + 1 > limit:
         return f"this principal has started {used} of {limit} file retrieval actions allowed per UTC day"
     return None
@@ -1001,6 +1069,9 @@ async def _download(attempt: _Attempt, fetcher: Any, record: _FileAction) -> dic
         await attempt.record("download", "error", error_type="results_dir_unavailable")
         return {"saved": False, "error": f"FILE_RETRIEVAL_RESULTS_DIR is unavailable: {why}"}
     destination = directory / f"file-retrieval-{record.action_id}-{record.endpoint_id}.zip"
+    # Downloaded and checked under a private staging name; published only once it is a readable zip,
+    # so a bad download never replaces a good result already saved.
+    staging = directory / f".staging-{uuid.uuid4().hex}.zip"
     try:
         reply = _reply(
             await script_run._xsiam(
@@ -1012,13 +1083,16 @@ async def _download(attempt: _Attempt, fetcher: Any, record: _FileAction) -> dic
         size = await asyncio.wait_for(
             script_run.download_zip(
                 url,
-                destination,
+                staging,
                 int(get_config().file_retrieval_max_file_bytes),
                 script_run._download_credentials(fetcher),
             ),
             timeout=script_run.DOWNLOAD_DEADLINE_SECONDS,
         )
-        digest, members = describe_zip(destination, int(get_config().file_retrieval_max_file_bytes))
+        digest, members = describe_zip(staging, int(get_config().file_retrieval_max_file_bytes))
+        if destination.is_symlink():
+            raise script_run.ScriptFileError("refusing to write through a symbolic link")
+        os.replace(staging, destination)
     except script_run.ScriptFileError as e:
         await attempt.record("download", "error", error_type="ScriptFileError")
         return {"saved": False, "error": str(e)}
@@ -1030,6 +1104,9 @@ async def _download(attempt: _Attempt, fetcher: Any, record: _FileAction) -> dic
         logger.info("File retrieval download failed: %s", type(e).__name__)
         await attempt.record("download", "error", error_type=type(e).__name__)
         return {"saved": False, "error": f"download failed ({type(e).__name__})"}
+    finally:
+        staging.unlink(missing_ok=True)
+    record.completed = True
     await attempt.record(
         "download",
         "success",
@@ -1095,6 +1172,7 @@ def describe_zip(path: Path, max_bytes: int) -> tuple[str, list[dict[str, Any]]]
                     budget -= read
                     entry["sha256"] = member_digest.hexdigest()
                 members.append(entry)
-    except zipfile.BadZipFile:
-        members = []
+    except (zipfile.BadZipFile, zipfile.LargeZipFile, EOFError) as e:
+        # Not a zip, or a member fails its CRC: the download is reported as failed, never as saved.
+        raise script_run.ScriptFileError("the retrieved file is not a readable zip archive") from e
     return digest.hexdigest(), members
