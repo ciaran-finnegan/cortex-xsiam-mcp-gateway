@@ -139,7 +139,7 @@ async def test_execute_xql_query_flags_a_result_cut_at_its_limit_and_not_one_und
     monkeypatch.setattr(get_config(), "identity_auth_mode", "none")
     monkeypatch.setattr(get_config(), "raw_xql_privileged_groups", "Security")
     monkeypatch.setattr(get_config(), "log_search_dataset_policy", '{"Security":["*"]}')
-    replies = iter([_reply(3), _reply(2, number_of_results=2)])
+    replies = iter([_reply(2), _reply(1, number_of_results=1)])
     submitted = []
 
     async def fake_run(ctx, query, result_limit, **kwargs):
@@ -152,9 +152,10 @@ async def test_execute_xql_query_flags_a_result_cut_at_its_limit_and_not_one_und
     cut = json.loads(await issues.execute_xql_query(_log_ctx(), query, timeframe={"relative_ms": 3_600_000}))
     complete = json.loads(await issues.execute_xql_query(_log_ctx(), query, timeframe={"relative_ms": 3_600_000}))
 
-    # The caller's own limit stays the page size; one more row is fetched to see past it.
-    assert submitted[0] == ("dataset = host_inventory | fields event_id | limit 3", 3)
+    # The analyst's query runs as written; reaching its own limit is reported as possibly incomplete.
+    assert submitted[0][0] == query
     assert next(iter(cut)) == "incomplete_result_warning"
     assert cut["returned"] == 2 and cut["has_more"] is True
+    assert cut["total_matches"] == {"value": 2, "relation": "gte"}
     assert "incomplete_result_warning" not in complete
-    assert complete["has_more"] is False and complete["total_matches"] == {"value": 2, "relation": "eq"}
+    assert complete["has_more"] is False and complete["total_matches"] == {"value": 1, "relation": "eq"}

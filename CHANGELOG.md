@@ -5,12 +5,13 @@ This project follows a lightweight changelog format until stable releases begin.
 ## Unreleased
 
 - An incomplete row result is now hard to miss. `query_dataset`,
-  `continue_dataset_query`, `search_logs` and `execute_xql_query` fetch one row
-  or group past the limit, return `has_more` (now exact for every typed row and
-  aggregate query, not only with continuation) and `total_matches` (`eq` exact or
-  `gte` lower bound), and put a fixed `incomplete_result_warning` first in a cut
-  result. `entity_activity` adds `samples_has_more` to each dataset's samples
-  (#94).
+  `continue_dataset_query` and `search_logs` fetch one row or group past the
+  limit, so `has_more` is exact for every typed row and aggregate query, not only
+  with continuation. They and `execute_xql_query` (which runs the analyst's query
+  as written and flags a result that reaches its own limit) return
+  `total_matches` (`eq` exact or `gte` lower bound) and put a fixed
+  `incomplete_result_warning` first in a cut result. `entity_activity` adds
+  `samples_has_more` to each dataset's samples (#94).
 - Fixed a typed `query_dataset` or `search_logs` call on `alerts` with a
   `contains` or `regex` filter on `user_name` or `host_name` failing with "XQL
   query failed". Those fields are not plain strings there (the same filter on

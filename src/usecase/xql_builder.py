@@ -205,14 +205,6 @@ def terminal_xql_limit(bounded_query: str) -> int:
     return int(match.group(1))
 
 
-def replace_terminal_xql_limit(bounded_query: str, limit: int) -> str:
-    """Set the terminal limit of an already bounded query, capped at the XSIAM result limit."""
-    match = TERMINAL_LIMIT_RE.search(bounded_query)
-    if not match:
-        raise ValueError("Raw XQL must end with a numeric '| limit N' stage")
-    return bounded_query[: match.start(1)] + str(min(max(int(limit), 1), MAX_XQL_RESULT_LIMIT))
-
-
 def build_structured_xql(
     dataset: str,
     filters: list[dict] | None = None,

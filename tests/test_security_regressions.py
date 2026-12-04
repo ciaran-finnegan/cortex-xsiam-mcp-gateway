@@ -187,8 +187,7 @@ async def test_raw_xql_requires_privileged_group_and_all_dataset_grant(monkeypat
 
     async def fake_run(*args, **kwargs):
         submitted_queries.append(args[1])
-        # The row cap plus one lookahead row that is never returned.
-        assert args[2] == 2
+        assert args[2] == 1
         return {
             "query_id": "query-1",
             "reply": {
@@ -215,10 +214,9 @@ async def test_raw_xql_requires_privileged_group_and_all_dataset_grant(monkeypat
 
     monkeypatch.setattr(get_config(), "log_search_dataset_policy", '{"Security":["*"]}')
     allowed = json.loads(await issues.execute_xql_query(_ctx(), "dataset = host_inventory | limit 5000", timeframe={"relative_ms": 3_600_000}))
-    assert submitted_queries == ["dataset = host_inventory | limit 2"]
+    assert submitted_queries == ["dataset = host_inventory | limit 1"]
     assert allowed["success"] == "true"
     assert allowed["returned"] == 1
-    assert allowed["has_more"] is True
     assert len(allowed["rows"][0]) == 1
     assert "reply" not in allowed
 

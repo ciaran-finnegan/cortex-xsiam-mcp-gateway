@@ -32,12 +32,7 @@ from usecase.log_policy import (
     ensure_dataset_authorized,
     ensure_raw_xql_authorized,
 )
-from usecase.xql_builder import (
-    MAX_XQL_RESULT_LIMIT,
-    enforce_terminal_xql_limit,
-    replace_terminal_xql_limit,
-    terminal_xql_limit,
-)
+from usecase.xql_builder import enforce_terminal_xql_limit, terminal_xql_limit
 from usecase.xql_discovery import extract_xql_rows
 from usecase.xql_executor import run_xql_query
 from usecase.xql_results import bound_result_rows, completeness_fields, result_metadata
@@ -168,15 +163,13 @@ async def execute_xql_query(ctx: Context,
         normalized_timeframe = normalize_timeframe(timeframe)
         safe_limit = min(max(int(result_limit), 1), get_config().dataset_query_max_rows)
         bounded_query = enforce_terminal_xql_limit(query, safe_limit)
-        # Fetch one row past the effective limit, so a result cut at the limit is told apart from a complete one.
+        # The analyst's query runs as written, so a result that reaches its own limit is reported as
+        # possibly incomplete rather than fetching a lookahead row.
         page_limit = terminal_xql_limit(bounded_query)
-        lookahead = page_limit < MAX_XQL_RESULT_LIMIT
-        if lookahead:
-            bounded_query = replace_terminal_xql_limit(bounded_query, page_limit + 1)
         response_data = await run_xql_query(
             ctx,
             bounded_query,
-            page_limit + 1 if lookahead else page_limit,
+            safe_limit,
             timeframe=normalized_timeframe.to_api(),
             timeout_seconds=timeout,
             approval=approval,
@@ -190,7 +183,7 @@ async def execute_xql_query(ctx: Context,
             fetched=len(raw_rows),
             page_limit=page_limit,
             returned=len(rows),
-            lookahead=lookahead,
+            lookahead=False,
             response_data=response_data,
         )
         return create_response(
