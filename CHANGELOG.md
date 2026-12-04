@@ -4,6 +4,9 @@ This project follows a lightweight changelog format until stable releases begin.
 
 ## Unreleased
 
+- Added a pre-commit guard, `scripts/check_client_data.py`, that blocks client or
+  tenant data from commits, commit messages and pushes. Client patterns come
+  from a private denylist outside the repository. See `CONTRIBUTING.md`.
 - CodeQL no longer analyses `tests/` (`.github/codeql/codeql-config.yml`). The
   tests create group-readable paths and assert on host names in strings on
   purpose, which were reported as findings. `src/` and `scripts/` are analysed

@@ -1,0 +1,29 @@
+# Install with: pre-commit install   (see CONTRIBUTING.md)
+default_install_hook_types: [pre-commit, commit-msg, pre-push]
+
+repos:
+  - repo: local
+    hooks:
+      - id: client-data-staged
+        name: client data guard (staged changes)
+        entry: python3 scripts/check_client_data.py --staged
+        language: system
+        pass_filenames: false
+        always_run: true
+        stages: [pre-commit]
+      - id: client-data-commit-msg
+        name: client data guard (commit message)
+        entry: python3 scripts/check_client_data.py --commit-msg
+        language: system
+        always_run: true
+        stages: [commit-msg]
+      - id: client-data-push
+        name: client data guard (commits being pushed)
+        entry: >-
+          sh -c 'if git rev-parse --verify -q "@{u}" >/dev/null;
+          then r="@{u}..HEAD"; else r="origin/main..HEAD"; fi;
+          exec python3 scripts/check_client_data.py --range "$r"'
+        language: system
+        pass_filenames: false
+        always_run: true
+        stages: [pre-push]
