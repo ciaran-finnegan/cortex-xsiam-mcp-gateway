@@ -961,3 +961,19 @@ async def test_concurrent_submissions_cannot_overfill_the_action_store(monkeypat
     assert outcomes == ["action_capacity", "started"]
     assert fetcher.paths().count(triage.FILE_RETRIEVAL_PATH) == 1
     assert len(triage._actions) == 1 and triage._reserved_slots == 0
+
+
+@pytest.mark.asyncio
+async def test_a_submission_across_utc_midnight_counts_once_on_the_new_day(monkeypatch, fetcher):
+    from datetime import date
+
+    ctx = _ctx()
+    owner = script_run.owner_key(ctx.request_context.lifespan_context)
+    old_day, new_day = date(2026, 1, 1), date(2026, 1, 2)
+    triage._daily_actions[(owner, old_day)] = 9
+    await _call(ctx)
+    days = iter([old_day, old_day, new_day])
+    monkeypatch.setattr(triage, "_today", lambda: next(days, new_day))
+
+    assert (await _call(ctx, approval=APPROVAL))["success"] is True
+    assert triage._daily_actions.get((owner, new_day)) == 1
