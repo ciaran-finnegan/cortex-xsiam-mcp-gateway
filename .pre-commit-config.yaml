@@ -1,0 +1,29 @@
+# Install with: pre-commit install   (see CONTRIBUTING.md)
+default_install_hook_types: [pre-commit, commit-msg, pre-push]
+
+repos:
+  - repo: local
+    hooks:
+      - id: client-data-staged
+        name: client data guard (staged changes)
+        entry: python3 scripts/check_client_data.py --staged
+        language: system
+        pass_filenames: false
+        always_run: true
+        stages: [pre-commit]
+      - id: client-data-commit-msg
+        name: client data guard (commit message)
+        entry: python3 scripts/check_client_data.py --commit-msg
+        language: system
+        always_run: true
+        stages: [commit-msg]
+      - id: client-data-push
+        name: client data guard (commits being pushed)
+        # pre-commit passes the pushed refs as PRE_COMMIT_FROM_REF and
+        # PRE_COMMIT_TO_REF (only the first ref of a multi-ref push). For every
+        # ref, use scripts/git-hooks/pre-push (see CONTRIBUTING.md).
+        entry: python3 scripts/check_client_data.py --pre-push
+        language: system
+        pass_filenames: false
+        always_run: true
+        stages: [pre-push]
