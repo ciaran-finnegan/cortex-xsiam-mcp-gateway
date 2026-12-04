@@ -136,6 +136,9 @@ class Settings(BaseSettings):
 
     # --- Dataset Catalogue Settings ---
     dataset_catalogue_overlay_path: str = Field("", validation_alias="DATASET_CATALOGUE_OVERLAY_PATH")
+    # JSON object: engagement mode -> expected log sources, each a dataset name or "domain:<catalogue domain>".
+    # Read by dataset_health(check_expected=true). Configuration only: no tool can change it.
+    dataset_health_expected_sources: str = Field("{}", validation_alias="DATASET_HEALTH_EXPECTED_SOURCES")
 
     # --- Structured Dataset Query Settings ---
     dataset_query_max_rows: int = Field(

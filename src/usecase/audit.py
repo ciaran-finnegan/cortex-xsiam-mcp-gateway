@@ -3,6 +3,9 @@ import json
 import logging
 import time
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import UTC, datetime
 from typing import Any
 
@@ -20,6 +23,25 @@ from usecase.engagement import (
 logger = logging.getLogger("cortex_xsiam_mcp.audit")
 
 SENSITIVE_ARGUMENT_MARKERS = ("api_key", "authorization", "bearer", "credential", "password", "secret", "token")
+
+
+# Set only by the batch command, in process. No MCP request input can reach it.
+_batch_audit: ContextVar[dict[str, Any] | None] = ContextVar("cortex_batch_audit", default=None)
+
+
+@contextmanager
+def batch_audit_scope(batch_id: str) -> Iterator[dict[str, Any]]:
+    """Tag every tool audit event emitted inside the block with the batch id and call index.
+
+    The server handles each request in a task that copied the context when the client
+    connected, so the tag is one mutable dict. The caller sets ``call_index`` before each call.
+    """
+    tag: dict[str, Any] = {"id": batch_id, "call_index": None}
+    token = _batch_audit.set(tag)
+    try:
+        yield tag
+    finally:
+        _batch_audit.reset(token)
 
 
 class AuditExportError(RuntimeError):
@@ -147,6 +169,9 @@ def create_tool_audit_event(
         },
         "request": summarize_tool_arguments(tool_name, arguments),
     }
+    batch = _batch_audit.get()
+    if batch:
+        event["batch"] = dict(batch)
     if credential_summary:
         event["xsiam"] = credential_summary
     if duration_ms is not None:
@@ -180,7 +205,7 @@ def create_cost_guard_audit_event(
 ) -> dict[str, Any]:
     """Build a cost guard decision event. Callers pass hashes and units only, never query or approval text."""
     config = get_config()
-    return {
+    event = {
         "schema_version": "1.0",
         "event_type": "cortex_xsiam_mcp.cost_guard",
         "event_id": str(uuid.uuid4()),
@@ -196,6 +221,10 @@ def create_cost_guard_audit_event(
         },
         "cost_guard": {key: value for key, value in details.items() if value is not None},
     }
+    batch = _batch_audit.get()
+    if batch:
+        event["batch"] = dict(batch)
+    return event
 
 
 def create_script_run_audit_event(
@@ -212,7 +241,7 @@ def create_script_run_audit_event(
     values, approval text, script output or a download link.
     """
     config = get_config()
-    return {
+    event = {
         "schema_version": "1.0",
         "event_type": "cortex_xsiam_mcp.script_run",
         "event_id": str(uuid.uuid4()),
@@ -233,6 +262,10 @@ def create_script_run_audit_event(
         },
         "script_run": {key: value for key, value in details.items() if value is not None},
     }
+    batch = _batch_audit.get()
+    if batch:
+        event["batch"] = dict(batch)
+    return event
 
 
 MAX_LEARNING_AUDIT_CHANGES = 100

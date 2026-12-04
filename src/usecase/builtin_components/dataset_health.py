@@ -6,17 +6,20 @@ arrival trend, an observed field list, and a handful of recent records.
 """
 
 import asyncio
+import json
 import logging
-from typing import Annotated, Any
+from typing import Annotated, Any, get_args
 
 from fastmcp import Context, FastMCP
 from pydantic import Field
 
+from config.config import get_config
 from usecase.base_module import BaseModule
 from usecase.cost_guard import APPROVAL_ARGUMENT_DESCRIPTION, CostGuardRefusal
 from usecase.dataset_catalogue import (
     MAX_TOPIC_CHARS,
     CatalogueError,
+    DatasetDomain,
     ResolvedDataset,
     get_catalogue,
     search_catalogue,
@@ -28,6 +31,7 @@ from usecase.dataset_query import (
     QueryTimeBucket,
     query_hash,
 )
+from usecase.engagement import ENGAGEMENT_MODES
 from usecase.helper_runtime import (
     DEFAULT_WINDOW_HOURS,
     HelperRun,
@@ -40,7 +44,11 @@ from usecase.helper_runtime import (
     window_timeframe,
 )
 from usecase.identity import resolve_mcp_context
-from usecase.log_policy import DatasetAuthorizationError, ensure_dataset_authorized
+from usecase.log_policy import (
+    DatasetAuthorizationError,
+    authorize_dataset,
+    ensure_dataset_authorized,
+)
 from usecase.xql_builder import _validate_identifier
 from usecase.xql_discovery import (
     build_field_discovery_xql,
@@ -56,6 +64,11 @@ MAX_TREND_BUCKETS = 48
 SCHEMA_SAMPLE_ROWS = 25
 SAMPLE_ROWS = 3
 SAMPLE_FIELDS = 8
+# Expected-source check: at most this many configured entries, and this many datasets checked, per call.
+# Each checked dataset runs up to three bounded queries, inside the helper query budget.
+MAX_EXPECTED_SOURCES = 8
+MAX_EXPECTED_DATASETS = 8
+DOMAIN_PREFIX = "domain:"
 STALE_LOOKBACK_HOURS = 24 * 7
 # The schema sample tries a day first (light on every tier) and widens to the stale lookback when empty.
 SCHEMA_SAMPLE_WINDOW_HOURS = 24
@@ -176,6 +189,110 @@ async def _check_dataset(run: HelperRun, resolved: ResolvedDataset, window_hours
     return report
 
 
+class ExpectedSourcesError(ValueError):
+    """Raised when DATASET_HEALTH_EXPECTED_SOURCES is not a valid mode-to-sources table."""
+
+
+def get_expected_sources() -> dict[str, list[str]]:
+    """Parse the operator's expected-source table. Fails closed on any malformed entry."""
+    try:
+        parsed = json.loads(get_config().dataset_health_expected_sources or "{}")
+    except json.JSONDecodeError as e:
+        raise ExpectedSourcesError("DATASET_HEALTH_EXPECTED_SOURCES is not valid JSON") from e
+    if not isinstance(parsed, dict):
+        raise ExpectedSourcesError("DATASET_HEALTH_EXPECTED_SOURCES must be a JSON object mapping modes to lists")
+    domains = set(get_args(DatasetDomain))
+    table: dict[str, list[str]] = {}
+    for mode, sources in parsed.items():
+        if mode not in ENGAGEMENT_MODES or not isinstance(sources, list) or not all(isinstance(item, str) for item in sources):
+            raise ExpectedSourcesError("DATASET_HEALTH_EXPECTED_SOURCES has an invalid mode or source list")
+        for item in sources:
+            if item.startswith(DOMAIN_PREFIX):
+                if item[len(DOMAIN_PREFIX) :] not in domains:
+                    raise ExpectedSourcesError("DATASET_HEALTH_EXPECTED_SOURCES names an unknown catalogue domain")
+            else:
+                try:
+                    _validate_identifier(item, "expected source")
+                except ValueError as e:
+                    raise ExpectedSourcesError("DATASET_HEALTH_EXPECTED_SOURCES names an invalid dataset") from e
+        table[mode] = list(sources)
+    return table
+
+
+async def _expected_source_report(run: HelperRun, window_hours: int) -> dict[str, Any]:
+    """Check the configured expected sources for the caller's engagement mode.
+
+    Each source is receiving, stale, no_data, missing (the tenant has no such dataset), unknown, or
+    not_available (dataset policy denies it to the caller). A denied source is reported the same
+    whether or not the dataset exists.
+    """
+    mode = run.principal.mode
+    configured = get_expected_sources().get(mode, [])
+    entries = configured[:MAX_EXPECTED_SOURCES]
+    catalogue = get_catalogue()
+    names, listing_source, _warning = await allowed_dataset_names(run.ctx, run.principal)
+    tenant_listed = listing_source == "xsiam_api"
+    available = set(names)
+
+    rows: list[dict[str, Any]] = []
+    checks: list[tuple[dict[str, Any], ResolvedDataset]] = []
+    unlisted = {"status": "unknown", "detail": "The tenant dataset list is unavailable, so existence could not be checked."}
+    for entry in entries:
+        if entry.startswith(DOMAIN_PREFIX):
+            domain = entry[len(DOMAIN_PREFIX) :]
+            found = [name for name in names if catalogue.resolve(name).entry.domain == domain]
+            if not tenant_listed:
+                # Without the tenant list the names come from policy, so absence proves nothing.
+                rows.append({"expected": entry, **unlisted})
+            elif not found:
+                rows.append({"expected": entry, "status": "not_available", "detail": "No dataset in this domain is available to you."})
+            else:
+                for name in found[:2]:
+                    row = {"expected": entry, "dataset": name}
+                    rows.append(row)
+                    checks.append((row, catalogue.resolve(name)))
+        elif not authorize_dataset(run.principal, entry).allowed:
+            rows.append({"expected": entry, "status": "not_available", "detail": "This source is not available to you."})
+        elif not tenant_listed:
+            # Without the tenant list the names come from policy, so presence proves nothing.
+            rows.append({"expected": entry, **unlisted})
+        elif entry in available:
+            row = {"expected": entry, "dataset": entry}
+            rows.append(row)
+            checks.append((row, catalogue.resolve(entry)))
+        else:
+            rows.append({"expected": entry, "status": "missing", "detail": "No dataset with this name exists in the tenant."})
+
+    skipped = checks[MAX_EXPECTED_DATASETS:]
+    for row, _resolved in skipped:
+        row.update({"status": "unknown", "detail": "Not checked: the per-call dataset limit was reached."})
+    active = checks[:MAX_EXPECTED_DATASETS]
+    reports = await asyncio.gather(
+        *(_check_dataset(run, resolved, window_hours, False) for _row, resolved in active), return_exceptions=True
+    )
+    for (row, _resolved), report in zip(active, reports, strict=True):
+        if isinstance(report, (DatasetAuthorizationError, ValueError, CostGuardRefusal)):
+            raise report
+        if isinstance(report, BaseException):
+            logger.warning("expected source check failed: %s", type(report).__name__)
+            row.update({"status": "unknown", "detail": "The check failed."})
+            continue
+        for key in ("status", "events", "last_bucket_start", "detail"):
+            if key in report:
+                row[key] = report[key]
+    counts: dict[str, int] = {}
+    for row in rows:
+        counts[row["status"]] = counts.get(row["status"], 0) + 1
+    return {
+        "mode": mode,
+        "configured": len(configured),
+        "checked_entries": len(entries),
+        "truncated": len(configured) > len(entries),
+        "summary": counts,
+        "sources": rows,
+    }
+
+
 async def dataset_health(
     ctx: Context,
     dataset: Annotated[
@@ -190,12 +307,38 @@ async def dataset_health(
     ] = DEFAULT_WINDOW_HOURS,
     include_samples: Annotated[bool, Field(description=f"Return {SAMPLE_ROWS} recent records with up to {SAMPLE_FIELDS} fields.")] = True,
     approval: Annotated[str | None, Field(description=APPROVAL_ARGUMENT_DESCRIPTION)] = None,
+    check_expected: Annotated[
+        bool,
+        Field(
+            description=(
+                "Instead of one dataset, check the operator's expected log sources for the current engagement mode "
+                "and report each as receiving, stale, no_data, missing, not_available or unknown. Give no dataset or topic."
+            )
+        ),
+    ] = False,
 ) -> dict[str, Any]:
-    """Check whether a dataset is receiving data, list its observed fields, and show a few recent records."""
+    """Check whether a dataset is receiving data, list its observed fields, and show a few recent records.
+
+    With check_expected, check every log source the operator expects for the current engagement mode in one call.
+    """
     run = None
     try:
         run = HelperRun(ctx, resolve_mcp_context(ctx), tool="dataset_health", approval=approval)
         catalogue = get_catalogue()
+        if check_expected:
+            if dataset or topic:
+                return {"success": False, "error": "check_expected takes no dataset or topic."}
+            expected = await _expected_source_report(run, window_timeframe(window_hours).relative_ms // 3_600_000)
+            return {
+                "success": True,
+                "window_hours": window_timeframe(window_hours).relative_ms // 3_600_000,
+                "expected_sources": expected,
+                "provenance": run.provenance(),
+                "guidance": (
+                    "A missing source has no dataset in the tenant; check onboarding before drawing conclusions from "
+                    "what is searchable. Use dataset_health with a dataset for fields and samples."
+                ),
+            }
         if dataset:
             _validate_identifier(dataset, "dataset")
             ensure_dataset_authorized(run.principal, dataset)
@@ -230,6 +373,8 @@ async def dataset_health(
         return response
     except CostGuardRefusal as e:
         return refusal_response(e, run)
+    except ExpectedSourcesError as e:
+        return {"success": False, "error": f"{e}; contact the gateway operator."}
     except HelperUpstreamError as e:
         return upstream_error_response(e, run)
     except (ValueError, DatasetAuthorizationError) as e:

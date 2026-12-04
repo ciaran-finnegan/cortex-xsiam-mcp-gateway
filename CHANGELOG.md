@@ -4,6 +4,18 @@ This project follows a lightweight changelog format until stable releases begin.
 
 ## Unreleased
 
+- `dataset_health(check_expected=true)` checks the log sources an operator
+  expects for the current engagement mode (`DATASET_HEALTH_EXPECTED_SOURCES`)
+  and reports each as receiving, stale, no data, missing, unknown or not
+  available to the caller. In `incident_response`, `set_engagement` also
+  returns `first_steps` naming the helpers the caller may run.
+- Added `batch` command: runs a JSON list of tool calls in one process through
+  the same middleware, policy, cost guard and audit as MCP calls, with a batch
+  id on each audit event. Credentials come from the environment only.
+  `--mode` records the engagement as `agent_inferred` unless `--human-chose-mode`
+  is given; input is capped while reading, and cost guard and script run audit
+  events carry the batch id too.
+
 - `get_engagement` returns `tenant_quota` and every query result's `quota` block
   now carries this gateway process's view of the quota position: remaining units
   (with `remaining_source`, `remaining_age_seconds` and `local_debit_units`, and a
