@@ -222,6 +222,16 @@ def window_bucket(span_ms: int | None) -> str:
     return "gt_30d"
 
 
+def seed_cost_class(query: str, span_ms: int | None) -> str | None:
+    """The cost guard's seed class for a query: the shape part of the cost_table key, or None."""
+    try:
+        from usecase import cost_guard
+
+        return cost_guard.estimate_query(cost_guard.parse_query(query), span_ms or 0).cost_class
+    except Exception:
+        return None
+
+
 def selectivity_class(parsed: ParsedQuery) -> str:
     """Coarse selectivity: sample, unfiltered, filtered (no equality), or selective (equality or in-list)."""
     words = [parsed.stage_word(index) for index in range(len(parsed.stages))]
@@ -474,15 +484,20 @@ async def observe_xql_execution(
         observations: list[Observation] = []
         if not response.get("error"):
             if units is not None and not reads_other_sources(parsed):
+                span = window_ms(timeframe, parsed)
+                sample = {
+                    "window_bucket": window_bucket(span),
+                    "selectivity": selectivity_class(parsed),
+                    "units": units,
+                    "units_source": units_source,
+                }
+                cost_class = seed_cost_class(query, span)
+                if cost_class is not None:
+                    sample["cost_class"] = cost_class
                 observations.append(
                     Observation(
                         "cost_table",
-                        {
-                            "window_bucket": window_bucket(window_ms(timeframe, parsed)),
-                            "selectivity": selectivity_class(parsed),
-                            "units": units,
-                            "units_source": units_source,
-                        },
+                        sample,
                         (query_id,),
                         "query_metadata",
                         parsed.dataset,

@@ -9,12 +9,18 @@ import re
 import tempfile
 import threading
 import time
+from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - the gateway runs on POSIX hosts
+    fcntl = None
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -402,48 +408,83 @@ async def get_engagement_log(ctx: Any, principal: MCPContext, case_id: str | Non
 
 
 async def get_session_spend(ctx: Any, principal: MCPContext) -> dict[str, Any]:
-    """Return this session's recorded XQL spend. Hook for the cost guard; no decisions are made here."""
-    record = await _load_session_record(ctx, owner_key(principal))
-    return summarize_spend((record or {}).get("queries", []))
+    """Return this session's recorded XQL spend. Hook for the cost guard; no decisions are made here.
+
+    The running total covers every query this session ran, across case switches, and outlives
+    the capped query list. Raises EngagementStoreError when the session record is unreadable, so
+    the budget fails closed rather than reading it as zero.
+    """
+    owner = owner_key(principal)
+    record = await _load_session_record(ctx, owner, strict=True) or {}
+    queries = record.get("queries", [])
+    if not isinstance(queries, list):
+        raise EngagementStoreError("Session engagement record is unreadable")
+    summary = summarize_spend(queries)
+    if "spend" in record:
+        spend = _validated_spend(record["spend"], "Session engagement record")
+        summary["units"] = spend["units"]
+        summary["query_count"] = max(summary["query_count"], spend["query_count"])
+    return summary
+
+
+def _validated_spend(spend: Any, label: str) -> dict[str, Any]:
+    units = spend.get("units") if isinstance(spend, dict) else None
+    count = spend.get("query_count") if isinstance(spend, dict) else None
+    if (
+        isinstance(units, bool)
+        or not isinstance(units, (int, float))
+        or not math.isfinite(units)
+        or units < 0
+        or isinstance(count, bool)
+        or not isinstance(count, int)
+        or count < 0
+    ):
+        raise EngagementStoreError(f"{label} has an unreadable spend total")
+    return {"units": round(float(units), 6), "query_count": count}
+
+
+def _running_spend(record: dict[str, Any], label: str) -> dict[str, Any]:
+    if "spend" in record:
+        return _validated_spend(record["spend"], label)
+    summary = summarize_spend(record.get("queries", []))
+    return {"units": float(summary["units"]), "query_count": summary["query_count"]}
+
+
+def _add_spend(record: dict[str, Any], entry: dict[str, Any], label: str) -> None:
+    spend = _running_spend(record, label)
+    units = entry.get("units")
+    record["spend"] = {
+        "units": round(spend["units"] + (float(units) if isinstance(units, (int, float)) else 0.0), 6),
+        "query_count": spend["query_count"] + 1,
+    }
 
 
 def _case_spend_units(case: dict[str, Any]) -> float:
     """Units recorded against a case. A running total outlives the capped query list."""
-    spend = case.get("spend")
-    if isinstance(spend, dict) and isinstance(spend.get("units"), (int, float)):
-        return round(float(spend["units"]), 6)
-    return float(summarize_spend(case.get("queries", []))["units"])
+    return _running_spend(case, "Case file")["units"]
 
 
 def _record_case_query(case: dict[str, Any], entry: dict[str, Any]) -> None:
-    total = _case_spend_units(case)
-    count = int((case.get("spend") or {}).get("query_count", len(case.get("queries", []))))
-    units = entry.get("units")
-    case["spend"] = {
-        "units": round(total + (float(units) if isinstance(units, (int, float)) else 0.0), 6),
-        "query_count": count + 1,
-    }
+    _add_spend(case, entry, "Case file")
     _append_capped(case, "queries", entry, MAX_CASE_QUERIES)
 
 
 async def get_case_spend(ctx: Any, principal: MCPContext) -> dict[str, Any] | None:
     """Units recorded on the current case across every session, or None without a case file.
 
-    Reads only the caller's own case file, so spend never crosses principals.
+    Reads only the caller's own case file, so spend never crosses principals. Raises
+    EngagementStoreError when the case file is unreadable, so the budget fails closed.
     """
     store = get_engagement_store()
     if store is None:
         return None
-    record = await _load_session_record(ctx, owner_key(principal))
+    record = await _load_session_record(ctx, owner_key(principal), strict=True)
     case_id = Engagement.model_validate((record or {}).get("engagement") or {}).case_id
     if not case_id:
         return None
     case = store.read(principal, case_id)
-    return {
-        "case_id": case_id,
-        "units": _case_spend_units(case) if case else 0.0,
-        "query_count": int(((case or {}).get("spend") or {}).get("query_count", len((case or {}).get("queries", [])))),
-    }
+    spend = _running_spend(case, "Case file") if case else {"units": 0.0, "query_count": 0}
+    return {"case_id": case_id, **spend}
 
 
 async def take_seed_estimate_notice(ctx: Any, principal: MCPContext) -> str | None:
@@ -469,12 +510,14 @@ SEED_ESTIMATE_NOTICE = (
 
 
 def summarize_spend(queries: list[dict[str, Any]]) -> dict[str, Any]:
-    known = [entry["units"] for entry in queries if isinstance(entry.get("units"), (int, float))]
+    entries = [entry for entry in queries if isinstance(entry, dict)]
+    known = [entry["units"] for entry in entries if isinstance(entry.get("units"), (int, float))]
     return {
         "query_count": len(queries),
         "units": round(sum(known), 6),
         "queries_with_units": len(known),
         "queries_without_units": len(queries) - len(known),
+        "queries_estimated": sum(1 for entry in entries if entry.get("units_estimated")),
     }
 
 
@@ -489,8 +532,16 @@ async def record_query_telemetry(
     response: dict[str, Any] | None,
     duration_ms: float,
     error: Exception | None = None,
+    estimated_units: float | None = None,
 ) -> None:
-    """Append one executed XQL query to the session and case logs. Never raises."""
+    """Append one executed XQL query to the session and case logs. Never raises.
+
+    The units recorded against the session and case budgets are, in order: XSIAM's
+    ``query_cost``; the cost guard's measured remaining-quota delta (``quota.actual_units``,
+    which spans sessions in this process); this session's own remaining-quota delta; the units
+    the guard debited for a timed-out query; and finally ``estimated_units`` (the estimate's
+    high). The last two set ``units_estimated``. A query that ran never records zero by default.
+    """
     if ctx is None or not hasattr(ctx, "set_state"):
         return
     try:
@@ -508,8 +559,8 @@ async def record_query_telemetry(
                 if isinstance(previous, (int, float)) and previous >= remaining:
                     entry["remaining_quota_delta"] = round(previous - remaining, 6)
                 record["last_remaining_quota"] = remaining
-            if entry.get("units") is None and entry.get("remaining_quota_delta") is not None:
-                entry["units"] = entry["remaining_quota_delta"]
+            _settle_units(entry, response or {}, estimated_units)
+            _add_spend(record, entry, "Session engagement record")
             record["queries"] = _capped([*record.get("queries", []), entry], MAX_SESSION_QUERIES)
             await _save_session_record(ctx, owner, record)
         store = get_engagement_store()
@@ -520,6 +571,33 @@ async def record_query_telemetry(
         return
     except Exception as e:
         logger.warning("Failed to record XQL query telemetry: %s", type(e).__name__)
+
+
+def _settle_units(entry: dict[str, Any], response: dict[str, Any], estimated_units: float | None) -> None:
+    """Fill ``units`` for a query XSIAM reported no cost for. See record_query_telemetry for the order."""
+    entry["units_estimated"] = False
+    if entry.get("units") is not None:
+        entry["units_source"] = "query_cost"
+        return
+    quota = response.get("quota") if isinstance(response.get("quota"), dict) else {}
+    measured = _finite_units(quota.get("actual_units"))
+    if measured is not None:
+        entry["units"], entry["units_source"] = measured, quota.get("actual_units_source") or "remaining_quota_delta"
+        return
+    if entry.get("remaining_quota_delta") is not None:
+        entry["units"], entry["units_source"] = entry["remaining_quota_delta"], "remaining_quota_delta"
+        return
+    estimate = _finite_units(quota.get("debited_units"))
+    if estimate is None:
+        estimate = _finite_units(estimated_units)
+    if estimate is not None:
+        entry["units"], entry["units_source"], entry["units_estimated"] = estimate, "estimate", True
+
+
+def _finite_units(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+        return None
+    return round(float(value), 6)
 
 
 def _query_entry(
@@ -779,13 +857,14 @@ class CaseStore:
 
     def read(self, principal: MCPContext, case_id: str) -> dict[str, Any] | None:
         path = self._path(principal, case_id)
-        with _file_lock:
+        with _file_lock, self._process_lock(path, create=False):
             return self._read_locked(path, owner_key(principal))
 
     def update(self, principal: MCPContext, case_id: str, mutate) -> dict[str, Any]:
+        """Read, change and atomically replace a case file under a lock shared by every process."""
         path = self._path(principal, case_id)
         owner = owner_key(principal)
-        with _file_lock:
+        with _file_lock, self._process_lock(path, create=True):
             case = self._read_locked(path, owner) or {
                 "version": 1,
                 "case_id": case_id,
@@ -800,6 +879,31 @@ class CaseStore:
             case["updated_at"] = _now_iso()
             self._write_locked(path, case)
             return case
+
+    @contextmanager
+    def _process_lock(self, path: Path, *, create: bool):
+        """Hold an exclusive flock on <case>.lock, so gateway processes sharing the store serialise
+        read-modify-write of one case and no spend update is lost. A read of a case whose
+        directory does not exist yet needs no lock."""
+        if fcntl is None:
+            yield
+            return
+        if create:
+            self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+            path.parent.mkdir(mode=0o700, exist_ok=True)
+        elif not path.parent.is_dir():
+            yield
+            return
+        lock_path = path.with_suffix(".lock")
+        try:
+            descriptor = os.open(lock_path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        except OSError as e:
+            raise EngagementStoreError("Case lock file is unusable") from e
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(descriptor)
 
     def _path(self, principal: MCPContext, case_id: str) -> Path:
         directory = self.root / owner_key(principal)
@@ -888,7 +992,9 @@ def _new_session_record(owner: str) -> dict[str, Any]:
     }
 
 
-async def _load_session_record(ctx: Any, owner: str) -> dict[str, Any] | None:
+async def _load_session_record(ctx: Any, owner: str, *, strict: bool = False) -> dict[str, Any] | None:
+    """Load this principal's session record. With ``strict``, a record that exists but is not a
+    valid record for this owner raises EngagementStoreError instead of reading as absent."""
     if ctx is None or not hasattr(ctx, "get_state"):
         return None
     try:
@@ -897,6 +1003,8 @@ async def _load_session_record(ctx: Any, owner: str) -> dict[str, Any] | None:
         # No MCP session, for example a direct call outside a request.
         return None
     if not isinstance(record, dict) or record.get("version") != 1 or record.get("owner") != owner:
+        if strict and record is not None:
+            raise EngagementStoreError("Session engagement record is unreadable")
         return None
     return record
 

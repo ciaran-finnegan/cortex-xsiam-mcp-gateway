@@ -97,31 +97,36 @@ def test_learner_recalibration_query_is_light_by_default():
     assert estimate.high_units <= get_config().cost_guard_approval_threshold_units
 
 
+def _entry(high, median, observations, source_class="query_metadata"):
+    return {
+        "entry_id": "cost_table:synthetic",
+        "median_units": median,
+        "high_units": high,
+        "observations": observations,
+        "confidence": "medium",
+        "units_source": "query_cost",
+        "source_class": source_class,
+    }
+
+
 @pytest.mark.parametrize(
     "learned_high, learned_median, observations, expected_high, expected_low",
     [
         (6.0, 4.0, 4, 6.0, 4.0),  # learned above the seed band raises the estimate
         (1.2, 0.8, 4, 1.2, 0.8),  # learned inside the band lowers it
         (0.01, 0.005, 2, 0.05, 0.05),  # too few observations stop at the seed low bound
-        (0.01, 0.005, 4, 0.01, 0.005),  # enough measured observations may go below the seed band
+        (0.01, 0.005, 4, 0.01, 0.005),  # enough same-shape measurements may go below the seed band
         (0.0, 0.0, 9, 0.001, 0.001),  # but never to zero
     ],
 )
-def test_learned_cost_replaces_the_seed_units_and_may_go_below_the_seed_band_when_measured(
+def test_a_same_shape_learned_cost_replaces_the_seed_units_and_may_go_below_the_seed_band(
     monkeypatch, learned_high, learned_median, observations, expected_high, expected_low
 ):
     lookups = []
 
-    def lookup(dataset, bucket, selectivity):
-        lookups.append((dataset, bucket, selectivity))
-        return {
-            "entry_id": "cost_table:synthetic",
-            "median_units": learned_median,
-            "high_units": learned_high,
-            "observations": observations,
-            "confidence": "medium",
-            "units_source": "query_cost",
-        }
+    def lookup(dataset, bucket, selectivity, cost_class=None):
+        lookups.append((dataset, bucket, selectivity, cost_class))
+        return _entry(learned_high, learned_median, observations) if cost_class == "medium" else None
 
     monkeypatch.setattr(learned_store, "lookup_cost", lookup)
     query = 'dataset = sample_auth_logs | filter user_name = "a" | limit 5'
@@ -130,12 +135,76 @@ def test_learned_cost_replaces_the_seed_units_and_may_go_below_the_seed_band_whe
     estimate = cost_guard.estimate_xql(query, _window(30 * DAY_MS))
 
     assert (seed_low, seed_high) == (0.05, 2.5)
-    assert lookups == [("sample_auth_logs", "le_30d", "selective")]
+    assert lookups == [("sample_auth_logs", "le_30d", "selective", "medium")]
     assert estimate.cost_class == "medium"
     assert (estimate.high_units, estimate.low_units) == (expected_high, expected_low)
     assert estimate.high_units >= learned_high  # never below the measured cost of the shape
     assert estimate.factors["units_source"] == "learned"
+    assert estimate.factors["learned_scope"] == "query_shape"
     assert estimate.factors["learned_entry_id"] == "cost_table:synthetic"
+
+
+def test_a_dataset_wide_learned_cost_never_lowers_below_the_seed_band(monkeypatch):
+    lookups = []
+
+    def lookup(dataset, bucket, selectivity, cost_class=None):
+        lookups.append(cost_class)
+        return _entry(0.01, 0.005, 50) if cost_class is None else None
+
+    monkeypatch.setattr(learned_store, "lookup_cost", lookup)
+    estimate = cost_guard.estimate_xql('dataset = sample_auth_logs | filter user_name = "a" | limit 5', _window(30 * DAY_MS))
+
+    assert lookups == ["medium", None]
+    assert (estimate.low_units, estimate.high_units) == (0.05, 0.05)
+    assert estimate.factors["learned_scope"] == "dataset"
+
+
+EXTREME_QUERY = (
+    'dataset = xdr_data | filter action_process_image_name = "a" '
+    "| comp count() by agent_hostname, action_remote_ip, actor_process_image_name"
+)
+
+
+@pytest.mark.parametrize("scope", ["dataset", "light_shape"])
+@pytest.mark.asyncio
+async def test_cheap_samples_never_let_an_extreme_query_run_without_approval(monkeypatch, scope):
+    # Three cheap `filter | limit` measurements on the same dataset, bucket and selectivity
+    # (the #92 review's reproduction). They live under the dataset-wide key or a light shape key.
+    def lookup(dataset, bucket, selectivity, cost_class=None):
+        cheap = _entry(0.04, 0.02, 3)
+        if scope == "dataset":
+            return cheap if cost_class is None else None
+        return cheap if cost_class == "light" else None
+
+    monkeypatch.setattr(learned_store, "lookup_cost", lookup)
+    estimate = cost_guard.estimate_xql(EXTREME_QUERY, _window(30 * DAY_MS))
+    assert estimate.cost_class == "extreme"
+    assert estimate.high_units >= cost_guard.unit_bands()["extreme"][0]
+
+    with pytest.raises(CostGuardRefusal) as refused:
+        await cost_guard.prepare_query(
+            ctx(), EXTREME_QUERY, timeframe=_window(30 * DAY_MS), result_limit=5, timeout_seconds=30
+        )
+    assert refused.value.payload["rule"] == "approval_required"
+
+
+@pytest.mark.asyncio
+async def test_a_same_shape_learned_cost_lowers_an_extreme_query_but_it_still_needs_approval(monkeypatch):
+    monkeypatch.setattr(
+        learned_store,
+        "lookup_cost",
+        lambda dataset, bucket, selectivity, cost_class=None: _entry(0.04, 0.02, 5) if cost_class == "extreme" else None,
+    )
+    estimate = cost_guard.estimate_xql(EXTREME_QUERY, _window(30 * DAY_MS))
+    assert (estimate.cost_class, estimate.high_units) == ("extreme", 0.04)
+    assert estimate.factors["seed_high_units"] == cost_guard.unit_bands()["extreme"][1]
+
+    with pytest.raises(CostGuardRefusal) as refused:
+        await cost_guard.prepare_query(
+            ctx(), EXTREME_QUERY, timeframe=_window(30 * DAY_MS), result_limit=5, timeout_seconds=30
+        )
+    assert refused.value.payload["rule"] == "approval_required"
+    assert "learned cost does not remove the need for approval" in refused.value.payload["message"]
 
 
 def test_learned_cost_is_ignored_for_multi_dataset_queries_and_without_an_entry(monkeypatch):
@@ -148,7 +217,7 @@ def test_learned_cost_is_ignored_for_multi_dataset_queries_and_without_an_entry(
     single = cost_guard.estimate_xql("dataset = sample_auth_logs | limit 5", _window(HOUR_MS))
     multi = cost_guard.estimate_xql("dataset in (sample_auth_logs, alerts) | limit 5", _window(HOUR_MS))
 
-    assert len(calls) == 1
+    assert len(calls) == 2  # the same-shape entry, then the dataset-wide one
     assert "units_source" not in single.factors
     assert "units_source" not in multi.factors
 
