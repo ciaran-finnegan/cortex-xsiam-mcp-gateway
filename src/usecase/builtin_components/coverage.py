@@ -21,9 +21,11 @@ from usecase.cost_guard import APPROVAL_ARGUMENT_DESCRIPTION, CostGuardRefusal
 from usecase.dataset_catalogue import CatalogueError, ResolvedDataset, get_catalogue
 from usecase.helper_runtime import (
     HelperRun,
+    HelperUpstreamError,
     discovered_field_names,
     refusal_response,
     run_generated_xql,
+    upstream_error_response,
     verified_roles,
     window_timeframe,
 )
@@ -167,6 +169,8 @@ async def coverage_gap(
         return response
     except CostGuardRefusal as e:
         return refusal_response(e, run)
+    except HelperUpstreamError as e:
+        return upstream_error_response(e, run)
     except (ValueError, DatasetAuthorizationError) as e:
         return {"success": False, "error": str(e), **({"provenance": run.provenance()} if run else {})}
     except CatalogueError:

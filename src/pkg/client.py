@@ -188,7 +188,7 @@ class PAPIClient(httpx.AsyncClient):
         elif 500 <= response.status_code < 600:
             err_msg = _status_error_message('Server error', url, response.status_code)
             logger.error(err_msg)
-            raise PAPIServerError(err_msg)
+            raise PAPIServerError(err_msg, status_code=response.status_code)
         elif response.status_code < 200 or response.status_code >= 300:
             err_msg = _status_error_message('Unexpected response code', url, response.status_code)
             logger.error(err_msg)

@@ -32,7 +32,7 @@ from usecase.xql_discovery import extract_xql_rows
 from usecase.xql_docs import DOCS_GUIDANCE, help_topic_docs
 from usecase.xql_errors import xql_error_details
 from usecase.xql_executor import run_xql_query
-from usecase.xql_results import bound_result_rows, result_metadata
+from usecase.xql_results import bound_result_rows, completeness_fields, result_metadata
 
 XQLHelpTopic = Literal[
     "workflow",
@@ -171,7 +171,8 @@ async def query_dataset(
             limit=limit,
             enable_continuation=enable_continuation,
         )
-        compiled = build_dataset_xql(plan)
+        # The same lookahead row as the executed query, so a dry run shows the XQL that would run.
+        compiled = build_dataset_xql(plan, lookahead=True)
         if dry_run:
             return {
                 "success": True,
@@ -227,7 +228,7 @@ async def _execute_plan(
     approval: str | None = None,
     tool: str | None = None,
 ) -> dict[str, Any]:
-    compiled = build_dataset_xql(plan, seek_values=seek_values)
+    compiled = build_dataset_xql(plan, seek_values=seek_values, lookahead=True)
     response = await run_xql_query(
         ctx,
         compiled.xql,
@@ -250,7 +251,6 @@ async def _execute_plan(
 
     safe_limit = compiled.page_limit
     raw_rows = extract_xql_rows(response)
-    source_has_more = plan.mode == "rows" and len(raw_rows) > safe_limit
     page_rows = raw_rows[:safe_limit]
     rows, budget = bound_result_rows(
         page_rows,
@@ -258,17 +258,27 @@ async def _execute_plan(
         allowed_fields=_output_fields(plan),
     )
     emitted_raw_rows = page_rows[: len(rows)]
-    has_more = source_has_more or len(rows) < len(page_rows)
+    completeness = completeness_fields(
+        fetched=len(raw_rows),
+        page_limit=safe_limit,
+        returned=len(rows),
+        lookahead=compiled.result_limit > safe_limit,
+        response_data=response,
+    )
+    has_more = completeness["has_more"]
     continuation = _continuation(plan, principal, emitted_raw_rows, has_more)
+    warning = completeness.pop("incomplete_result_warning", None)
 
     return {
+        # First, so an agent reading the result cannot miss that it is cut.
+        **({"incomplete_result_warning": warning} if warning else {}),
         "success": True,
         "executed": True,
         "dataset": plan.dataset,
         "mode": plan.mode,
         "rows": rows,
         "returned": len(rows),
-        "has_more": has_more,
+        **completeness,
         "continuation": continuation,
         "provenance": {
             "query_id": response.get("query_id"),
@@ -290,6 +300,8 @@ def _continuation(
 ) -> dict[str, Any]:
     if not has_more:
         return {"available": False, "reason": "complete"}
+    if plan.mode != "rows":
+        return {"available": False, "reason": "aggregate_raise_limit_or_narrow"}
     if not plan.enable_continuation:
         return {"available": False, "reason": "continuation_not_enabled"}
     if plan.timeframe is None:

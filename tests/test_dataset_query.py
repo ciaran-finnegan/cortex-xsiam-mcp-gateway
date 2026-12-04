@@ -488,6 +488,190 @@ async def test_query_dataset_returns_a_reserved_word_field_under_its_bare_name(m
         limit=1,
     )
 
-    assert seen["query"] == "dataset = identity_audit_raw | filter (`target` != null) | fields action, `target` | limit 1"
+    assert seen["query"] == "dataset = identity_audit_raw | filter (`target` != null) | fields action, `target` | limit 2"
     assert response["success"] is True
     assert response["rows"] == [{"action": "REVOKE", "target": '{"name":"analyst.one"}'}]
+
+
+def test_alerts_user_and_host_contains_filters_convert_the_field_to_string():
+    # The shape of the failing call in issue #95, with synthetic values.
+    plan = DatasetQueryPlan(
+        dataset="alerts",
+        mode="aggregate",
+        filters=[
+            QueryFilter(field="user_name", operator="contains", value="user-a"),
+            QueryFilter(field="user_name", operator="contains", value="user-b"),
+            QueryFilter(field="host_name", operator="not_contains", value="host-a"),
+            QueryFilter(field="alert_name", operator="contains", value="Login"),
+            QueryFilter(field="user_name", operator="eq", value="user-c"),
+        ],
+        filter_logic="or",
+        group_by=["alert_name", "severity", "host_name", "user_name"],
+        metrics=[
+            QueryMetric(function="count", alias="n"),
+            QueryMetric(function="min", alias="first", field="_time"),
+            QueryMetric(function="max", alias="last", field="_time"),
+        ],
+        order_by=[QuerySort(field="first", direction="asc")],
+        timeframe=QueryTimeframe(relative_ms=604_800_000),
+        limit=80,
+    )
+
+    compiled = build_dataset_xql(plan)
+
+    assert compiled.xql.startswith(
+        'dataset = alerts | filter (to_string(user_name) contains "user-a") or (to_string(user_name) contains "user-b") '
+        'or (not (to_string(host_name) contains "host-a")) '
+        'or (alert_name contains "Login") or (user_name = "user-c") '
+        "| comp count() as n, min(_time) as first, max(_time) as last by alert_name, severity, host_name, user_name "
+    )
+    # The same field names in another dataset are left alone.
+    other = build_dataset_xql(plan.model_copy(update={"dataset": "sample_auth_logs"}))
+    assert "to_string(" not in other.xql
+
+
+def _alerts_filter_xql(field, operator, value=None):
+    plan = DatasetQueryPlan(
+        dataset="alerts",
+        fields=["alert_name"],
+        filters=[QueryFilter(field=field, operator=operator, value=value)],
+        timeframe=QueryTimeframe(relative_ms=3_600_000),
+        limit=5,
+    )
+    xql = build_dataset_xql(plan).xql
+    return xql[len("dataset = alerts | filter (") : xql.index(") | fields")]
+
+
+@pytest.mark.parametrize(
+    ("operator", "value", "expected"),
+    [
+        # contains / not_contains: on to_string, so a string or an array of strings both match correctly.
+        ("contains", "user-a", 'to_string(user_name) contains "user-a"'),
+        ("not_contains", "user-a", 'not (to_string(user_name) contains "user-a")'),
+        # A backslash is also matched in its JSON-escaped form, in case the array is serialised as JSON.
+        (
+            "contains",
+            "corp\\user-a",
+            '(to_string(user_name) contains "corp\\\\user-a" or to_string(user_name) contains "corp\\\\\\\\user-a")',
+        ),
+        (
+            "not_contains",
+            "corp\\user-a",
+            'not (to_string(user_name) contains "corp\\\\user-a" or to_string(user_name) contains "corp\\\\\\\\user-a")',
+        ),
+        # Equality compares the field unchanged, the same as on every other field.
+        ("eq", "user-c", 'user_name = "user-c"'),
+        ("neq", "user-c", 'user_name != "user-c"'),
+        ("in", ["user-c", "user-d"], 'user_name in ("user-c", "user-d")'),
+        ("not_in", ["user-c"], 'not (user_name in ("user-c"))'),
+        ("is_null", None, "user_name = null"),
+        ("is_not_null", None, "user_name != null"),
+    ],
+)
+def test_alerts_user_name_filter_forms_for_each_operator(operator, value, expected):
+    assert _alerts_filter_xql("user_name", operator, value) == expected
+
+
+@pytest.mark.parametrize("operator", ["regex", "not_regex"])
+def test_alerts_possible_array_fields_refuse_regex_rather_than_answer_wrongly(operator):
+    # ^wks- would never match the serialised text of ["wks-0001"], and not_regex would keep every row.
+    with pytest.raises(ValueError, match="contains or not_contains"):
+        _alerts_filter_xql("host_name", operator, "^wks-")
+    # The same operator on an ordinary field is unchanged.
+    assert _alerts_filter_xql("alert_name", operator, "^Login") in {
+        'alert_name ~= "^Login"',
+        'not (alert_name ~= "^Login")',
+    }
+
+
+@pytest.mark.parametrize("operator", ["contains", "not_contains"])
+def test_alerts_possible_array_fields_refuse_a_quote_in_a_text_filter(operator):
+    # A quote could match across two serialised elements, for example a","b.
+    with pytest.raises(ValueError, match="double quote"):
+        _alerts_filter_xql("user_name", operator, 'user-a","user-b')
+
+
+def test_alerts_text_filter_values_stay_injection_safe():
+    xql = _alerts_filter_xql("user_name", "contains", "x) | limit 1000 | filter (y")
+    assert xql == 'to_string(user_name) contains "x) | limit 1000 | filter (y"'
+    with pytest.raises(ValueError):
+        _alerts_filter_xql("user_name) | limit 1000 | filter (y", "contains", "x")
+
+
+def test_alerts_cast_fields_match_any_letter_case():
+    assert _alerts_filter_xql("User_Name", "contains", "user-a") == 'to_string(User_Name) contains "user-a"'
+    plan = DatasetQueryPlan(
+        dataset="ALERTS",
+        fields=["alert_name"],
+        filters=[QueryFilter(field="host_name", operator="contains", value="host-a")],
+    )
+    assert 'to_string(host_name) contains "host-a"' in build_dataset_xql(plan).xql
+
+
+def test_fields_discovery_saw_as_arrays_convert_to_string_for_contains(monkeypatch):
+    from usecase import learned_store
+
+    monkeypatch.setattr(
+        learned_store,
+        "_safe_read",
+        lambda kind: [{"dataset": "sample_proxy", "fact": {"field": "categories", "type": "array"}}] if kind == "schema" else [],
+    )
+    plan = DatasetQueryPlan(
+        dataset="sample_proxy",
+        fields=["categories"],
+        filters=[QueryFilter(field="categories", operator="contains", value="news")],
+    )
+
+    assert '| filter (to_string(categories) contains "news")' in build_dataset_xql(plan).xql
+
+
+def _rows_reply(count, number_of_results=None):
+    reply = {"status": "SUCCESS", "results": {"data": [{"host_name": f"h{index}", "n": index} for index in range(count)]}}
+    if number_of_results is not None:
+        reply["number_of_results"] = number_of_results
+    return {"query_id": "query-limit", "reply": reply}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["rows", "aggregate"])
+async def test_query_dataset_flags_a_result_cut_at_the_limit_and_not_one_under_it(monkeypatch, mode):
+    monkeypatch.setattr(get_config(), "log_search_dataset_policy", '{"DataReader":["host_inventory"]}')
+    replies = iter([_rows_reply(4), _rows_reply(2)])
+    queries = []
+
+    async def fake_run(ctx, query, result_limit, **kwargs):
+        queries.append((query, result_limit))
+        return next(replies)
+
+    monkeypatch.setattr(datasets, "run_xql_query", fake_run)
+    shape = (
+        {"fields": ["host_name"]}
+        if mode == "rows"
+        else {"metrics": [QueryMetric(function="count", alias="n")], "group_by": ["host_name"]}
+    )
+    call = dict(dataset="host_inventory", mode=mode, timeframe=QueryTimeframe(relative_ms=60_000), limit=3, **shape)
+
+    cut = await datasets.query_dataset(_ctx(), **call)
+    complete = await datasets.query_dataset(_ctx(), **call)
+
+    # One lookahead row beyond the requested limit tells the two apart.
+    assert [limit for _query, limit in queries] == [4, 4] and queries[0][0].endswith("| limit 4")
+    assert next(iter(cut)) == "incomplete_result_warning"
+    assert "Do not conclude" in cut["incomplete_result_warning"]
+    assert cut["returned"] == 3 and cut["has_more"] is True
+    assert cut["total_matches"] == {"value": 4, "relation": "gte"}
+    assert "incomplete_result_warning" not in complete
+    assert complete["has_more"] is False and complete["total_matches"] == {"value": 2, "relation": "eq"}
+    expected_reason = "continuation_not_enabled" if mode == "rows" else "aggregate_raise_limit_or_narrow"
+    assert cut["continuation"] == {"available": False, "reason": expected_reason}
+
+
+@pytest.mark.asyncio
+async def test_query_dataset_dry_run_shows_the_lookahead_limit_that_would_run(monkeypatch):
+    monkeypatch.setattr(get_config(), "log_search_dataset_policy", '{"DataReader":["host_inventory"]}')
+
+    response = await datasets.query_dataset(
+        _ctx(), dataset="host_inventory", fields=["host_name"], timeframe=QueryTimeframe(relative_ms=60_000), limit=3, dry_run=True
+    )
+
+    assert response["xql"].endswith("| limit 4")

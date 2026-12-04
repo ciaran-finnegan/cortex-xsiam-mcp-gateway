@@ -12,6 +12,60 @@ This project follows a lightweight changelog format until stable releases begin.
   backups, SSH host keys, keytabs, developer credentials, Windows key
   containers and the macOS `dslocal` and `/private/etc` forms, and the security
   model states the limit of typed approval without elicitation (#102 review).
+- `get_engagement` returns `tenant_quota` and every query result's `quota` block
+  now carries this gateway process's view of the quota position: remaining units
+  (with `remaining_source`, `remaining_age_seconds` and `local_debit_units`, and a
+  fixed `quota_view` note that the figures are estimates, not the tenant's exact
+  balance), the mode's reserve, this process's units in flight, and usable units,
+  plus a fixed `low_quota_warning` below
+  `COST_GUARD_LOW_QUOTA_WARNING_UNITS` (by default the highest band's upper bound,
+  so it precedes any reserve refusal). `docs/ENGAGEMENT_MODES.md` describes how to
+  size the reserve and budgets for incident days (#93).
+- The `reserve` refusal for an unknown remaining quota no longer advises
+  `get_xql_query_quota` when `COST_GUARD_DAILY_QUOTA_UNITS` is unset, since that
+  call cannot clear it; it names a light query or the setting. The gateway warns
+  at start-up while the setting is `0`, and `get_xql_query_quota` now records the
+  remaining units whenever it can derive them, returning them as
+  `quota_position` (#90). Principals allowed `get_engagement` but not
+  `get_xql_query_quota` now see these quota figures.
+- An incomplete row result is now hard to miss. `query_dataset`,
+  `continue_dataset_query` and `search_logs` fetch one row or group past the
+  limit, so `has_more` is exact for every typed row and aggregate query, not only
+  with continuation. They and `execute_xql_query` (which runs the analyst's query
+  as written and flags a result that reaches its own limit) return
+  `total_matches` (`eq` exact or `gte` lower bound) and put a fixed
+  `incomplete_result_warning` first in a cut result; `has_more_certain` and the
+  warning text say whether rows are certainly missing or only may be.
+  `entity_activity` adds `samples_has_more` to each dataset's samples (#94).
+  Visible limit change: a `query_dataset` page is now capped at 999 rows or
+  groups, not 1000, to leave room for the lookahead row.
+- Fixed a typed `query_dataset` or `search_logs` call on `alerts` with a
+  `contains` filter on `user_name` failing with "XQL query failed" (proven live;
+  `host_name` and `group_by` on these fields are not yet proven). The builder now
+  writes `contains` and `not_contains` on `alerts.user_name`, `alerts.host_name`
+  and any field discovery recorded as an array or object as
+  `to_string(<field>) contains ...`, a form correct for a string or an array of
+  strings; such a value may not contain a double quote. `regex` and `not_regex`
+  on those fields are refused, since on serialised array text they could match
+  nothing or everything; equality, `in` and null operators compare the field
+  unchanged. More XSIAM type-error wordings now classify as `type_mismatch`
+  (#95).
+- A `start_xql_query` that certainly never reached XSIAM (connection refused,
+  could not be opened, or connect or pool timeout) is now retried once with a
+  short backoff (`XQL_START_RETRY_ATTEMPTS`, `XQL_START_RETRY_BACKOFF_SECONDS`).
+  The retry for #96 is limited to these pre-submission failures: an HTTP 5xx
+  (including 502, 503 and 504), a read or write error, a dropped connection or a
+  read timeout can follow a start XSIAM accepted and billed, so retrying it could
+  pay for the same query twice. Those, and a failed result poll, return one shape
+  in every query tool, `upstream_server_error`, with `upstream_phase`,
+  `query_submitted`, `retryable` (true only when nothing was submitted), the
+  upstream status and an `error_reference` that the gateway log line and the
+  audit event's new `xql_upstream_error` field carry. The message says when the
+  query may have been billed and asks the agent to check the quota before
+  rerunning. The audit event's new `xql_start_attempts` lists every start
+  attempt, a successful one included, and helpers that run queries concurrently
+  now record their upstream errors in the audit event too. The helpers return
+  that error instead of reporting a dataset as quiet (#96).
 - Added a pre-commit guard, `scripts/check_client_data.py`, that blocks client or
   tenant data from commits, commit messages and pushes. Client patterns come
   from a private denylist outside the repository. See `CONTRIBUTING.md`.

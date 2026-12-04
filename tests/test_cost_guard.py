@@ -693,6 +693,130 @@ async def test_remaining_quota_is_read_from_get_quota_when_unknown(monkeypatch):
     assert ticket.approved is True
 
 
+@pytest.mark.asyncio
+async def test_unknown_quota_refusal_names_only_steps_that_clear_it(monkeypatch):
+    heavy = 'dataset = xdr_data | filter action_remote_ip = "192.0.2.10" | limit 5'
+    monkeypatch.setattr(get_config(), "cost_guard_daily_quota_units", 0.0)
+    with pytest.raises(cost_guard.CostGuardRefusal) as unset:
+        await cost_guard.prepare_query(None, heavy, timeframe=_days(7), result_limit=5, timeout_seconds=60)
+    monkeypatch.setattr(get_config(), "cost_guard_daily_quota_units", 30.0)
+    with pytest.raises(cost_guard.CostGuardRefusal) as configured:
+        await cost_guard.prepare_query(None, heavy, timeframe=_days(7), result_limit=5, timeout_seconds=60)
+
+    # Without a daily budget, get_quota cannot clear the check, so it is not offered.
+    assert "get_xql_query_quota" not in unset.value.payload["message"]
+    assert "run a light query first" in unset.value.payload["message"]
+    assert "COST_GUARD_DAILY_QUOTA_UNITS" in unset.value.payload["message"]
+    assert "get_xql_query_quota" in configured.value.payload["message"]
+
+
+@pytest.mark.asyncio
+async def test_get_xql_query_quota_primes_the_reserve_check_when_it_can_derive_the_remainder(monkeypatch):
+    heavy = 'dataset = xdr_data | filter action_remote_ip = "192.0.2.10" | limit 5'
+    replies = iter(
+        [
+            {"reply": {"license_quota": 20_000.0, "daily_used_quota": 8.0}},
+            {"reply": {"license_quota": 20_000.0, "daily_used_quota": 8.0}},
+        ]
+    )
+
+    class QuotaFetcher:
+        async def send_request(self, path, data):
+            assert path == "/xql/get_quota"
+            return next(replies)
+
+    async def fake_get_fetcher(ctx):
+        return QuotaFetcher()
+
+    monkeypatch.setattr(logs, "get_fetcher", fake_get_fetcher)
+
+    monkeypatch.setattr(get_config(), "cost_guard_daily_quota_units", 0.0)
+    unset = json.loads(await logs.get_xql_query_quota(_ctx()))
+    assert unset["quota_position"]["remaining_units"] is None and "remaining_unknown" in unset["quota_position"]
+    with pytest.raises(cost_guard.CostGuardRefusal):
+        await cost_guard.prepare_query(None, heavy, timeframe=_days(7), result_limit=5, timeout_seconds=60)
+
+    monkeypatch.setattr(get_config(), "cost_guard_daily_quota_units", 500.0)
+    primed = json.loads(await logs.get_xql_query_quota(_ctx()))
+    ticket = await cost_guard.prepare_query(
+        None, heavy, timeframe=_days(7), result_limit=5, timeout_seconds=60, approval="analyst ok"
+    )
+
+    assert primed["quota_position"]["remaining_units"] == 492.0
+    assert primed["quota_position"]["usable_units"] == 482.0
+    assert cost_guard._known_remaining(cost_guard.tenant_quota_key()) == 492.0
+    assert ticket.reservation is not None
+
+
+def test_start_up_warns_when_the_daily_quota_is_unset(monkeypatch, caplog):
+    monkeypatch.setattr(get_config(), "cost_guard_daily_quota_units", 0.0)
+    with caplog.at_level("WARNING", logger="usecase.cost_guard"):
+        assert cost_guard.warn_if_daily_quota_unset() is True
+    assert "COST_GUARD_DAILY_QUOTA_UNITS is not set" in caplog.text
+
+    monkeypatch.setattr(get_config(), "cost_guard_daily_quota_units", 500.0)
+    assert cost_guard.warn_if_daily_quota_unset() is False
+
+
+@pytest.mark.asyncio
+async def test_results_report_the_quota_position_and_warn_before_the_first_reserve_refusal(fetcher, monkeypatch):
+    heavy = 'dataset = xdr_data | filter agent_hostname = "wks-0001" | limit 5'
+    light = "dataset = acme_alerts | fields alert_id | limit 5"
+    high = cost_guard.unit_bands()["extreme"][1]
+    reserve = get_config().cost_guard_reserve_units
+    remaining_after = {"comfortable": reserve + high + 20, "tight": reserve + high - 1}
+    fetcher.fetcher = SequenceFetcher(
+        [_success(remaining_quota=remaining_after["comfortable"]), _success(remaining_quota=remaining_after["tight"])]
+    )
+
+    first = await xql_executor.run_xql_query(_ctx(), light, 5, timeframe=_days(1))
+    second = await xql_executor.run_xql_query(_ctx(), light, 5, timeframe=_days(2))
+
+    assert first["quota"]["remaining_units"] == remaining_after["comfortable"]
+    # Labelled as this gateway's view, with the reading's source and age, not tenant truth.
+    assert first["quota"]["remaining_source"] == "query_result"
+    assert first["quota"]["remaining_age_seconds"] >= 0
+    assert first["quota"]["local_debit_units"] == 0.0
+    assert "not the tenant's exact balance" in first["quota"]["quota_view"]
+    assert first["quota"]["reserve_units"] == reserve
+    assert first["quota"]["inflight_units"] == 0
+    assert first["quota"]["usable_units"] == remaining_after["comfortable"] - reserve
+    assert "low_quota_warning" not in first["quota"]
+    # The warning arrives while every query class would still be admitted by the reserve ...
+    assert "low_quota_warning" in second["quota"]
+    assert "estimates" in second["quota"]["low_quota_warning"]
+    assert second["quota"]["usable_units"] == high - 1
+    # ... and before any refusal: a heavy query still passes the reserve at this position.
+    ticket = await cost_guard.prepare_query(None, heavy, timeframe=_days(1), result_limit=5, timeout_seconds=60, approval="ok")
+    assert ticket.reservation is not None
+
+
+def test_quota_position_reports_the_reading_source_age_and_local_debits(monkeypatch):
+    key = "tenant:test-view"
+    clock = [1000.0]
+    monkeypatch.setattr(cost_guard, "_monotonic", lambda: clock[0])
+    cost_guard.observe_remaining_quota(key, 50.0)
+    cost_guard._debit_remaining(key, 2.5)
+    clock[0] += 90
+
+    position = cost_guard.quota_position(cost_guard._known_remaining(key), quota_key=key)
+
+    assert position["remaining_units"] == 47.5
+    assert position["remaining_source"] == "get_quota"
+    assert position["remaining_age_seconds"] == 90.0
+    assert position["local_debit_units"] == 2.5
+    assert "inflight_units counts only this process's queries" in position["quota_view"]
+    unknown = cost_guard.quota_position(None, quota_key="tenant:never-read")
+    assert unknown["remaining_source"] is None and unknown["remaining_age_seconds"] is None
+
+
+def test_low_quota_threshold_can_be_configured(monkeypatch):
+    monkeypatch.setattr(get_config(), "cost_guard_low_quota_warning_units", 3.0)
+
+    assert "low_quota_warning" in cost_guard.quota_position(12.5, quota_key="tenant:test")
+    assert "low_quota_warning" not in cost_guard.quota_position(13.5, quota_key="tenant:test")
+
+
 def test_quota_reply_never_guesses_a_budget_from_license_quota(monkeypatch):
     annual_or_daily = {"license_quota": 20_000.0, "additional_purchased_quota": 0.0, "daily_used_quota": 8.0}
 

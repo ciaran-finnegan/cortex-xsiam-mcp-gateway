@@ -39,7 +39,9 @@ Important fields:
 | `result.previous_mode` | Mode before a `set_engagement` call. |
 | `result.xsiam_credential_profile` | Credential profile selected during this request only. |
 | `error.message_sha256` | SHA-256 of exception text; raw exception messages are not emitted. |
-| `xql_error_class` | Class of the last failed XQL query in the call: `unknown_field`, `unknown_dataset`, `syntax_error`, `type_mismatch`, `timeframe_invalid`, or `unclassified`. Absent when no query failed. See [XQL Validation](XQL_VALIDATION.md). |
+| `xql_error_class` | Class of the last failed XQL query in the call: `unknown_field`, `unknown_dataset`, `syntax_error`, `type_mismatch`, `timeframe_invalid`, `upstream_server_error`, or `unclassified`. Absent when no query failed. See [XQL Validation](XQL_VALIDATION.md). |
+| `xql_upstream_error` | For `upstream_server_error`: `status` (the HTTP status, or null for a transport failure), `attempts` (start requests sent), `phase` (`start` or `poll`), `submitted` (`no` when the start never reached XSIAM, `maybe` when it may have started a billed query, `yes` for a failed result poll), and `reference`, the id the gateway log line carries. Recorded also when the query ran in a concurrent helper task. Never the upstream response body. |
+| `xql_start_attempts` | One entry per `start_xql_query` attempt in the call, successful or not (at most 20): `outcome` (`accepted`, `not_sent`, `server_error`, `transport_error`, `client_error`, `error`) and `status` (HTTP status or null). A start retried after a connection failure shows two entries. Absent when the call started no query. |
 | `request.probe` | Whether a `validate_xql` call asked for a probe; `result.executed` records whether it ran. |
 
 Raw XQL is not logged by default because it can contain sensitive indicators,
