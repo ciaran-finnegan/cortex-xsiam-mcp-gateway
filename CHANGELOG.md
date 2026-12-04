@@ -8,6 +8,9 @@ This project follows a lightweight changelog format until stable releases begin.
   `retrieve_endpoint_files` (off by default, group-, mode- and approval-gated,
   results saved privately on the gateway host and described by size and
   SHA-256 only), so triage stays inside the gateway's audit (#100).
+- Added a pre-commit guard, `scripts/check_client_data.py`, that blocks client or
+  tenant data from commits, commit messages and pushes. Client patterns come
+  from a private denylist outside the repository. See `CONTRIBUTING.md`.
 - CodeQL no longer analyses `tests/` (`.github/codeql/codeql-config.yml`). The
   tests create group-readable paths and assert on host names in strings on
   purpose, which were reported as findings. `src/` and `scripts/` are analysed
