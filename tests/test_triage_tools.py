@@ -681,7 +681,7 @@ async def test_oversized_download_is_refused(monkeypatch, fetcher, download, res
 
     done = await retrieve_endpoint_files(ctx, action_id=ACTION_ID)
 
-    assert done["files"]["saved"] is False and "larger than" in done["files"]["error"]
+    assert done["files"]["saved"] is False and "larger than FILE_RETRIEVAL_MAX_FILE_BYTES" in done["files"]["error"]
     assert not (results_dir / f"file-retrieval-{ACTION_ID}-{ENDPOINT}.zip").exists()
 
 
@@ -1044,3 +1044,266 @@ def test_empty_directory_entries_are_checked_but_not_listed(tmp_path):
     _, members = triage.describe_zip(path, 1024)
 
     assert [member["name"] for member in members] == ["folder/file.txt"]
+
+
+# --- Second review round: path style, deny-list gaps, approval lifetime, hostile archives ---
+
+
+@pytest.mark.asyncio
+async def test_drive_less_windows_path_cannot_reach_the_sam_hive(fetcher, audit_events):
+    # Reproduced bypass: a rooted path with no drive resolves against the endpoint's current drive.
+    shown = await _call(paths=["/Windows/System32/config/SAM"])
+
+    assert shown["rule"] == "path_denied"
+    assert fetcher.requests == []
+
+
+@pytest.mark.asyncio
+async def test_posix_path_is_refused_for_a_windows_endpoint(fetcher):
+    result = await _call(paths=[PATHS[0], "/ProgramData/acme/flagged.ps1"])
+
+    assert result["rule"] == "invalid_request" and "drive" in result["message"]
+    assert triage.FILE_RETRIEVAL_PATH not in fetcher.paths()
+    # Refused before approval, so no approval is pending for this request.
+    assert script_run._pending_approvals == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("os_type", ["AGENT_OS_LINUX", "AGENT_OS_MAC"])
+async def test_windows_path_is_refused_for_a_posix_endpoint(fetcher, os_type):
+    fetcher.os_type = os_type
+
+    refused = await _call(paths=["/var/log/agent.log", "C:\\ProgramData\\acme\\agent.log"])
+    shown = await _call(paths=["/var/log/agent.log"])
+
+    assert refused["rule"] == "invalid_request" and "POSIX" in refused["message"]
+    assert shown["rule"] == "approval_required"
+    assert triage.FILE_RETRIEVAL_PATH not in fetcher.paths()
+
+
+def test_path_style_matches_the_platform():
+    triage.check_path_style(["C:\\Temp\\a.txt"], "windows")
+    triage.check_path_style(["/tmp/a.txt"], "linux")
+    triage.check_path_style(["/tmp/a.txt"], "macos")
+    for paths, platform in ((["/tmp/a.txt"], "windows"), (["C:\\Temp\\a.txt"], "linux"), (["C:\\a"], "macos")):
+        with pytest.raises(ValueError):
+            triage.check_path_style(paths, platform)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        # Drive-less and other-drive spellings of the Windows hives.
+        "/Windows/System32/config/SAM",
+        "/windows/system32/config/SECURITY",
+        "D:\\Windows\\System32\\config\\SYSTEM",
+        "C:\\Windows\\Repair\\SAM",
+        # Shadow backups, sudo rules, host keys, keytabs.
+        "/etc/shadow-",
+        "/etc/gshadow-",
+        "/etc/sudoers.d/admins",
+        "/etc/ssh/ssh_host_ed25519_key",
+        "/etc/ssh/ssh_host_rsa_key",
+        "/etc/krb5.keytab",
+        "/var/lib/service/http.keytab",
+        # Developer and tool credentials.
+        "/root/.git-credentials",
+        "/home/user1/.docker/config.json",
+        "/home/user1/.netrc",
+        "C:\\Users\\user1\\_netrc",
+        "/home/user1/.pgpass",
+        "C:\\Users\\user1\\AppData\\Roaming\\postgresql\\pgpass.conf",
+        # Windows key containers, DPAPI keys, Credential Manager and the Vault.
+        "C:\\ProgramData\\Microsoft\\Crypto\\RSA\\MachineKeys\\synthetic-key",
+        "C:\\Users\\user1\\AppData\\Roaming\\Microsoft\\Crypto\\Keys\\synthetic-key",
+        "C:\\Windows\\System32\\Microsoft\\Protect\\S-1-5-18\\User\\synthetic-key",
+        "C:\\Users\\user1\\AppData\\Local\\Microsoft\\Vault\\synthetic\\Policy.vpol",
+        "C:\\ProgramData\\Microsoft\\Vault\\synthetic\\Policy.vpol",
+        # macOS: local directory records and the /private/etc spellings.
+        "/private/var/db/dslocal/nodes/Default/users/user1.plist",
+        "/var/db/dslocal/nodes/Default/users/user1.plist",
+        "/private/etc/shadow",
+        "/private/etc/master.passwd",
+        "/private/etc/sudoers",
+        "/private/etc/ssh/ssh_host_ecdsa_key",
+    ],
+)
+def test_builtin_deny_list_covers_the_reviewed_gaps(path):
+    with pytest.raises(PermissionError):
+        triage.validate_paths([path], limit=20, denied=triage.BUILTIN_DENIED_PATHS)
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["/etc/hostname", "/var/log/agent.log", "C:\\ProgramData\\acme\\flagged.ps1", "/Users/user1/Downloads/a.pkg"],
+)
+def test_ordinary_paths_are_not_denied(path):
+    assert triage.validate_paths([path], limit=20, denied=triage.BUILTIN_DENIED_PATHS) == [path]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/etc/[s]hadow",
+        "/var/log/agent[1].log",
+        "C:\\ProgramData\\acme\\agent[1].log",
+        "/var/log/agent\tlog",
+        "C:\\ProgramData\\acme\\agent\tlog",
+        "/var/log/agent\u00a0log",
+        "/var/log/agent\u2003log",
+        "/var/log/agent\\log",
+    ],
+)
+async def test_brackets_tabs_odd_spaces_and_posix_backslashes_are_refused(fetcher, path):
+    result = await _call(paths=[path])
+
+    assert result["rule"] == "invalid_request"
+    assert fetcher.requests == []
+
+
+def test_a_plain_space_is_still_allowed():
+    path = "C:\\Users\\user1\\My Documents\\report.txt"
+    assert triage.validate_paths([path], limit=20, denied=triage.BUILTIN_DENIED_PATHS) == [path]
+
+
+# --- Approval lifetime ---
+
+
+@pytest.mark.asyncio
+async def test_approval_expires_after_fifteen_minutes(monkeypatch, fetcher):
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(script_run, "_monotonic", lambda: clock["now"])
+    ctx = _ctx()
+    assert (await _call(ctx))["rule"] == "approval_required"
+
+    clock["now"] += script_run.PENDING_APPROVAL_TTL_SECONDS + 1
+    late = await _call(ctx, approval=APPROVAL)
+
+    assert late["rule"] == "approval_required" and "was not used" in late["message"]
+    assert triage.FILE_RETRIEVAL_PATH not in fetcher.paths()
+
+
+@pytest.mark.asyncio
+async def test_approval_within_the_window_is_accepted(monkeypatch, fetcher):
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(script_run, "_monotonic", lambda: clock["now"])
+    ctx = _ctx()
+    await _call(ctx)
+
+    clock["now"] += script_run.PENDING_APPROVAL_TTL_SECONDS - 1
+    assert (await _call(ctx, approval=APPROVAL))["success"] is True
+
+
+@pytest.mark.asyncio
+async def test_an_approval_cannot_be_replayed_after_a_start(fetcher, audit_events):
+    ctx = _ctx()
+    assert (await _approved(ctx))["success"] is True
+
+    replay = await _call(ctx, approval=APPROVAL)
+
+    assert replay["rule"] == "approval_required" and "was not used" in replay["message"]
+    assert fetcher.paths().count(triage.FILE_RETRIEVAL_PATH) == 1
+    # The refused replay registers a fresh pending request, which still needs another call to use.
+    assert (audit_events[-1]["decision"], audit_events[-1]["triage"]["rule"]) == ("refused", "approval_required")
+
+
+# --- Hostile archives ---
+
+
+def _hostile_archive() -> bytes:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_STORED) as archive:
+        archive.writestr("../../escape/slip.txt", b"zip-slip payload")
+        archive.writestr("/abs/absolute.txt", b"absolute payload")
+        archive.writestr("C:\\Windows\\abs.dll", b"drive payload")
+        archive.writestr("invoice\u202egpj.exe", b"bidi payload")
+        link = zipfile.ZipInfo("link-to-passwd")
+        link.external_attr = (stat.S_IFLNK | 0o777) << 16
+        archive.writestr(link, b"/etc/passwd")
+    return buffer.getvalue()
+
+
+@pytest.mark.asyncio
+async def test_hostile_member_names_are_hashed_shown_escaped_and_never_extracted(
+    monkeypatch, tmp_path, fetcher, results_dir
+):
+    hostile = _hostile_archive()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        script_run,
+        "_download_client",
+        lambda: httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda request: httpx.Response(200, content=hostile)),
+            follow_redirects=False,
+        ),
+    )
+    ctx = _ctx()
+    await _approved(ctx)
+
+    files = (await retrieve_endpoint_files(ctx, action_id=ACTION_ID))["files"]
+
+    assert files["saved"] is True
+    names = [member["name"] for member in files["members"]]
+    assert names[:3] == ["../../escape/slip.txt", "/abs/absolute.txt", "C:\\\\Windows\\\\abs.dll"]
+    assert names[3] == "invoice\\u202egpj.exe"
+    link = files["members"][4]
+    assert link["symbolic_link"] is True and link["sha256"] == hashlib.sha256(b"/etc/passwd").hexdigest()
+    assert all("symbolic_link" not in member for member in files["members"][:4])
+    # Nothing was written anywhere but the one zip in the results directory.
+    assert sorted(path.name for path in results_dir.iterdir()) == [f"file-retrieval-{ACTION_ID}-{ENDPOINT}.zip"]
+    assert sorted(path.name for path in tmp_path.iterdir()) == [results_dir.name]
+    assert not (tmp_path.parent / "escape").exists() and not (tmp_path / "abs").exists()
+
+
+def test_a_compressed_member_beyond_the_budget_is_refused(tmp_path):
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("bomb.bin", b"\0" * (2 * 1024 * 1024))
+    path = tmp_path / "staged.zip"
+    path.write_bytes(buffer.getvalue())
+    assert path.stat().st_size < 1024 * 1024
+
+    with pytest.raises(script_run.ScriptFileError):
+        triage.describe_zip(path, 1024 * 1024)
+
+
+def test_many_members_are_refused_past_the_cap_and_accepted_at_it(tmp_path):
+    path = tmp_path / "staged.zip"
+    path.write_bytes(_archive({f"m{index}.txt": b"x" for index in range(triage.MAX_ZIP_MEMBERS + 1)}))
+    with pytest.raises(script_run.ScriptFileError, match="members"):
+        triage.describe_zip(path, 1024 * 1024)
+
+    path.write_bytes(_archive({f"m{index}.txt": b"x" for index in range(triage.MAX_ZIP_MEMBERS)}))
+    _, members = triage.describe_zip(path, 1024 * 1024)
+    assert len(members) == triage.MAX_ZIP_MEMBERS
+
+
+def test_an_encrypted_member_is_refused_not_saved(tmp_path):
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_STORED) as archive:
+        archive.writestr("secret.txt", b"looks encrypted")
+    data = bytearray(buffer.getvalue())
+    # Set the "encrypted" flag bit in the local and central headers, as an encrypting tool would.
+    for signature, offset in ((b"PK\x03\x04", 6), (b"PK\x01\x02", 8)):
+        data[data.index(signature) + offset] |= 0x1
+    path = tmp_path / "staged.zip"
+    path.write_bytes(bytes(data))
+
+    with pytest.raises(script_run.ScriptFileError, match="encrypted or unsupported"):
+        triage.describe_zip(path, 1024)
+
+
+# --- War room ---
+
+
+@pytest.mark.asyncio
+async def test_war_room_hidden_characters_are_escaped(monkeypatch, fetcher):
+    monkeypatch.setitem(
+        WAR_ROOM_REPLY, "entries", [{"id": "1", "contents": "visible\u202ereversed\u200bjoined\u2028next"}]
+    )
+
+    result = await get_alert_playbook_run(_ctx(), alert_id=ALERT_ID, include_war_room=True)
+
+    assert result["war_room"]["entries"][0]["contents"] == "visible\\u202ereversed\\u200bjoined\\u2028next"
+    assert result["war_room"]["content_trust"] == "untrusted_data"

@@ -262,6 +262,17 @@ field allowlist with length caps, strip control characters, and mark results
 arguments and war-room entries can carry attacker-written text. Ids must be
 whole numbers, so an id cannot change the request path.
 
+Both tools are granted like `get_cases` and `get_issues`: any group with a `*`
+tool grant gets them in any engagement mode, and they do not pass through
+dataset policy. `get_alert_playbook_run` with `include_war_room=true` returns
+analyst notes and command output from the alert's war room. That text can hold
+anything an analyst or a playbook pasted, credentials included, and anything an
+attacker got into an alert. It is bounded to 20 entries of 500 characters each,
+control characters are replaced, direction-override, zero-width and other
+hidden characters are written as visible `\uXXXX` escapes, and the block is
+marked `content_trust: "untrusted_data"`. Grant the tool only to groups that
+may read war rooms in the XSIAM console.
+
 ## Endpoint file retrieval
 
 Off by default (`FILE_RETRIEVAL_ENABLED=false`). `retrieve_endpoint_files`
@@ -275,17 +286,54 @@ follows the endpoint script rules and reuses their code
 | Explicit grant | A group in `FILE_RETRIEVAL_GROUPS` as well as the `TOOL_ACCESS_POLICY` grant. `*` is not enough. |
 | Engagement mode | Only `incident_response` and `threat_hunt`, fixed in code like script runs. |
 | One endpoint | One id per call, looked up in XSIAM before approval; unknown ids and unknown platforms are refused. |
-| Paths | Exact, canonical absolute paths only: no leading or trailing whitespace, no wildcard, no repeated separator, no `.` or `..` segment, no trailing separator, no control character; on Windows no alternate data stream (`:` after the drive), no segment ending in a dot or space, and no 8.3 short name (`~1`). At most 1024 characters and `FILE_RETRIEVAL_MAX_PATHS` (hard ceiling 20). The deny list checks the submitted path, not the file it resolves to on the endpoint: the gateway cannot see symbolic links, hard links or mount points there. `/proc/*` is denied because it reaches any file by another name. |
-| Deny list | Credential hives, `ntds.dit`, key directories, browser profiles, credential stores and LSASS dumps are always refused. `FILE_RETRIEVAL_DENIED_PATHS` adds patterns and cannot remove built-in ones. |
-| Human approval | Every action, with the same elicitation and typed-approval rules as script runs. The endpoint, every path and the reason are shown in full with hidden characters escaped. A typed approval is accepted only for the exact request already refused with `approval_required` for the same principal, once, within 15 minutes. The request hash includes the kind of request, so a script-run approval can never match a retrieval. As for script runs, the `approval` argument is client-attested: the gateway cannot tell who typed it, so it is not proof that a human approved. Only elicitation asks the analyst directly. |
+| Paths | Exact, canonical absolute paths only: no leading or trailing whitespace, no wildcard or bracket (`*`, `?`, `[`, `]`), no repeated separator, no `.` or `..` segment, no trailing separator, no control character and no whitespace other than a plain space (no tab, no no-break or other Unicode space); on Windows no alternate data stream (`:` after the drive), no segment ending in a dot or space, and no 8.3 short name (`~1`); on Linux and macOS no backslash. The path style must match the platform XSIAM reports for the endpoint: `X:\...` for Windows, `/...` for Linux and macOS. A drive-less `/Windows/...` sent to a Windows endpoint would resolve against its current drive, so a mismatch is refused before approval. At most 1024 characters and `FILE_RETRIEVAL_MAX_PATHS` (hard ceiling 20). The deny list checks the submitted path, not the file it resolves to on the endpoint: the gateway cannot see symbolic links, hard links or mount points there. `/proc/*` is denied because it reaches any file by another name. |
+| Deny list | Always refused: the SAM, SECURITY and SYSTEM hives, RegBack and `Windows\Repair`, `ntds.dit`; DPAPI keys, machine and user key containers (`Microsoft\Crypto`, including `MachineKeys`), Credential Manager and the Windows Vault wherever they sit; `.ssh`, `.gnupg`, `.aws`, `.azure`, `.kube`, `.docker/config.json`, `.git-credentials`, `.netrc`/`_netrc`, `.pgpass`/`pgpass.conf`, any `*.keytab`; browser profiles and keychains; `/etc/shadow*`, `/etc/gshadow*`, `/etc/master.passwd*`, `/etc/sudoers*`, `/etc/sudoers.d/*`, SSH host keys under `/etc/ssh/`, each also under `/private/etc/` for macOS; the macOS local directory (`/var/db/dslocal`, `/private/var/db/dslocal`); `/proc/*`; LSASS dumps. Windows patterns carry no drive anchor, so any drive and a drive-less spelling are both caught. `FILE_RETRIEVAL_DENIED_PATHS` adds patterns and cannot remove built-in ones. A deny list cannot name every secret on a host: approval is the control that decides what leaves it. |
+| Human approval | Every action, with the same elicitation and typed-approval rules as script runs. The endpoint, every path and the reason are shown in full with hidden characters escaped. A typed approval is accepted only for the exact request already refused with `approval_required` for the same principal, once, within 15 minutes. The request hash includes the kind of request, so a script-run approval can never match a retrieval. See [Approval without elicitation](#approval-without-elicitation). |
 | Daily cap | `FILE_RETRIEVAL_DAILY_MAX_ACTIONS` per principal per UTC day, counted when an action is submitted. |
 | Ownership | Status and download only for actions this process started for the same principal. An action whose files have not been saved is never dropped from memory to make room; at capacity new retrievals are refused (`action_capacity`). |
-| Results | The zip is written owner-only under `FILE_RETRIEVAL_RESULTS_DIR`, which must be private and outside any git tree; the setting is checked before an action starts so files are never pulled to XSIAM with nowhere safe to go. The agent gets the local path, size and SHA-256 of the zip and each member, never content. Members are hashed in memory, never extracted, within the size budget. |
+| Results | The zip is written owner-only under `FILE_RETRIEVAL_RESULTS_DIR`, which must be private and outside any git tree; the setting is checked before an action starts so files are never pulled to XSIAM with nowhere safe to go. The agent gets the local path, size and SHA-256 of the zip and each member, never content. Members are hashed in memory, never extracted, within the size budget, so `../` and absolute member names (zip-slip) and symbolic-link members cannot write or read anything on the gateway host. Member names are shown with hidden characters escaped, and a symbolic-link member is flagged `symbolic_link: true`. An archive with more than 40 members, a member beyond the byte budget, or an encrypted or unsupported member is reported as failed and not saved. |
 | Download host | Only the path and query of XSIAM's link are used, and the path must be under `/public_api/v1/download/`. The URL is rebuilt on the host from `CORTEX_MCP_PAPI_URL`, so the reply cannot pick the host. Size cap, redirect and key-scoping rules are those of script-run downloads. The link is never returned or logged. |
 | Audit | Every attempt that reaches the tool emits a `cortex_xsiam_mcp.triage` event with principal, case, endpoint, requested paths, action id, outcome and each file's size and SHA-256. A call the tool policy middleware denies first (no grant, feature off, caller outside `FILE_RETRIEVAL_GROUPS`, hidden mode) is recorded only as a tool invocation event with `outcome=denied`, as for endpoint script tools. See [Audit Logging](AUDIT_LOGGING.md#triage-events). |
 
-Known limits: action records and daily counts are in memory only, so a restart
-clears them and the caller must use the Action Center for an older action.
+### Approval without elicitation
+
+Approval follows the endpoint script design unchanged: elicitation when the
+client supports it, otherwise a typed `approval` argument accepted only on an
+identical second call, for the same principal, once, within 15 minutes.
+
+Without elicitation the gateway cannot tell an analyst's typed approval from
+text the model wrote. The `approval` argument arrives through the same channel
+as every other argument the agent sends, so an agent that ignores the
+instruction "Never write an approval yourself" (because of a prompt injection in
+alert data, a war-room note or a retrieved file name, or because it runs
+unattended) can call twice and approve its own retrieval. The binding still
+guarantees the request was returned for display before it was approved, and that
+the approval covers that exact endpoint, path list and reason only. The group
+gate, the engagement mode, the deny list and the daily cap bound what can be
+taken. The approval text is stored only as a SHA-256 in the audit event, which
+records `approval_method` (`elicitation` or `approval_argument`).
+
+Operators should:
+
+- use a client that supports MCP elicitation and keep
+  `SCRIPT_RUN_ELICITATION_ENABLED=true`, so the analyst is asked directly. A
+  declined prompt is final;
+- not enable `FILE_RETRIEVAL_ENABLED` for unattended or scheduled agent
+  sessions, where no analyst is present to read the request;
+- alert on `cortex_xsiam_mcp.triage` events with `approval_method` of
+  `approval_argument` and review them against the analyst's session.
+
+Known limits:
+
+- action records and daily counts are in memory only, so a restart clears them
+  and the caller must use the Action Center for an older action. Unlike script
+  runs there is no durable ledger, so a restart also resets
+  `FILE_RETRIEVAL_DAILY_MAX_ACTIONS`, and N gateway processes allow up to N
+  times the cap;
+- every status call on a completed action downloads and hashes the zip again.
+  Each download is audited but not counted against a cap;
+- full requested paths are audited, as the issue asked. They can include user
+  names, unlike script runs, which audit parameter names and hashes only.
 
 ## Credential Policy
 

@@ -84,7 +84,8 @@ async def retrieve_endpoint_files(
         list[str] | None,
         Field(
             description=(
-                "Exact absolute file paths on that endpoint (C:\\dir\\file or /dir/file), no wildcards, capped by "
+                "Exact absolute file paths on that endpoint in its own style (C:\\dir\\file for Windows, "
+                "/dir/file for Linux and macOS), no wildcards or brackets, capped by "
                 f"FILE_RETRIEVAL_MAX_PATHS (hard ceiling {HARD_MAX_PATHS}). Credential stores, directory "
                 "databases, browser profiles and key directories are refused."
             )

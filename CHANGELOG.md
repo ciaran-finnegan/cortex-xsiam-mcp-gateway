@@ -7,7 +7,11 @@ This project follows a lightweight changelog format until stable releases begin.
 - Added `get_case_details` and `get_alert_playbook_run` (read-only) and
   `retrieve_endpoint_files` (off by default, group-, mode- and approval-gated,
   results saved privately on the gateway host and described by size and
-  SHA-256 only), so triage stays inside the gateway's audit (#100).
+  SHA-256 only), so triage stays inside the gateway's audit (#100). Paths must
+  match the endpoint's platform style, the built-in deny list covers shadow
+  backups, SSH host keys, keytabs, developer credentials, Windows key
+  containers and the macOS `dslocal` and `/private/etc` forms, and the security
+  model states the limit of typed approval without elicitation (#102 review).
 - Added a pre-commit guard, `scripts/check_client_data.py`, that blocks client or
   tenant data from commits, commit messages and pushes. Client patterns come
   from a private denylist outside the repository. See `CONTRIBUTING.md`.

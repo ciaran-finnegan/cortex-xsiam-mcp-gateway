@@ -32,6 +32,7 @@ import json
 import logging
 import os
 import re
+import stat
 import uuid
 import zipfile
 from collections import OrderedDict
@@ -102,6 +103,7 @@ MAX_TASK_ARGUMENTS = 20
 MAX_WAR_ROOM_ENTRIES = 20
 MAX_WAR_ROOM_ENTRY_CHARS = 500
 MAX_ZIP_MEMBERS = HARD_MAX_PATHS * 2
+MAX_MEMBER_NAME_CHARS = 512
 MAX_FILE_ACTIONS = 1000
 
 UNTRUSTED_NOTE = (
@@ -162,39 +164,69 @@ _RAN_STATES = frozenset({"completed", "error", "waiting", "inprogress", "willnot
 
 _CASE_ID = re.compile(r"[0-9]{1,18}")
 _ALERT_ID = re.compile(r"[0-9]{1,18}")
-_WINDOWS_PATH = re.compile(r"[A-Za-z]:\\[^*?\"<>|]*")
-_POSIX_PATH = re.compile(r"/[^*?]*")
+_WINDOWS_PATH = re.compile(r"[A-Za-z]:\\[^*?\"<>|\[\]]*")
+_POSIX_PATH = re.compile(r"/[^*?\[\]\\]*")
+# Any whitespace other than U+0020 (tab, vertical tab, no-break and other Unicode spaces).
+_OTHER_WHITESPACE = re.compile(r"[^\S ]")
+# Direction overrides, zero-width and other invisible format characters, line and paragraph separators.
+# Written as visible escapes in war-room text so hidden instructions cannot sit in it unseen.
+_FORMAT_CHARS = re.compile("[\u00ad\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff\ufff9-\ufffb]")
 _SHORT_NAME = re.compile(r"~[0-9]")
+
+# Files under /etc that hold password hashes, sudo rules or host keys. On macOS /etc is a link to
+# /private/etc, so each is denied under both spellings.
+_ETC_SECRETS: tuple[str, ...] = (
+    "shadow*",
+    "gshadow*",
+    "master.passwd*",
+    "sudoers*",
+    "sudoers.d/*",
+    "ssh/*key*",
+    "krb5.keytab",
+)
 
 # Credential stores, directory databases and browser or key material. Always refused; the
 # operator's FILE_RETRIEVAL_DENIED_PATHS adds to this list. Matched case-insensitively against
-# the path with backslashes written as forward slashes.
+# the path with backslashes written as forward slashes. Windows entries carry no drive anchor
+# ("*/windows/...", not "?:/windows/..."), so a drive-less spelling of the same file is caught too.
 BUILTIN_DENIED_PATHS: tuple[str, ...] = (
-    "?:/windows/system32/config/sam*",
-    "?:/windows/system32/config/security*",
-    "?:/windows/system32/config/system*",
-    "?:/windows/system32/config/regback/*",
+    "*/windows/system32/config/sam*",
+    "*/windows/system32/config/security*",
+    "*/windows/system32/config/system*",
+    "*/windows/system32/config/regback/*",
+    "*/windows/repair/*",
     "*/ntds/ntds.dit",
     "*/ntds.dit",
+    # DPAPI master keys, machine and user key containers, Credential Manager and the Windows Vault,
+    # under AppData, ProgramData and System32 alike.
+    "*/microsoft/protect/*",
+    "*/microsoft/crypto/*",
+    "*/microsoft/credentials/*",
+    "*/microsoft/vault/*",
     "*/.ssh/*",
     "*/.gnupg/*",
     "*/.aws/*",
     "*/.azure/*",
     "*/.kube/*",
+    "*/.docker/config.json",
+    "*/.git-credentials",
+    "*/.netrc",
+    "*/_netrc",
+    "*/.pgpass",
+    "*/postgresql/pgpass.conf",
+    "*.keytab",
     "*/appdata/local/google/chrome/user data/*",
     "*/appdata/local/microsoft/edge/user data/*",
     "*/appdata/roaming/mozilla/firefox/profiles/*",
-    "*/appdata/roaming/microsoft/protect/*",
-    "*/appdata/roaming/microsoft/credentials/*",
-    "*/appdata/local/microsoft/credentials/*",
     "*/.mozilla/*",
     "*/.config/google-chrome/*",
     "*/.config/chromium/*",
     "*/library/application support/google/chrome/*",
     "*/library/keychains/*",
-    "/etc/shadow",
-    "/etc/gshadow",
-    "/etc/sudoers",
+    *(f"{root}/{name}" for root in ("/etc", "/private/etc") for name in _ETC_SECRETS),
+    # macOS local directory service: user records with password hashes. /var is /private/var.
+    "/var/db/dslocal/*",
+    "/private/var/db/dslocal/*",
     # /proc/<pid>/root and /proc/<pid>/cwd reach any file under another spelling.
     "/proc/*",
     "*/lsass*.dmp",
@@ -606,6 +638,10 @@ def _arguments_view(arguments: Any) -> dict[str, Any]:
     return views
 
 
+def _escape_char(match: re.Match[str]) -> str:
+    return f"\\u{ord(match.group()):04x}"
+
+
 def war_room_view(response: Any) -> dict[str, Any]:
     raw = response.get("entries") if isinstance(response, dict) else None
     items = [item for item in raw if isinstance(item, dict)] if isinstance(raw, list) else []
@@ -615,7 +651,7 @@ def war_room_view(response: Any) -> dict[str, Any]:
         contents = item.get("contents")
         if not isinstance(contents, str):
             contents = json.dumps(contents, default=str) if contents is not None else ""
-        text = script_run._CONTROL_CHARS.sub(" ", contents)
+        text = _FORMAT_CHARS.sub(_escape_char, script_run._CONTROL_CHARS.sub(" ", contents))
         if len(text) > MAX_WAR_ROOM_ENTRY_CHARS:
             truncated += 1
             text = text[:MAX_WAR_ROOM_ENTRY_CHARS]
@@ -723,11 +759,12 @@ def validate_paths(paths: Any, *, limit: int, denied: tuple[str, ...]) -> list[s
         path = item
         if len(path) > MAX_PATH_CHARS:
             raise ValueError(f"a path accepts at most {MAX_PATH_CHARS} characters")
-        if script_run._CONTROL_CHARS.search(path) or "\n" in path:
-            raise ValueError("paths must not contain control characters")
+        if script_run._CONTROL_CHARS.search(path) or _OTHER_WHITESPACE.search(path):
+            raise ValueError("paths must not contain control characters or whitespace other than a plain space")
         if not (_WINDOWS_PATH.fullmatch(path) or _POSIX_PATH.fullmatch(path)):
             raise ValueError(
-                "paths must be exact absolute paths (C:\\dir\\file or /dir/file) with no wildcard characters"
+                "paths must be exact absolute paths (C:\\dir\\file on Windows, /dir/file on Linux and macOS) "
+                "with no wildcard or bracket characters and, on Linux and macOS, no backslash"
             )
         _check_canonical(path)
         normalised = _normalise_path(path)
@@ -761,6 +798,20 @@ def _check_canonical(path: str) -> None:
             raise ValueError("Windows path segments must not end with a dot or a space")
         if any(_SHORT_NAME.search(segment) for segment in segments):
             raise ValueError("Windows paths must use long names, not 8.3 short names such as PROGRA~1")
+
+
+def check_path_style(paths: list[str], platform: str) -> None:
+    """Refuse a path written for another platform. Raises ValueError.
+
+    Windows needs ``X:\\...``; Linux and macOS need ``/...``. A drive-less ``/Windows/...`` sent to a
+    Windows endpoint would resolve against its current drive, so it is refused rather than passed on.
+    """
+    pattern = _WINDOWS_PATH if platform == "windows" else _POSIX_PATH
+    if all(pattern.fullmatch(path) for path in paths):
+        return
+    if platform == "windows":
+        raise ValueError("this endpoint runs Windows: every path must start with a drive, such as C:\\dir\\file")
+    raise ValueError(f"this endpoint runs {platform}: every path must be a POSIX path starting with /, such as /dir/file")
 
 
 async def _check_file_access(attempt: _Attempt) -> None:
@@ -868,6 +919,10 @@ async def _start_action(attempt: _Attempt, *, endpoint_id: Any, paths: Any, reas
         await attempt.refuse(
             "endpoint_platform_unknown", "XSIAM did not report a Windows, Linux or macOS platform for this endpoint"
         )
+    try:
+        check_path_style(wanted, platform)
+    except ValueError as e:
+        await attempt.refuse("invalid_request", str(e))
 
     await _require_approval(attempt, owner, request_sha256, endpoint, wanted, stated_reason, approval_text)
     await attempt.record("approved", "approved")
@@ -1120,6 +1175,7 @@ async def _download(attempt: _Attempt, fetcher: Any, record: _FileAction) -> dic
                 staging,
                 int(get_config().file_retrieval_max_file_bytes),
                 script_run._download_credentials(fetcher),
+                setting="FILE_RETRIEVAL_MAX_FILE_BYTES",
             ),
             timeout=script_run.DOWNLOAD_DEADLINE_SECONDS,
         )
@@ -1214,14 +1270,24 @@ def describe_zip(path: Path, max_bytes: int) -> tuple[str, list[dict[str, Any]]]
                 budget -= read
                 if info.is_dir() and read == 0:
                     continue
-                members.append(
-                    {
-                        "name": script_run._short_text(info.filename, 255),
-                        "bytes": read,
-                        "sha256": member_digest.hexdigest(),
-                    }
-                )
+                entry: dict[str, Any] = {
+                    # Shown with hidden characters escaped, never used as a file system path.
+                    "name": script_run._visible(info.filename)[:MAX_MEMBER_NAME_CHARS],
+                    "bytes": read,
+                    "sha256": member_digest.hexdigest(),
+                }
+                if stat.S_ISLNK(info.external_attr >> 16):
+                    # A link's content is its target, hashed like any member; nothing is extracted or followed.
+                    entry["symbolic_link"] = True
+                members.append(entry)
     except (zipfile.BadZipFile, zipfile.LargeZipFile, EOFError) as e:
         # Not a zip, or a member fails its CRC: the download is reported as failed, never as saved.
         raise script_run.ScriptFileError("the retrieved file is not a readable zip archive") from e
+    except script_run.ScriptFileError:
+        raise
+    except (NotImplementedError, RuntimeError, ValueError) as e:
+        # An encrypted member or an unsupported compression method cannot be checked, so it is not saved.
+        raise script_run.ScriptFileError(
+            "the retrieved zip has an encrypted or unsupported member, so it cannot be fully checked"
+        ) from e
     return digest.hexdigest(), members

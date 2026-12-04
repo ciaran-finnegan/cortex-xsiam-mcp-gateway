@@ -661,16 +661,20 @@ FILE_RETRIEVAL_DENIED_PATHS='["*/appdata/local/acme/secrets/*"]'
 | `FILE_RETRIEVAL_RESULTS_DIR` | empty | Absolute directory for retrieved zips. Same rules as `SCRIPT_RUN_RESULTS_DIR`: not a link, not in the repository or any git working tree, owner-only. Required when the feature is on; startup fails without it. |
 | `FILE_RETRIEVAL_MAX_PATHS` | `10` | Paths per action after de-duplication; valid range 1-20. |
 | `FILE_RETRIEVAL_MAX_FILE_BYTES` | `52428800` | Largest zip saved, and the budget for hashing its members. |
-| `FILE_RETRIEVAL_DENIED_PATHS` | `[]` | JSON list of extra glob patterns refused, matched case-insensitively with `\` written as `/`. Adds to the built-in list (SAM, SECURITY and SYSTEM hives, `ntds.dit`, `.ssh`, `.gnupg`, `.aws`, `.azure`, `.kube`, browser profiles, DPAPI and credential stores, keychains, `/etc/shadow`, `/etc/sudoers`, LSASS dumps); it cannot remove from it. An invalid value refuses every retrieval. |
+| `FILE_RETRIEVAL_DENIED_PATHS` | `[]` | JSON list of extra glob patterns refused, matched case-insensitively with `\` written as `/`. Adds to the built-in list (SAM, SECURITY and SYSTEM hives on any drive, `ntds.dit`, DPAPI keys, `MachineKeys` and other crypto key containers, Credential Manager and Vault, `.ssh`, `.gnupg`, `.aws`, `.azure`, `.kube`, `.docker/config.json`, `.git-credentials`, `.netrc`, `.pgpass`, `*.keytab`, browser profiles, keychains, `/etc/shadow*`, `/etc/gshadow*`, `/etc/sudoers*`, SSH host keys, the same under `/private/etc`, the macOS `dslocal` directory, LSASS dumps; see `docs/SECURITY_MODEL.md`); it cannot remove from it. An invalid value refuses every retrieval. |
 | `FILE_RETRIEVAL_DAILY_MAX_ACTIONS` | `10` | Actions one principal may start per UTC day. `0` blocks every retrieval. |
 
 Approval uses the same rules, store, 15-minute window and elicitation settings
 (`SCRIPT_RUN_ELICITATION_ENABLED`, `SCRIPT_RUN_ELICITATION_TIMEOUT_SECONDS`) as
-endpoint scripts. Call the tool with only `action_id` for status; once the
+endpoint scripts. Without elicitation the gateway cannot tell an analyst's typed
+approval from text the model wrote; enable elicitation on clients that support
+it (see `docs/SECURITY_MODEL.md`, Approval without elicitation). Paths must use
+the style of the endpoint's platform (`C:\...` on Windows, `/...` on Linux and
+macOS). Call the tool with only `action_id` for status; once the
 action completes, the same call downloads the zip and returns its local path,
 size and SHA-256, and each member's name, size and SHA-256. Every member is read
 in memory, never extracted, and CRC-checked. A download that is not a readable
-zip, has more than 40 members, or expands beyond `FILE_RETRIEVAL_MAX_FILE_BYTES`
+zip, has more than 40 members, has an encrypted or unsupported member, or expands beyond `FILE_RETRIEVAL_MAX_FILE_BYTES`
 of uncompressed bytes cannot be fully checked, so it is reported as failed and
 never replaces a result already saved.
 Action records and daily counts are kept in memory only, so a restart clears

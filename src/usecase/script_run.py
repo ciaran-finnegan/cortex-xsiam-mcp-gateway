@@ -2002,7 +2002,12 @@ def _download_client() -> httpx.AsyncClient:
 
 
 async def download_zip(
-    link: str, destination: Path, max_bytes: int, credentials: DownloadCredentials | None = None
+    link: str,
+    destination: Path,
+    max_bytes: int,
+    credentials: DownloadCredentials | None = None,
+    *,
+    setting: str = "SCRIPT_RUN_MAX_FILE_BYTES",
 ) -> int:
     """Stream a download link to ``destination`` under a size cap. Redirects are followed only to https.
 
@@ -2032,12 +2037,14 @@ async def download_zip(
                     raise ScriptFileError(f"the download failed with status {response.status_code}")
                 declared = response.headers.get("content-length", "")
                 if declared.isdigit() and int(declared) > max_bytes:
-                    raise ScriptFileError(f"the file is larger than SCRIPT_RUN_MAX_FILE_BYTES ({max_bytes})")
-                return await _write_capped(response, destination, max_bytes)
+                    raise ScriptFileError(f"the file is larger than {setting} ({max_bytes})")
+                return await _write_capped(response, destination, max_bytes, setting)
     raise ScriptFileError("the download redirected too many times")
 
 
-async def _write_capped(response: httpx.Response, destination: Path, max_bytes: int) -> int:
+async def _write_capped(
+    response: httpx.Response, destination: Path, max_bytes: int, setting: str = "SCRIPT_RUN_MAX_FILE_BYTES"
+) -> int:
     descriptor, temp_name = tempfile.mkstemp(dir=destination.parent, prefix=".download-", suffix=".tmp")
     size = 0
     try:
@@ -2046,7 +2053,7 @@ async def _write_capped(response: httpx.Response, destination: Path, max_bytes: 
             async for chunk in response.aiter_bytes():
                 size += len(chunk)
                 if size > max_bytes:
-                    raise ScriptFileError(f"the file is larger than SCRIPT_RUN_MAX_FILE_BYTES ({max_bytes})")
+                    raise ScriptFileError(f"the file is larger than {setting} ({max_bytes})")
                 handle.write(chunk)
         os.replace(temp_name, destination)
     except BaseException:
