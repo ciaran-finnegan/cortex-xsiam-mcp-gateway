@@ -254,6 +254,39 @@ What it deliberately cannot do:
   the operator sets `SCRIPT_RUN_ALLOW_FOREIGN_ACTIONS=true`. That setting also
   keeps reads working while the run ledger is unusable; new runs stay refused.
 
+## Triage tools
+
+`get_case_details` and `get_alert_playbook_run` are read-only. They copy a fixed
+field allowlist with length caps, strip control characters, and mark results
+`content_trust: "untrusted_data"`: alert fields, command lines, playbook
+arguments and war-room entries can carry attacker-written text. Ids must be
+whole numbers, so an id cannot change the request path.
+
+## Endpoint file retrieval
+
+Off by default (`FILE_RETRIEVAL_ENABLED=false`). `retrieve_endpoint_files`
+starts an action on a production endpoint and copies files off it, so it
+follows the endpoint script rules and reuses their code
+(`src/usecase/triage.py`, calling into `src/usecase/script_run.py`).
+
+| Rule | Control |
+| --- | --- |
+| Off by default | With the switch off the tool is not registered, not listed, and refused on call. |
+| Explicit grant | A group in `FILE_RETRIEVAL_GROUPS` as well as the `TOOL_ACCESS_POLICY` grant. `*` is not enough. |
+| Engagement mode | Only `incident_response` and `threat_hunt`, fixed in code like script runs. |
+| One endpoint | One id per call, looked up in XSIAM before approval; unknown ids and unknown platforms are refused. |
+| Paths | Exact absolute paths only: no wildcard, no `.` or `..` segment, no trailing separator, no control character, at most 1024 characters, at most `FILE_RETRIEVAL_MAX_PATHS` (hard ceiling 20). |
+| Deny list | Credential hives, `ntds.dit`, key directories, browser profiles, credential stores and LSASS dumps are always refused. `FILE_RETRIEVAL_DENIED_PATHS` adds patterns and cannot remove built-in ones. |
+| Human approval | Every action, with the same elicitation and typed-approval rules as script runs. The endpoint, every path and the reason are shown in full with hidden characters escaped. A typed approval is accepted only for the exact request already refused with `approval_required` for the same principal, once, within 15 minutes. The request hash includes the kind of request, so a script-run approval can never match a retrieval. |
+| Daily cap | `FILE_RETRIEVAL_DAILY_MAX_ACTIONS` per principal per UTC day, counted when an action is submitted. |
+| Ownership | Status and download only for actions this process started for the same principal. |
+| Results | The zip is written owner-only under `FILE_RETRIEVAL_RESULTS_DIR`, which must be private and outside any git tree; the setting is checked before an action starts so files are never pulled to XSIAM with nowhere safe to go. The agent gets the local path, size and SHA-256 of the zip and each member, never content. Members are hashed in memory, never extracted, within the size budget. |
+| Download host | Only the path and query of XSIAM's link are used, and the path must be under `/public_api/v1/download/`. The URL is rebuilt on the host from `CORTEX_MCP_PAPI_URL`, so the reply cannot pick the host. Size cap, redirect and key-scoping rules are those of script-run downloads. The link is never returned or logged. |
+| Audit | Every attempt emits a `cortex_xsiam_mcp.triage` event with principal, case, endpoint, requested paths, action id, outcome and each file's size and SHA-256. |
+
+Known limits: action records and daily counts are in memory only, so a restart
+clears them and the caller must use the Action Center for an older action.
+
 ## Credential Policy
 
 The credential broker does not dynamically provision per-user API keys. It

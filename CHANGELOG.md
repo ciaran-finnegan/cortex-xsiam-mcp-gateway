@@ -4,6 +4,10 @@ This project follows a lightweight changelog format until stable releases begin.
 
 ## Unreleased
 
+- Added `get_case_details` and `get_alert_playbook_run` (read-only) and
+  `retrieve_endpoint_files` (off by default, group-, mode- and approval-gated,
+  results saved privately on the gateway host and described by size and
+  SHA-256 only), so triage stays inside the gateway's audit (#100).
 - CodeQL no longer analyses `tests/` (`.github/codeql/codeql-config.yml`). The
   tests create group-readable paths and assert on host names in strings on
   purpose, which were reported as findings. `src/` and `scripts/` are analysed
