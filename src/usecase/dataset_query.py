@@ -15,6 +15,7 @@ from usecase.xql_builder import (
     field_reference,
     format_xql_enum,
     format_xql_value,
+    is_string_cast_field,
     string_cast_fields,
     validate_identifier,
 )
@@ -342,7 +343,7 @@ def _query_filter_clause(query_filter: QueryFilter, cast_fields: frozenset[str] 
             query_filter.field,
             query_filter.operator,
             query_filter.value,
-            as_string=query_filter.field in cast_fields,
+            as_string=is_string_cast_field(query_filter.field, cast_fields),
         )
     field = field_reference(query_filter.field, "filter field")
     if query_filter.value_type == "enum":

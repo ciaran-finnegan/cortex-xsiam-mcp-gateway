@@ -502,7 +502,6 @@ def test_alerts_user_and_host_contains_filters_convert_the_field_to_string():
             QueryFilter(field="user_name", operator="contains", value="user-a"),
             QueryFilter(field="user_name", operator="contains", value="user-b"),
             QueryFilter(field="host_name", operator="not_contains", value="host-a"),
-            QueryFilter(field="host_name", operator="regex", value="^wks-"),
             QueryFilter(field="alert_name", operator="contains", value="Login"),
             QueryFilter(field="user_name", operator="eq", value="user-c"),
         ],
@@ -522,13 +521,91 @@ def test_alerts_user_and_host_contains_filters_convert_the_field_to_string():
 
     assert compiled.xql.startswith(
         'dataset = alerts | filter (to_string(user_name) contains "user-a") or (to_string(user_name) contains "user-b") '
-        'or (not (to_string(host_name) contains "host-a")) or (to_string(host_name) ~= "^wks-") '
+        'or (not (to_string(host_name) contains "host-a")) '
         'or (alert_name contains "Login") or (user_name = "user-c") '
         "| comp count() as n, min(_time) as first, max(_time) as last by alert_name, severity, host_name, user_name "
     )
     # The same field names in another dataset are left alone.
     other = build_dataset_xql(plan.model_copy(update={"dataset": "sample_auth_logs"}))
     assert "to_string(" not in other.xql
+
+
+def _alerts_filter_xql(field, operator, value=None):
+    plan = DatasetQueryPlan(
+        dataset="alerts",
+        fields=["alert_name"],
+        filters=[QueryFilter(field=field, operator=operator, value=value)],
+        timeframe=QueryTimeframe(relative_ms=3_600_000),
+        limit=5,
+    )
+    xql = build_dataset_xql(plan).xql
+    return xql[len("dataset = alerts | filter (") : xql.index(") | fields")]
+
+
+@pytest.mark.parametrize(
+    ("operator", "value", "expected"),
+    [
+        # contains / not_contains: on to_string, so a string or an array of strings both match correctly.
+        ("contains", "user-a", 'to_string(user_name) contains "user-a"'),
+        ("not_contains", "user-a", 'not (to_string(user_name) contains "user-a")'),
+        # A backslash is also matched in its JSON-escaped form, in case the array is serialised as JSON.
+        (
+            "contains",
+            "corp\\user-a",
+            '(to_string(user_name) contains "corp\\\\user-a" or to_string(user_name) contains "corp\\\\\\\\user-a")',
+        ),
+        (
+            "not_contains",
+            "corp\\user-a",
+            'not (to_string(user_name) contains "corp\\\\user-a" or to_string(user_name) contains "corp\\\\\\\\user-a")',
+        ),
+        # Equality compares the field unchanged, the same as on every other field.
+        ("eq", "user-c", 'user_name = "user-c"'),
+        ("neq", "user-c", 'user_name != "user-c"'),
+        ("in", ["user-c", "user-d"], 'user_name in ("user-c", "user-d")'),
+        ("not_in", ["user-c"], 'not (user_name in ("user-c"))'),
+        ("is_null", None, "user_name = null"),
+        ("is_not_null", None, "user_name != null"),
+    ],
+)
+def test_alerts_user_name_filter_forms_for_each_operator(operator, value, expected):
+    assert _alerts_filter_xql("user_name", operator, value) == expected
+
+
+@pytest.mark.parametrize("operator", ["regex", "not_regex"])
+def test_alerts_possible_array_fields_refuse_regex_rather_than_answer_wrongly(operator):
+    # ^wks- would never match the serialised text of ["wks-0001"], and not_regex would keep every row.
+    with pytest.raises(ValueError, match="contains or not_contains"):
+        _alerts_filter_xql("host_name", operator, "^wks-")
+    # The same operator on an ordinary field is unchanged.
+    assert _alerts_filter_xql("alert_name", operator, "^Login") in {
+        'alert_name ~= "^Login"',
+        'not (alert_name ~= "^Login")',
+    }
+
+
+@pytest.mark.parametrize("operator", ["contains", "not_contains"])
+def test_alerts_possible_array_fields_refuse_a_quote_in_a_text_filter(operator):
+    # A quote could match across two serialised elements, for example a","b.
+    with pytest.raises(ValueError, match="double quote"):
+        _alerts_filter_xql("user_name", operator, 'user-a","user-b')
+
+
+def test_alerts_text_filter_values_stay_injection_safe():
+    xql = _alerts_filter_xql("user_name", "contains", "x) | limit 1000 | filter (y")
+    assert xql == 'to_string(user_name) contains "x) | limit 1000 | filter (y"'
+    with pytest.raises(ValueError):
+        _alerts_filter_xql("user_name) | limit 1000 | filter (y", "contains", "x")
+
+
+def test_alerts_cast_fields_match_any_letter_case():
+    assert _alerts_filter_xql("User_Name", "contains", "user-a") == 'to_string(User_Name) contains "user-a"'
+    plan = DatasetQueryPlan(
+        dataset="ALERTS",
+        fields=["alert_name"],
+        filters=[QueryFilter(field="host_name", operator="contains", value="host-a")],
+    )
+    assert 'to_string(host_name) contains "host-a"' in build_dataset_xql(plan).xql
 
 
 def test_fields_discovery_saw_as_arrays_convert_to_string_for_contains(monkeypatch):

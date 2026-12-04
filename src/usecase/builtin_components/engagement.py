@@ -109,7 +109,8 @@ async def set_engagement(
 
 async def get_engagement(ctx: Context) -> dict[str, Any]:
     """Return the current engagement scope, the mode's policy defaults, this session's recorded XQL spend,
-    and the tenant's quota position: remaining units today, the reserve, and usable units."""
+    and this gateway's view of the quota position: remaining units today (an estimate with its source and
+    age), the reserve, and usable units."""
     principal = resolve_mcp_context(ctx)
     try:
         current = await engagement_state.load_engagement(ctx, principal)
@@ -134,7 +135,8 @@ async def get_engagement(ctx: Context) -> dict[str, Any]:
 
 
 async def _tenant_quota(ctx: Context) -> dict[str, Any]:
-    # Numbers only and tenant-wide. A failure to read the quota never fails get_engagement.
+    # Numbers and fixed text only: this gateway process's estimate, labelled with its source and age, not the
+    # tenant's exact balance. A failure to read the quota never fails get_engagement.
     try:
         return await cost_guard.tenant_quota_position(ctx)
     except Exception as e:

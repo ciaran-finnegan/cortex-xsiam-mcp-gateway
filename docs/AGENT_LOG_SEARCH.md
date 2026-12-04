@@ -174,9 +174,13 @@ mechanism is privileged. Privileged raw XQL must end with a numeric
 beyond the requested limit and drop it, so `has_more` is exact.
 `execute_xql_query` runs the analyst's query as written, so a result that reaches
 its own `| limit N` is reported as possibly incomplete (`has_more: true`,
-`relation: "gte"`).
+`has_more_certain: false`, `relation: "gte"`) with a warning that says rows may be
+missing, since the result may also be exactly complete. `has_more_certain` is true
+when the lookahead row arrived, XSIAM reported more results than it returned, or
+the response budget cut rows.
 `entity_activity` marks each dataset's samples with `samples_has_more` when they
-reach the sample limit. The warning text is fixed by the gateway, never built from
+reach the sample limit; more samples may exist, and a set of exactly the limit
+also sets it. The warning text is fixed by the gateway, never built from
 row content. XSIAM's `number_of_results` counts results after the query's limit
 stage, so a total beyond the limit needs a `count` aggregate.
 

@@ -8,6 +8,7 @@ identifier check and integer line and column numbers. Anything else keeps the ha
 
 import re
 from contextvars import ContextVar
+from dataclasses import dataclass, field
 from typing import Any
 
 from usecase.xql_builder import SAFE_IDENTIFIER_RE
@@ -29,15 +30,32 @@ ERROR_DETAIL_KEYS = (
     "retryable",
     "upstream_status",
     "upstream_attempts",
+    "upstream_phase",
+    "query_submitted",
     "error_reference",
 )
-UPSTREAM_SERVER_ERROR_MESSAGE = (
-    "XSIAM returned a server error or dropped the connection (the gateway retries the query start a bounded "
-    "number of times). "
-    "This is an upstream fault, not a fault in the query. Wait a minute and run the same call again; "
-    "if it keeps failing, give the operator error_reference to find the failure in the gateway log."
+# One fixed message per case, chosen by whether the query may have reached XSIAM. The gateway retries a start
+# only when the request certainly never reached XSIAM; anything else may have started (and been billed for)
+# a query, so a second start could pay twice.
+UPSTREAM_NOT_SENT_MESSAGE = (
+    "The gateway could not connect to XSIAM, so the query was never submitted and spent no quota "
+    "(the gateway retries a failed connection a bounded number of times). This is an upstream fault, not a "
+    "fault in the query. Wait a minute and run the same call again; if it keeps failing, give the operator "
+    "error_reference to find the failure in the gateway log."
 )
-
+UPSTREAM_MAY_HAVE_STARTED_MESSAGE = (
+    "XSIAM returned a server error, or the connection failed or timed out after the query was sent. The query "
+    "may have started and been billed even though no result came back, so the gateway did not retry it. "
+    "This is an upstream fault, not a fault in the query. Before running the same call again, check the "
+    "remaining quota with get_xql_query_quota; give the operator error_reference to find the failure in the "
+    "gateway log."
+)
+UPSTREAM_POLL_FAILED_MESSAGE = (
+    "The query started in XSIAM, but reading its results failed with a server error or a dropped or timed-out "
+    "connection. The query may have run and spent quota. Before running the same call again, check the "
+    "remaining quota with get_xql_query_quota; give the operator error_reference to find the query id in the "
+    "gateway log."
+)
 _MAX_SCANNED_CHARS = 4000
 _MAX_POSITION = 1_000_000
 _IDENT = r"(?P<q>['\"`]?)(?P<name>[A-Za-z_][A-Za-z0-9_.]{0,254})(?P=q)"
@@ -138,9 +156,25 @@ CLASS_MESSAGES = {
     ),
 }
 
-_current_error_class: ContextVar[str | None] = ContextVar("xql_error_class", default=None)
-_current_upstream_error: ContextVar[dict[str, Any] | None] = ContextVar("xql_upstream_error", default=None)
+# Start attempts kept per tool call for the audit event; a tool fans out to a few queries at most.
+MAX_AUDITED_START_ATTEMPTS = 20
+START_ATTEMPT_OUTCOMES = ("accepted", "not_sent", "server_error", "transport_error", "client_error", "error")
 
+
+@dataclass
+class _CallState:
+    """What the audit event of one tool call needs to know about its XQL queries.
+
+    One mutable holder per tool call. asyncio.gather runs each child on a copy of the context, so a
+    ContextVar set in a child never reaches the parent; children mutate this shared holder instead.
+    """
+
+    error_class: str | None = None
+    upstream_error: dict[str, Any] | None = None
+    start_attempts: list[dict[str, Any]] = field(default_factory=list)
+
+
+_call_state: ContextVar[_CallState | None] = ContextVar("xql_call_state", default=None)
 
 def classify_xql_error(detail: Any) -> dict[str, Any] | None:
     """Return ``{"class", "message", "docs", "field"?, "position"?}`` for a known message, else None."""
@@ -174,34 +208,73 @@ def xql_error_details(response: dict[str, Any]) -> dict[str, Any]:
     return {key: response[key] for key in ERROR_DETAIL_KEYS if key in response}
 
 
+def _state() -> _CallState:
+    state = _call_state.get()
+    if state is None:
+        # No tool call opened a holder (a direct call, for example a test); keep one for this context.
+        state = _CallState()
+        _call_state.set(state)
+    return state
+
+
 def get_current_xql_error_class() -> str | None:
-    return _current_error_class.get()
+    state = _call_state.get()
+    return state.error_class if state else None
 
 
 def clear_current_xql_error_class():
-    """Clear the error class and upstream error of this tool call. Returns one token for both."""
-    return _current_error_class.set(None), _current_upstream_error.set(None)
+    """Open a fresh holder for this tool call's error class, upstream error and start attempts. Returns a token."""
+    return _call_state.set(_CallState())
 
 
 def reset_current_xql_error_class(token) -> None:
-    class_token, upstream_token = token
-    _current_error_class.reset(class_token)
-    _current_upstream_error.reset(upstream_token)
+    _call_state.reset(token)
 
 
 def record_xql_error_class(error_class: str) -> None:
     """Remember the class of the latest failed query in this tool call for the audit event."""
-    _current_error_class.set(error_class if error_class in AUDITED_ERROR_CLASSES else UNCLASSIFIED)
+    _state().error_class = error_class if error_class in AUDITED_ERROR_CLASSES else UNCLASSIFIED
 
 
 def get_current_xql_upstream_error() -> dict[str, Any] | None:
-    return _current_upstream_error.get()
+    state = _call_state.get()
+    return dict(state.upstream_error) if state and state.upstream_error else None
 
 
-def record_xql_upstream_error(*, status: int | None, attempts: int, reference: str) -> None:
-    """Remember the upstream status, attempt count and log reference of a failed submission for the audit event."""
-    _current_upstream_error.set({"status": status, "attempts": attempts, "reference": reference})
+def record_xql_upstream_error(
+    *,
+    status: int | None,
+    attempts: int,
+    reference: str,
+    phase: str = "start",
+    submitted: str = "maybe",
+) -> None:
+    """Remember the upstream status, attempt count, phase and log reference of a failed query for the audit event."""
+    _state().upstream_error = {
+        "status": status,
+        "attempts": attempts,
+        "reference": reference,
+        "phase": phase,
+        "submitted": submitted,
+    }
     record_xql_error_class(UPSTREAM_SERVER_ERROR)
+
+
+def record_xql_start_attempt(outcome: str, status: int | None = None) -> None:
+    """Record one start_xql_query attempt (successful or not) for the audit event. Metadata only."""
+    attempts = _state().start_attempts
+    if len(attempts) < MAX_AUDITED_START_ATTEMPTS:
+        attempts.append(
+            {
+                "outcome": outcome if outcome in START_ATTEMPT_OUTCOMES else "error",
+                "status": status if isinstance(status, int) and not isinstance(status, bool) else None,
+            }
+        )
+
+
+def get_current_xql_start_attempts() -> list[dict[str, Any]] | None:
+    state = _call_state.get()
+    return [dict(item) for item in state.start_attempts] if state and state.start_attempts else None
 
 
 def _detail_text(detail: Any) -> str:

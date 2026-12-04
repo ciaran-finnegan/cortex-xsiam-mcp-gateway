@@ -123,6 +123,7 @@ def create_tool_audit_event(
     credential_summary: dict[str, Any] | None = None,
     xql_error_class: str | None = None,
     xql_upstream_error: dict[str, Any] | None = None,
+    xql_start_attempts: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     config = get_config()
     event: dict[str, Any] = {
@@ -157,10 +158,15 @@ def create_tool_audit_event(
     if xql_error_class:
         event["xql_error_class"] = xql_error_class
     if xql_upstream_error:
-        # Status, attempt count and the reference also written to the gateway log; never the upstream body.
+        # Status, attempt count, phase and the reference also written to the gateway log; never the upstream body.
         event["xql_upstream_error"] = {
-            key: xql_upstream_error.get(key) for key in ("status", "attempts", "reference")
+            key: xql_upstream_error.get(key) for key in ("status", "attempts", "reference", "phase", "submitted")
         }
+    if xql_start_attempts:
+        # One entry per start_xql_query attempt, successful or not, so a retried start is visible.
+        event["xql_start_attempts"] = [
+            {"outcome": item.get("outcome"), "status": item.get("status")} for item in xql_start_attempts[:20]
+        ]
     return event
 
 

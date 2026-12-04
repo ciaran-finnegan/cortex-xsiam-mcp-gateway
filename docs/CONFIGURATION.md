@@ -236,7 +236,7 @@ Modes only narrow what `TOOL_ACCESS_POLICY` grants. See
 | `DATASET_QUERY_CURSOR_SECRET` | empty | Secret used to encrypt and authenticate continuation cursors. Required for continuation. |
 | `DATASET_QUERY_CURSOR_TTL_SECONDS` | `900` | Cursor validity period. |
 | `XQL_MAX_CONCURRENT_QUERIES` | `4` | Process-level XQL concurrency, hard-capped at XSIAM's four-query limit. |
-| `XQL_START_RETRY_ATTEMPTS` | `1` | Retries of `start_xql_query` after an HTTP 5xx reply or a dropped connection; valid range 0-2. A start that timed out is never retried, because XSIAM may still be running it. |
+| `XQL_START_RETRY_ATTEMPTS` | `1` | Retries of `start_xql_query` when the request certainly never reached XSIAM (connection refused, could not be opened, or connect or pool timeout); valid range 0-2. An HTTP 5xx, a read or write error, a dropped connection or a read timeout is never retried, because XSIAM may already have started and billed the query. |
 | `XQL_START_RETRY_BACKOFF_SECONDS` | `2` | Wait before each start retry, multiplied by the retry number; valid range 0-30. |
 | `XQL_MAX_QUERY_CHARS` | `32768` | Maximum compiled or privileged raw XQL length. |
 | `XQL_ENUM_FIELDS` | `{}` | JSON object mapping dataset names or glob patterns to enum-backed field names, for `validate_xql`. Adds to the built-in vendor-standard list. Example: `{"sample_*": ["event_category"]}`. |
@@ -390,15 +390,25 @@ Every result carries `quota`: `estimate_units`, `estimate_class`,
 `estimate_band`, `actual_units` (from `query_cost`, else the drop in
 `remaining_quota`), `actual_units_source`, `debited_units` (the estimate held
 against a timed-out query), `session_spent_units`, `cached`, `approved`,
-`approval_method`, and the tenant's quota position: `remaining_units` today,
-`reserve_units` (the mode's reserve), `inflight_units` (estimates of queries
-still running), `usable_units` (remaining less the reserve and in-flight
-estimates), and `low_quota_warning_units`. When usable units fall below that
+`approval_method`, and this gateway process's view of the quota position:
+`remaining_units` today (the last XSIAM reading less this process's own debits),
+`remaining_source` (`get_quota` or `query_result`), `remaining_age_seconds` (age
+of that reading, up to `COST_GUARD_QUOTA_STALE_SECONDS` and older when a refresh
+failed), `local_debit_units`, `reserve_units` (the mode's reserve),
+`inflight_units` (estimates of this process's queries still running),
+`usable_units` (remaining less the reserve and in-flight estimates),
+`low_quota_warning_units`, and a fixed `quota_view` note saying the figures are
+estimates. With more than one gateway process or other API clients on the tenant,
+the figures can be too high until the next XSIAM reading; the reserve check uses
+the same figures. When usable units fall below that
 threshold the block adds a fixed `low_quota_warning`; when the remaining quota is
 unknown it adds `remaining_unknown`, naming what would make it known.
 `get_engagement` returns the same position as `tenant_quota`, and
-`get_xql_query_quota` as `quota_position`. The figures are tenant-wide numbers
-only; no tool can change the reserve at run time.
+`get_xql_query_quota` as `quota_position`. The figures are numbers and fixed text
+only; no tool can change the reserve at run time. A principal allowed
+`get_engagement` but not `get_xql_query_quota` (such as the Tier1 example below)
+still sees these quota figures through `tenant_quota` and every result's `quota`
+block, and `get_engagement` reads `get_quota` when the figure is stale.
 
 | Variable | Default | Description |
 | --- | --- | --- |

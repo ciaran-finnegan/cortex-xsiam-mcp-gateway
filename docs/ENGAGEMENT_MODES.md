@@ -186,8 +186,12 @@ the tenant-wide reserve is the backstop.
 
 ## Sizing The Reserve And Budgets For Incident Days
 
-`get_engagement` returns `tenant_quota`: remaining units today, the mode's
-`reserve_units`, units held by queries in flight, and `usable_units`. Every query
+`get_engagement` returns `tenant_quota`: this gateway process's estimate of the
+remaining units today (with `remaining_source` and `remaining_age_seconds`), the
+mode's `reserve_units`, units held by this process's queries in flight, and
+`usable_units`. They are estimates, not the tenant's exact balance: other gateway
+processes and API clients sharing the quota appear only at the next XSIAM
+reading. Every query
 result's `quota` block carries the same figures, and adds `low_quota_warning`
 once usable units fall below `COST_GUARD_LOW_QUOTA_WARNING_UNITS` (by default the
 highest unit band's upper bound). Watch it during a long investigation; the

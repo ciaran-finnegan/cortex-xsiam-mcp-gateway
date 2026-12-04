@@ -104,7 +104,10 @@ class HelperRun:
 
 
 class HelperUpstreamError(Exception):
-    """XSIAM failed a helper query with a server error after the executor's bounded retry.
+    """XSIAM failed a helper query with a server error or a transport failure.
+
+    The executor retries only a start that never reached XSIAM; the audit event gets the details through
+    the tool call's shared holder in ``xql_errors``, even when the query ran under ``asyncio.gather``.
 
     Raised instead of returning no rows, so a helper never reports an upstream fault as absence.
     """
@@ -304,7 +307,8 @@ async def run_plan(
     """Execute one typed plan under policy and output budgets. Returns bounded rows; errors return [].
 
     When ``meta`` is given, it receives ``has_more``: true when the rows reached the plan's limit or
-    the response budget cut them, so more may exist.
+    the response budget cut them. It means more rows may exist, not that they do: a result of exactly
+    the limit is complete but still sets it.
 
     The plan must carry a timeframe: the gateway applies no default window, so a helper that
     builds a plan without one is a programming error, not a query to run.

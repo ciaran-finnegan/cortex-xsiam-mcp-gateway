@@ -219,4 +219,27 @@ async def test_audit_middleware_adds_the_class_of_a_failed_query_and_resets_it(m
 
     end_event = next(event for event in events if event["phase"] == "end")
     assert end_event["xql_error_class"] == "unknown_dataset"
+    # Every start attempt is audited, a successful one included.
+    assert end_event["xql_start_attempts"] == [{"outcome": "accepted", "status": None}]
     assert get_current_xql_error_class() is None
+
+
+@pytest.mark.asyncio
+async def test_error_class_recorded_in_a_gather_child_reaches_the_parent():
+    import asyncio
+
+    from usecase.xql_errors import (
+        get_current_xql_upstream_error,
+        record_xql_upstream_error,
+    )
+
+    async def child():
+        record_xql_upstream_error(status=503, attempts=1, reference="ref-child")
+
+    token = clear_current_xql_error_class()
+    try:
+        await asyncio.gather(child(), asyncio.sleep(0))
+        assert get_current_xql_error_class() == "upstream_server_error"
+        assert get_current_xql_upstream_error()["reference"] == "ref-child"
+    finally:
+        reset_current_xql_error_class(token)

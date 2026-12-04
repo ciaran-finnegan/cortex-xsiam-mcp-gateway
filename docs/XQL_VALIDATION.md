@@ -92,12 +92,33 @@ with `ENUM.<NAME>` are not flagged. Enum-backed fields come from:
 ### Array-valued fields in typed queries
 
 `contains`, `not_contains`, `regex` and `not_regex` fail in XSIAM on a field that
-holds an array. `query_dataset`, `search_logs` and the helpers compile those
-operators on `to_string(<field>)` for such a field, so the typed call runs. The
-fields come from a built-in list (`alerts.host_name`, `alerts.user_name`) and from
-fields that field discovery recorded as arrays or objects in the learned store.
-Converting a field that is already a string changes nothing. Equality, `in` and
-null operators are left as they are, and `group_by` is not converted.
+is not a plain string. The gateway keeps a list of fields that may hold an array:
+a built-in list (`alerts.host_name`, `alerts.user_name`) and fields that field
+discovery recorded as arrays or objects in the learned store, matched in any
+letter case. Only `alerts.user_name` was proven live (a `contains` filter failed
+on the field and ran on `to_string(user_name)`); `host_name` and `group_by` on
+these fields have not been run live. The exact type is unconfirmed, so
+`query_dataset`, `search_logs` and the helpers write every filter on a listed
+field in a form that is correct whether it holds a string or an array of strings:
+
+- `contains` and `not_contains` run on `to_string(<field>)`. On a string that is
+  the field itself; on an array it is the serialised array text, where a match
+  means some element contains the value. A value with a double quote is refused,
+  because it could match across two elements. A value with a backslash or a
+  control character is also matched in its JSON-escaped form, so `corp\user`
+  matches whichever way the array is serialised.
+- `regex` and `not_regex` are refused with a message. On the serialised text an
+  anchored pattern such as `^wks-` never matches and `not_regex` keeps every row,
+  which would read as a clean "no hits" or "everything". Use `contains`, or raw
+  XQL with `array_any` once the field type is known.
+- `eq`, `neq`, `in`, `not_in`, `is_null` and `is_not_null` compare the field
+  unchanged, as on any other field. `to_string` would make an array never equal a
+  single value, a silent false absence. Unconverted, a string compares exactly
+  and an array is expected to fail with a type error that classifies as
+  `type_mismatch` (expected, not proven live). Use `contains` when unsure.
+
+Every value still goes through the gateway's quoting and every field through the
+identifier check, so the generated XQL stays injection-safe.
 
 ### What it spends
 
@@ -175,20 +196,33 @@ message that classifies wrongly is less useful than one that stays hashed. HTTP
 4xx failures from the API carry no body through the client and are not
 classified.
 
-An HTTP 5xx reply to `start_xql_query`, or a connection dropped before a reply, is
-retried `XQL_START_RETRY_ATTEMPTS` times (default once) with a short backoff. If it
-still fails, every query tool returns the same shape: `error` and `class`
-`upstream_server_error`, a fixed `message`, `retryable: true`, `upstream_status`,
-`upstream_attempts`, and `error_reference`, a random id that the gateway's warning
-log line and the audit event's `xql_upstream_error` also carry. The helpers
+The gateway retries `start_xql_query` only when the request certainly never
+reached XSIAM: the connection was refused, could not be opened, or timed out
+before any byte was sent (`XQL_START_RETRY_ATTEMPTS` times, default once, with a
+short backoff). Nothing else is retried, because XSIAM may already have accepted
+and billed the query, and a second start would pay for it twice: not an HTTP 5xx
+(500, 502, 503 or 504), not a read or write error, not a dropped connection and
+not a read timeout. A 4xx is a fault in the request and is not retried either.
+
+A start or result poll that fails this way returns the same shape in every query
+tool: `error` and `class` `upstream_server_error`, a fixed `message`,
+`upstream_phase` (`start` or `poll`), `query_submitted` (`no`, `maybe` or `yes`),
+`retryable`, `upstream_status`, `upstream_attempts`, and `error_reference`, a
+random id that the gateway's warning log line and the audit event's
+`xql_upstream_error` also carry. `retryable` is true only when the query was never
+submitted. Otherwise the message says the query may have started (or, for a
+failed poll, run) and been billed, and asks the agent to check the remaining
+quota with `get_xql_query_quota` before running the call again; the known query
+id of a failed poll is in the log line under the reference. The helpers
 (`entity_activity` and the other question-shaped tools) return that shape instead
-of reporting the dataset as quiet. A start that timed out is not retried, since
-XSIAM may still be running the query.
+of reporting the dataset as quiet.
 
 ## Audit
 
 The tool audit event gains `xql_error_class`, the class of the last failed query in
-the call (`unclassified` when the message matched no class). `request.probe` records
+the call (`unclassified` when the message matched no class), and
+`xql_start_attempts`, one entry per `start_xql_query` attempt. A helper's queries
+that run concurrently still reach the call's audit event. `request.probe` records
 whether a `validate_xql` call asked for a probe, and `result.executed` whether the
 probe ran.
 

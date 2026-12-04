@@ -751,6 +751,10 @@ class _QuotaObservation:
     remaining: float
     day: date
     observed_at: float
+    # Where the last XSIAM reading came from: "get_quota" or "query_result".
+    source: str = "get_quota"
+    # Units this process has subtracted since that reading (its own queries only).
+    local_debit_units: float = 0.0
 
 
 @dataclass
@@ -814,9 +818,11 @@ def long_running_slot_count() -> int:
     return sum(1 for started in list(_slots.values()) if now - started > threshold)
 
 
-def observe_remaining_quota(quota_key: str, remaining: float) -> None:
+def observe_remaining_quota(quota_key: str, remaining: float, *, source: str = "get_quota") -> None:
     """Record a remaining-quota figure read from XSIAM. Its time decides when get_quota is read again."""
-    _quota[quota_key] = _QuotaObservation(remaining=float(remaining), day=_utc_day(), observed_at=_monotonic())
+    _quota[quota_key] = _QuotaObservation(
+        remaining=float(remaining), day=_utc_day(), observed_at=_monotonic(), source=source
+    )
 
 
 def _debit_remaining(quota_key: str, units: float) -> None:
@@ -828,6 +834,7 @@ def _debit_remaining(quota_key: str, units: float) -> None:
     observation = _current_observation(quota_key)
     if observation is not None:
         observation.remaining = max(observation.remaining - units, 0.0)
+        observation.local_debit_units = round(observation.local_debit_units + units, 6)
 
 
 def abandon(ticket: GuardTicket) -> None:
@@ -898,7 +905,15 @@ async def prepare_query(
         )
         cached = _cache_lookup(ticket.cache_key)
     if cached is not None:
-        for stale in ("usable_units", "low_quota_warning", "remaining_unknown"):
+        for stale in (
+            "usable_units",
+            "low_quota_warning",
+            "remaining_unknown",
+            "remaining_source",
+            "remaining_age_seconds",
+            "local_debit_units",
+            "quota_view",
+        ):
             cached["quota"].pop(stale, None)
         cached["quota"].update(
             {
@@ -963,7 +978,7 @@ async def finish_query(ctx: Any, ticket: GuardTicket, response: dict[str, Any]) 
         actual_source = "remaining_quota_delta"
     debited = None
     if remaining is not None:
-        observe_remaining_quota(ticket.quota_key, remaining)
+        observe_remaining_quota(ticket.quota_key, remaining, source="query_result")
     elif actual is not None:
         _debit_remaining(ticket.quota_key, actual)
     elif _timed_out(response):
@@ -1537,7 +1552,7 @@ def _unknown_quota_reason() -> str:
     # so get_xql_query_quota cannot help. A light query's result carries remaining_quota.
     return (
         "the remaining XQL quota is unknown, so a heavy query could consume the automation reserve; "
-        "run a light query first (its result reports the remaining quota), or ask the operator to set "
+        "run a light query first (its result usually reports the remaining quota), or ask the operator to set "
         "COST_GUARD_DAILY_QUOTA_UNITS"
     )
 
@@ -1557,8 +1572,18 @@ def warn_if_daily_quota_unset() -> bool:
 # --- Quota position ---
 
 LOW_QUOTA_WARNING = (
-    "Usable XQL quota is low: the remaining units less the automation reserve and queries in flight are below "
-    "the warning threshold. Prefer light, narrow queries; a heavy query is likely to be refused by the reserve."
+    "Usable XQL quota looks low: by this gateway's estimate, the remaining units less the automation reserve "
+    "and this gateway's queries in flight are below the warning threshold. The figures are estimates (see "
+    "quota_view), not the tenant's exact balance. Prefer light, narrow queries; a heavy query is likely to be "
+    "refused by the reserve."
+)
+
+# Fixed text carried with every position, so an agent does not read the figures as exact tenant truth.
+QUOTA_VIEW_NOTE = (
+    "This gateway process's view, not the tenant's exact balance: remaining_units is the last XSIAM reading "
+    "(remaining_source, remaining_age_seconds old) less this process's own debits since; inflight_units counts "
+    "only this process's queries. Spend by other gateway processes or API clients sharing the tenant quota "
+    "shows up only at the next XSIAM reading."
 )
 
 
@@ -1578,20 +1603,31 @@ def low_quota_warning_units() -> float:
 
 
 def quota_position(remaining: float | None, *, policy: GuardPolicy | None = None, quota_key: str | None = None) -> dict[str, Any]:
-    """The tenant-wide quota position as numbers only: remaining, reserve, in flight and usable units.
+    """This gateway process's view of the quota position, as numbers: remaining, reserve, in flight and usable.
 
-    Tenant-wide figures, never another principal's queries. Read-only: nothing here changes the reserve.
+    Not the tenant's exact balance: ``remaining_units`` is the last XSIAM reading (up to
+    COST_GUARD_QUOTA_STALE_SECONDS old, older when a refresh failed) less this process's debits, and
+    ``inflight_units`` counts only this process's tickets. ``remaining_source``, ``remaining_age_seconds``
+    and ``local_debit_units`` say how old and how adjusted the figure is. Never another principal's
+    queries. Read-only: nothing here changes the reserve.
     """
     policy = policy or current_policy()
     key = quota_key or tenant_quota_key()
     inflight = round(sum(_inflight.get(key, {}).values()), 6)
     threshold = low_quota_warning_units()
+    observation = _current_observation(key)
     position: dict[str, Any] = {
         "remaining_units": remaining,
+        "remaining_source": observation.source if observation is not None else None,
+        "remaining_age_seconds": (
+            round(max(_monotonic() - observation.observed_at, 0.0), 1) if observation is not None else None
+        ),
+        "local_debit_units": observation.local_debit_units if observation is not None else 0.0,
         "reserve_units": policy.reserve_units,
         "inflight_units": inflight,
         "usable_units": None,
         "low_quota_warning_units": threshold,
+        "quota_view": QUOTA_VIEW_NOTE,
     }
     if remaining is None:
         position["remaining_unknown"] = _unknown_quota_reason().split("; ", 1)[1]

@@ -291,6 +291,67 @@ async def test_entity_activity_reports_an_upstream_failure_instead_of_no_activit
 
 
 @pytest.mark.asyncio
+async def test_entity_activity_upstream_failure_in_a_gather_child_reaches_the_audit_event(monkeypatch):
+    # The dataset summaries run under asyncio.gather, whose children get a copy of the context. The
+    # executor records the upstream failure inside such a child; the audit event must still carry it.
+    from fastmcp.tools.tool import ToolResult
+
+    from entities.exceptions import PAPIServerError
+    from service.cortex_mcp import audit_middleware
+    from usecase import xql_executor
+    from usecase.xql_errors import get_current_xql_upstream_error
+
+    class Failing(FakeXsiam):
+        async def run(self, ctx, query, limit, timeframe=None, **kwargs):
+            if "comp count() as events" in query:
+                error = PAPIServerError("Server error [status=504]", status_code=504)
+                error.start_attempts = 1
+                error.xql_phase = "start"
+                error.xql_submitted = "maybe"
+                return xql_executor._upstream_failure_response(error, tool="entity_activity")
+            return await super().run(ctx, query, limit, timeframe=timeframe, **kwargs)
+
+    events = []
+
+    async def capture(event):
+        events.append(event)
+
+    fake = Failing()
+    _install(monkeypatch, fake, [SIGNIN], [SIGNIN])
+    monkeypatch.setattr(get_config(), "identity_auth_mode", "none")
+    monkeypatch.setattr(get_config(), "xsiam_credential_broker_enabled", False)
+    monkeypatch.setattr(audit_middleware, "emit_audit_event", capture)
+    from fake_context import fake_context
+
+    ctx = fake_context(principal_id="tier1@example.com", groups=("Tier1",))
+    returned = {}
+
+    async def call_next(*, context):
+        response = await activity.entity_activity(ctx, value="nobody@example.com", include_samples=False)
+        returned.update(response)
+        return ToolResult(structured_content=response)
+
+    middleware_context = SimpleNamespace(
+        message=SimpleNamespace(name="entity_activity", arguments={"value": "nobody@example.com"}),
+        fastmcp_context=ctx,
+    )
+    await audit_middleware.ToolAuditMiddleware().on_call_tool(middleware_context, call_next)
+
+    end_event = next(event for event in events if event["phase"] == "end")
+    assert returned["error"] == "upstream_server_error"
+    assert end_event["xql_error_class"] == "upstream_server_error"
+    assert end_event["xql_upstream_error"] == {
+        "status": 504,
+        "attempts": 1,
+        "reference": returned["error_reference"],
+        "phase": "start",
+        "submitted": "maybe",
+    }
+    # The holder is reset once the tool call ends.
+    assert get_current_xql_upstream_error() is None
+
+
+@pytest.mark.asyncio
 async def test_entity_activity_flags_samples_that_reach_the_sample_limit(monkeypatch):
     sample = {"_time": 1700000000000, "userPrincipalName": "user-a@example.com", "appDisplayName": "Portal"}
     fake = FakeXsiam(

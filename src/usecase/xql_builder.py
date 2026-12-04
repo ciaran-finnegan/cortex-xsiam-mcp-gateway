@@ -1,3 +1,4 @@
+import json
 import re
 
 MAX_XQL_RESULT_LIMIT = 1000
@@ -62,20 +63,61 @@ def _format_xql_value(value) -> str:
 # Operators that compare text. XSIAM refuses them on a field that is not a plain string.
 STRING_MATCH_OPERATORS = frozenset({"contains", "not_contains", "regex", "not_regex"})
 
-# Fields that are not plain strings on XSIAM tenants (arrays on the tenants seen so far), so contains
-# and regex fail on them unless the field is converted with to_string first. alerts.host_name and alerts.user_name were seen
-# failing a typed contains filter while the same filter on to_string(...) ran. Converting a field that
-# is already a string is harmless, so a wrong entry costs nothing.
+# Fields that may not be plain strings on XSIAM tenants. alerts.user_name was seen failing a typed contains
+# filter while the same filter on to_string(...) ran; host_name is listed on the same evidence but was not
+# proven live. Their exact type (array of strings or something else) is not confirmed, so every filter on a
+# listed field is written in a form that is correct whether the field is a string or an array of strings:
+#
+# - contains / not_contains run on to_string(field). On a string that is the field itself. On an array it is
+#   the serialised text (for example ["a","b"]), where a match means some element contains the value, as
+#   long as the value cannot span two elements or meet the serialiser's escaping. So a value holding a
+#   double quote is refused, and a value holding a backslash or a control character is also matched in its
+#   JSON-escaped form (corp\alice is matched as corp\alice or corp\\alice).
+# - regex / not_regex are refused: an anchored or character-class pattern would apply to the serialised
+#   text, where ^wks- never matches ["wks-1"] and not_regex would keep every row, a silent wrong answer.
+# - eq / neq / in / not_in / is_null / is_not_null compare the field as it is, the same as for any other
+#   field. to_string would make an array never equal a single value, a silent false absence; unconverted,
+#   a string compares exactly and an array is expected to fail loudly with a type error that classifies as
+#   type_mismatch. Use contains on these fields when unsure.
 BUILTIN_STRING_CAST_FIELDS: dict[str, frozenset[str]] = {
     "alerts": frozenset({"host_name", "user_name"}),
 }
+
+
+def _cast_field_text_values(value) -> list[str]:
+    text = str(value)
+    if '"' in text:
+        raise ValueError(
+            "A contains filter on this field cannot include a double quote: the field may hold an array, and "
+            "a quote could match across two elements. Search for a part of the value without the quote."
+        )
+    variants = [text]
+    for escaped in (json.dumps(text, ensure_ascii=False)[1:-1], json.dumps(text)[1:-1]):
+        if escaped not in variants:
+            variants.append(escaped)
+    return variants
+
+
+def _build_cast_filter_clause(field: str, operator: str, value) -> str:
+    """A text filter on a field that may be a string or an array of strings (see BUILTIN_STRING_CAST_FIELDS)."""
+    if operator in {"regex", "not_regex"}:
+        raise ValueError(
+            f"Filter operator {operator} is not supported on {field} in this dataset: the field may hold an "
+            "array, where a regex would test the serialised array text and could silently match nothing or "
+            "everything. Use contains or not_contains, or raw XQL with array_any once the field type is known."
+        )
+    clauses = [f"to_string({field}) contains {_format_xql_value(item)}" for item in _cast_field_text_values(value)]
+    clause = " or ".join(clauses)
+    if operator == "not_contains":
+        return f"not ({clause})"
+    return f"({clause})" if len(clauses) > 1 else clause
 
 
 def _build_filter_clause(field: str, operator: str, value, *, as_string: bool = False) -> str:
     field = _field_reference(field, "filter field")
     operator = operator.lower()
     if as_string and operator in STRING_MATCH_OPERATORS:
-        field = f"to_string({field})"
+        return _build_cast_filter_clause(field, operator, value)
 
     if operator in {"eq", "=", "=="}:
         return f"{field} = {_format_xql_value(value)}"
@@ -108,20 +150,30 @@ def _build_filter_clause(field: str, operator: str, value, *, as_string: bool = 
 def build_filter_clause(field: str, operator: str, value=None, *, as_string: bool = False) -> str:
     """Build one validated XQL filter clause for structured query tools.
 
-    ``as_string`` wraps the field in ``to_string()`` for contains and regex operators, for a field
-    that holds arrays or objects.
+    ``as_string`` marks a field that may hold an array rather than a string: contains and not_contains
+    run on ``to_string()``, regex and not_regex are refused, and equality operators compare the field
+    unchanged (see ``BUILTIN_STRING_CAST_FIELDS``).
     """
     return _build_filter_clause(field, operator, value, as_string=as_string)
 
 
 def string_cast_fields(dataset: str) -> frozenset[str]:
-    """Fields of a dataset that contains and regex filters must convert with to_string first.
+    """Fields of a dataset that may hold arrays, in lower case, so text filters use the array-safe forms.
 
-    Built-in entries plus fields that field discovery has recorded as arrays or objects.
+    Built-in entries plus fields that field discovery has recorded as arrays or objects, matched without
+    regard to the letter case of the dataset or field name.
     """
     from usecase.learned_store import learned_non_string_fields
 
-    return BUILTIN_STRING_CAST_FIELDS.get(dataset.lower(), frozenset()) | learned_non_string_fields(dataset)
+    key = dataset.lower()
+    learned = learned_non_string_fields(dataset)
+    if dataset != key:
+        learned = learned | learned_non_string_fields(key)
+    return frozenset(name.lower() for name in BUILTIN_STRING_CAST_FIELDS.get(key, frozenset()) | learned)
+
+
+def is_string_cast_field(field: str, cast_fields: frozenset[str]) -> bool:
+    return bool(cast_fields) and field.lower() in cast_fields
 
 
 def format_xql_value(value) -> str:
@@ -223,7 +275,7 @@ def build_structured_xql(
                 filter_item["field"],
                 filter_item.get("operator", "eq"),
                 filter_item.get("value"),
-                as_string=filter_item["field"] in cast_fields,
+                as_string=is_string_cast_field(filter_item["field"], cast_fields),
             )
         )
 
