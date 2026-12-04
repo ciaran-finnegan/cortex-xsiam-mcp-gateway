@@ -1,10 +1,20 @@
 """The batch command (#98): same middleware, policy and audit as MCP calls, with no new credential path."""
 
 import json
+import sys
+from importlib.metadata import PackageNotFoundError
+from importlib.metadata import version as _package_version
+from types import SimpleNamespace
 
 import pytest
 
-import cli
+try:
+    _package_version("CortexMCP")
+except PackageNotFoundError:
+    # CI installs with --no-root, so the package metadata that src/version.py reads is absent.
+    sys.modules.setdefault("version", SimpleNamespace(__version__="0.0.0-test"))
+
+import cli  # noqa: E402
 from batch import (
     MAX_BATCH_CALLS,
     MAX_BATCH_INPUT_BYTES,
