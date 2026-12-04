@@ -236,6 +236,8 @@ Modes only narrow what `TOOL_ACCESS_POLICY` grants. See
 | `DATASET_QUERY_CURSOR_SECRET` | empty | Secret used to encrypt and authenticate continuation cursors. Required for continuation. |
 | `DATASET_QUERY_CURSOR_TTL_SECONDS` | `900` | Cursor validity period. |
 | `XQL_MAX_CONCURRENT_QUERIES` | `4` | Process-level XQL concurrency, hard-capped at XSIAM's four-query limit. |
+| `XQL_START_RETRY_ATTEMPTS` | `1` | Retries of `start_xql_query` after an HTTP 5xx reply or a dropped connection; valid range 0-2. A start that timed out is never retried, because XSIAM may still be running it. |
+| `XQL_START_RETRY_BACKOFF_SECONDS` | `2` | Wait before each start retry, multiplied by the retry number; valid range 0-30. |
 | `XQL_MAX_QUERY_CHARS` | `32768` | Maximum compiled or privileged raw XQL length. |
 | `XQL_ENUM_FIELDS` | `{}` | JSON object mapping dataset names or glob patterns to enum-backed field names, for `validate_xql`. Adds to the built-in vendor-standard list. Example: `{"sample_*": ["event_category"]}`. |
 

@@ -16,7 +16,27 @@ from usecase.xql_docs import problem_docs
 XQL_VALIDATION_ERROR = "xql_validation"
 UNCLASSIFIED = "unclassified"
 XQL_ERROR_CLASSES = ("unknown_field", "unknown_dataset", "syntax_error", "type_mismatch", "timeframe_invalid")
-ERROR_DETAIL_KEYS = ("class", "message", "field", "position", "docs", "error_reference_sha256")
+# XSIAM answered with HTTP 5xx or dropped the connection. Not a fault in the query.
+UPSTREAM_SERVER_ERROR = "upstream_server_error"
+AUDITED_ERROR_CLASSES = (*XQL_ERROR_CLASSES, UPSTREAM_SERVER_ERROR)
+ERROR_DETAIL_KEYS = (
+    "class",
+    "message",
+    "field",
+    "position",
+    "docs",
+    "error_reference_sha256",
+    "retryable",
+    "upstream_status",
+    "upstream_attempts",
+    "error_reference",
+)
+UPSTREAM_SERVER_ERROR_MESSAGE = (
+    "XSIAM returned a server error or dropped the connection (the gateway retries the query start a bounded "
+    "number of times). "
+    "This is an upstream fault, not a fault in the query. Wait a minute and run the same call again; "
+    "if it keeps failing, give the operator error_reference to find the failure in the gateway log."
+)
 
 _MAX_SCANNED_CHARS = 4000
 _MAX_POSITION = 1_000_000
@@ -67,7 +87,9 @@ _CLASS_PATTERNS: tuple[tuple[str, tuple[re.Pattern[str], ...]], ...] = (
             re.compile(
                 r"\btype mismatch\b|\bincompatible (?:data )?types?\b|\bcan(?:not|'t) (?:be )?compare\b|\bcannot be compared\b"
                 r"|\bexpected (?:type|an? (?:string|integer|int|number|boolean|timestamp|array))\b"
-                r"|\b(?:wrong|invalid|unsupported) (?:argument |operand )?type\b|\bcannot (?:convert|cast)\b",
+                r"|\b(?:wrong|invalid|unsupported) (?:argument |operand )?type\b|\bcannot (?:convert|cast)\b"
+                r"|\bnot supported (?:for|on) (?:type|data type|field type|arrays?)\b"
+                r"|\b(?:operator|function)\b.{0,60}\b(?:does not support|cannot be applied to)\b",
                 re.IGNORECASE,
             ),
         ),
@@ -117,6 +139,7 @@ CLASS_MESSAGES = {
 }
 
 _current_error_class: ContextVar[str | None] = ContextVar("xql_error_class", default=None)
+_current_upstream_error: ContextVar[dict[str, Any] | None] = ContextVar("xql_upstream_error", default=None)
 
 
 def classify_xql_error(detail: Any) -> dict[str, Any] | None:
@@ -156,16 +179,29 @@ def get_current_xql_error_class() -> str | None:
 
 
 def clear_current_xql_error_class():
-    return _current_error_class.set(None)
+    """Clear the error class and upstream error of this tool call. Returns one token for both."""
+    return _current_error_class.set(None), _current_upstream_error.set(None)
 
 
 def reset_current_xql_error_class(token) -> None:
-    _current_error_class.reset(token)
+    class_token, upstream_token = token
+    _current_error_class.reset(class_token)
+    _current_upstream_error.reset(upstream_token)
 
 
 def record_xql_error_class(error_class: str) -> None:
     """Remember the class of the latest failed query in this tool call for the audit event."""
-    _current_error_class.set(error_class if error_class in XQL_ERROR_CLASSES else UNCLASSIFIED)
+    _current_error_class.set(error_class if error_class in AUDITED_ERROR_CLASSES else UNCLASSIFIED)
+
+
+def get_current_xql_upstream_error() -> dict[str, Any] | None:
+    return _current_upstream_error.get()
+
+
+def record_xql_upstream_error(*, status: int | None, attempts: int, reference: str) -> None:
+    """Remember the upstream status, attempt count and log reference of a failed submission for the audit event."""
+    _current_upstream_error.set({"status": status, "attempts": attempts, "reference": reference})
+    record_xql_error_class(UPSTREAM_SERVER_ERROR)
 
 
 def _detail_text(detail: Any) -> str:

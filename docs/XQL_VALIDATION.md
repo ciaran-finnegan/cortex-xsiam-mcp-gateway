@@ -162,8 +162,18 @@ XSIAM text is never returned. A message that matches no class keeps today's form
 
 XSIAM's message formats are not published. The patterns are deliberately narrow; a
 message that classifies wrongly is less useful than one that stays hashed. HTTP
-4xx and 5xx failures from the API carry no body through the client and are not
+4xx failures from the API carry no body through the client and are not
 classified.
+
+An HTTP 5xx reply to `start_xql_query`, or a connection dropped before a reply, is
+retried `XQL_START_RETRY_ATTEMPTS` times (default once) with a short backoff. If it
+still fails, every query tool returns the same shape: `error` and `class`
+`upstream_server_error`, a fixed `message`, `retryable: true`, `upstream_status`,
+`upstream_attempts`, and `error_reference`, a random id that the gateway's warning
+log line and the audit event's `xql_upstream_error` also carry. The helpers
+(`entity_activity` and the other question-shaped tools) return that shape instead
+of reporting the dataset as quiet. A start that timed out is not retried, since
+XSIAM may still be running the query.
 
 ## Audit
 

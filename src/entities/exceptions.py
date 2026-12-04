@@ -1,6 +1,10 @@
 class PAPIClientError(Exception):
     """Base exception for PAPI client errors"""
-    pass
+
+    def __init__(self, *args, status_code: int | None = None):
+        super().__init__(*args)
+        # The upstream HTTP status, when the error came from a response. Metadata only.
+        self.status_code = status_code
 
 
 class PAPIConnectionError(PAPIClientError):

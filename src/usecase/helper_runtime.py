@@ -50,6 +50,7 @@ from usecase.xql_discovery import (
     extract_xql_rows,
     parse_dataset_reply,
 )
+from usecase.xql_errors import UPSTREAM_SERVER_ERROR, xql_error_details
 from usecase.xql_executor import run_xql_query
 from usecase.xql_results import bound_result_rows
 
@@ -102,6 +103,25 @@ class HelperRun:
         self.spent += 1
 
 
+class HelperUpstreamError(Exception):
+    """XSIAM failed a helper query with a server error after the executor's bounded retry.
+
+    Raised instead of returning no rows, so a helper never reports an upstream fault as absence.
+    """
+
+    def __init__(self, response: dict[str, Any]):
+        super().__init__(UPSTREAM_SERVER_ERROR)
+        self.details = xql_error_details(response)
+
+
+def upstream_error_response(error: HelperUpstreamError, run: HelperRun | None = None) -> dict[str, Any]:
+    """Return the upstream failure in the same shape query_dataset uses, with the queries already run."""
+    response: dict[str, Any] = {"success": False, "error": UPSTREAM_SERVER_ERROR, **error.details}
+    if run is not None:
+        response["provenance"] = run.provenance()
+    return response
+
+
 def refusal_response(refusal: CostGuardRefusal, run: HelperRun | None = None) -> dict[str, Any]:
     """Return the cost guard's structured refusal as the helper's result, with the queries already run.
 
@@ -132,6 +152,11 @@ async def execute_query(run: HelperRun, xql: str, limit: int, timeframe: QueryTi
         run.queries.append(record)
         raise
     record["query_id"] = response.get("query_id")
+    if response.get("class") == UPSTREAM_SERVER_ERROR:
+        record["error"] = True
+        record["error_class"] = UPSTREAM_SERVER_ERROR
+        run.queries.append(record)
+        raise HelperUpstreamError(response)
     return response
 
 

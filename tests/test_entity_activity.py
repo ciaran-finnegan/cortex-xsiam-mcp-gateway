@@ -256,3 +256,34 @@ async def test_entity_activity_returns_the_refusal_when_one_dataset_summary_is_r
     assert refused == [
         {"dataset": XDR, "purpose": refused[0]["purpose"], "query_sha256": refused[0]["query_sha256"], "error": True, "cost_guard_rule": "reserve"}
     ]
+
+
+@pytest.mark.asyncio
+async def test_entity_activity_reports_an_upstream_failure_instead_of_no_activity(monkeypatch):
+    upstream = {
+        "query_id": None,
+        "error": "upstream_server_error",
+        "class": "upstream_server_error",
+        "message": "fixed gateway text",
+        "retryable": True,
+        "upstream_status": 500,
+        "upstream_attempts": 2,
+        "error_reference": "0" * 32,
+    }
+
+    class Failing(FakeXsiam):
+        async def run(self, ctx, query, limit, timeframe=None, **kwargs):
+            if "comp count() as events" in query:
+                return dict(upstream)
+            return await super().run(ctx, query, limit, timeframe=timeframe, **kwargs)
+
+    fake = Failing()
+    _install(monkeypatch, fake, [SIGNIN], [SIGNIN])
+
+    response = await activity.entity_activity(_ctx(), value="nobody@example.com", include_samples=False)
+
+    assert response["success"] is False
+    assert response["error"] == response["class"] == "upstream_server_error"
+    assert response["retryable"] is True and response["error_reference"] == "0" * 32
+    assert "datasets_without_activity" not in response
+    assert any(query.get("error_class") == "upstream_server_error" for query in response["provenance"]["queries"])

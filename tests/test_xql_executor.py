@@ -1,9 +1,21 @@
 import asyncio
+import json
 
+import httpx
 import pytest
 
 from config.config import get_config
+from entities.exceptions import PAPIConnectionError, PAPIServerError
+from entities.MCPContext import MCPContext
 from usecase import xql_executor
+from usecase.audit import create_tool_audit_event
+from usecase.xql_errors import (
+    clear_current_xql_error_class,
+    get_current_xql_error_class,
+    get_current_xql_upstream_error,
+    reset_current_xql_error_class,
+    xql_error_details,
+)
 
 ONE_HOUR = {"relativeTime": 3_600_000}
 
@@ -176,3 +188,106 @@ async def test_xql_executor_never_exceeds_xsiam_concurrency_limit(monkeypatch):
     responses = await asyncio.gather(*tasks)
 
     assert all(response.get("error") is None for response in responses)
+
+
+class FlakyStartFetcher:
+    """Fails start_xql_query with the given errors, then completes the query."""
+
+    def __init__(self, failures):
+        self.failures = list(failures)
+        self.paths = []
+
+    async def send_request(self, path, data):
+        self.paths.append(path)
+        if path.endswith("start_xql_query/") and self.failures:
+            raise self.failures.pop(0)
+        return {"reply": {"status": "SUCCESS", "results": {"data": [{"total": 1}]}}}
+
+
+def _server_error(status=500):
+    return PAPIServerError(f"Server error for request to /public_api/v1/xql/start_xql_query/ [status={status}]", status_code=status)
+
+
+def _use(monkeypatch, fetcher, retries=1):
+    async def fake_get_fetcher(ctx):
+        return fetcher
+
+    monkeypatch.setattr(xql_executor, "get_fetcher", fake_get_fetcher)
+    monkeypatch.setattr(get_config(), "xql_start_retry_attempts", retries)
+    monkeypatch.setattr(get_config(), "xql_start_retry_backoff_seconds", 0)
+
+
+@pytest.mark.asyncio
+async def test_xql_executor_retries_a_5xx_start_once_and_returns_the_result(monkeypatch):
+    fetcher = FlakyStartFetcher([_server_error()])
+    _use(monkeypatch, fetcher)
+
+    response = await xql_executor.run_xql_query(None, "dataset = sample | comp count()", 1, timeframe=ONE_HOUR)
+
+    assert response["reply"]["results"]["data"] == [{"total": 1}]
+    assert fetcher.paths.count("/xql/start_xql_query/") == 2
+
+
+@pytest.mark.asyncio
+async def test_xql_executor_retries_a_dropped_connection(monkeypatch):
+    dropped = PAPIConnectionError("Request failed for /xql/start_xql_query/")
+    dropped.__cause__ = httpx.RemoteProtocolError("peer closed connection")
+    fetcher = FlakyStartFetcher([dropped])
+    _use(monkeypatch, fetcher)
+
+    response = await xql_executor.run_xql_query(None, "dataset = sample | comp count()", 1, timeframe=ONE_HOUR)
+
+    assert "error" not in response
+    assert fetcher.paths.count("/xql/start_xql_query/") == 2
+
+
+@pytest.mark.asyncio
+async def test_xql_executor_does_not_retry_a_start_timeout(monkeypatch):
+    # XSIAM may still be running a query whose start timed out; a second start would pay twice.
+    timed_out = PAPIConnectionError("Request timeout for /xql/start_xql_query/")
+    timed_out.__cause__ = httpx.ReadTimeout("timed out")
+    fetcher = FlakyStartFetcher([timed_out])
+    _use(monkeypatch, fetcher)
+
+    with pytest.raises(PAPIConnectionError):
+        await xql_executor.run_xql_query(None, "dataset = sample | comp count()", 1, timeframe=ONE_HOUR)
+    assert fetcher.paths.count("/xql/start_xql_query/") == 1
+
+
+@pytest.mark.asyncio
+async def test_xql_executor_maps_a_persistent_5xx_to_one_upstream_error_shape(monkeypatch):
+    fetcher = FlakyStartFetcher([_server_error(502), _server_error(500)])
+    _use(monkeypatch, fetcher)
+    token = clear_current_xql_error_class()
+    try:
+        response = await xql_executor.run_xql_query(None, "dataset = sample | comp count()", 1, timeframe=ONE_HOUR)
+        recorded_class = get_current_xql_error_class()
+        recorded_upstream = get_current_xql_upstream_error()
+    finally:
+        reset_current_xql_error_class(token)
+
+    assert fetcher.paths.count("/xql/start_xql_query/") == 2
+    assert response["error"] == response["class"] == "upstream_server_error"
+    assert response["retryable"] is True
+    assert response["upstream_status"] == 500
+    assert response["upstream_attempts"] == 2
+    assert len(response["error_reference"]) == 32
+    assert "start_xql_query" not in json.dumps(response)
+    assert recorded_class == "upstream_server_error"
+    assert recorded_upstream == {"status": 500, "attempts": 2, "reference": response["error_reference"]}
+    # Every tool copies the same keys from the executor response.
+    assert set(xql_error_details(response)) >= {"class", "message", "retryable", "upstream_status", "error_reference"}
+
+
+def test_tool_audit_event_records_the_upstream_status_and_reference():
+    event = create_tool_audit_event(
+        tool_name="query_dataset",
+        phase="end",
+        outcome="failure",
+        principal=MCPContext(auth_headers={}, principal_id="analyst", groups=("analysts",)),
+        xql_error_class="upstream_server_error",
+        xql_upstream_error={"status": 500, "attempts": 2, "reference": "ref-1", "body": "must not appear"},
+    )
+
+    assert event["xql_error_class"] == "upstream_server_error"
+    assert event["xql_upstream_error"] == {"status": 500, "attempts": 2, "reference": "ref-1"}

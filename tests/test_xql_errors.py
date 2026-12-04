@@ -58,6 +58,8 @@ def _use_fetcher(monkeypatch, responses):
         ("Syntax error at position 17", {"class": "syntax_error", "position": {"column": 17}}),
         ("Parse error, line 2, column 5: no viable alternative", {"class": "syntax_error", "position": {"line": 2, "column": 5}}),
         ("Type mismatch: cannot compare STRING with INTEGER", {"class": "type_mismatch"}),
+        ("Operator contains does not support ARRAY operands", {"class": "type_mismatch"}),
+        ("contains is not supported for type ARRAY", {"class": "type_mismatch"}),
         ("Invalid timeframe: from must be before to", {"class": "timeframe_invalid"}),
         ("The timeframe exceeds the maximum allowed range", {"class": "timeframe_invalid"}),
     ],

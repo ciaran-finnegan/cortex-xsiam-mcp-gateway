@@ -1,20 +1,34 @@
 import asyncio
 import hashlib
 import json
+import logging
 import time
+import uuid
 from typing import Any
 
+import httpx
+
 from config.config import get_config
+from entities.exceptions import PAPIConnectionError, PAPIServerError
 from usecase import cost_guard
 from usecase.engagement import record_query_telemetry
 from usecase.fetcher import get_fetcher
 from usecase.learning_observers import classify_xql_failure, observe_xql_execution
 from usecase.xql_builder import MAX_XQL_RESULT_LIMIT
 from usecase.xql_errors import (
+    UPSTREAM_SERVER_ERROR,
+    UPSTREAM_SERVER_ERROR_MESSAGE,
     XQL_VALIDATION_ERROR,
     classify_xql_error,
     record_xql_error_class,
+    record_xql_upstream_error,
 )
+
+logger = logging.getLogger(__name__)
+
+# Transport failures where the start request did not reach XSIAM or the connection dropped before a reply.
+# A timeout is not retried: XSIAM may still be running the query, and a second start would pay for it twice.
+_RETRYABLE_CAUSES = (httpx.ConnectError, httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError)
 
 _semaphores: dict[tuple[int, int], asyncio.Semaphore] = {}
 
@@ -79,6 +93,9 @@ async def run_xql_query(
                 duration_ms=(time.monotonic() - started) * 1000,
                 error=e,
             )
+        if ticket.submitted and _is_upstream_fault(e):
+            # One shape for every tool: a fixed message and a log reference, never the upstream text.
+            return _upstream_failure_response(e, tool=tool)
         raise
     # finish_query reads the session spend before this query is recorded and adds it itself.
     response = await cost_guard.finish_query(ctx, ticket, response)
@@ -117,10 +134,7 @@ async def _submit_and_poll(
             request_data: dict[str, Any] = {"query": query, "timeframe": timeframe}
 
             ticket.submitted = True
-            start_response = await fetcher.send_request(
-                "/xql/start_xql_query/",
-                data={"request_data": request_data},
-            )
+            start_response = await _start_query(fetcher, request_data)
             query_id = _extract_query_id(start_response)
             start_failure = _failure_response(start_response, query=query, query_id=query_id, poll_attempts=0)
             if start_failure is not None:
@@ -177,6 +191,64 @@ async def _submit_and_poll(
                 "poll_attempts": attempts,
                 "error": f"XQL query timed out after {max(int(timeout_seconds), 1)} seconds",
             }
+
+
+async def _start_query(fetcher, request_data: dict[str, Any]) -> dict[str, Any]:
+    """Send start_xql_query, retrying a 5xx reply or a dropped connection a bounded number of times.
+
+    The exception that ends the retries carries ``start_attempts`` for the failure response.
+    """
+    config = get_config()
+    retries = min(max(int(config.xql_start_retry_attempts), 0), 2)
+    backoff = max(float(config.xql_start_retry_backoff_seconds), 0.0)
+    attempt = 0
+    while True:
+        attempt += 1
+        try:
+            return await fetcher.send_request("/xql/start_xql_query/", data={"request_data": request_data})
+        except (PAPIServerError, PAPIConnectionError) as e:
+            if not _is_upstream_fault(e) or attempt > retries:
+                e.start_attempts = attempt
+                raise
+            logger.warning(
+                "XSIAM start_xql_query failed (status=%s, %s); retry %d of %d",
+                getattr(e, "status_code", None),
+                type(e.__cause__ or e).__name__,
+                attempt,
+                retries,
+            )
+            await asyncio.sleep(backoff * attempt)
+
+
+def _is_upstream_fault(error: BaseException) -> bool:
+    if isinstance(error, PAPIServerError):
+        return True
+    return isinstance(error, PAPIConnectionError) and isinstance(error.__cause__, _RETRYABLE_CAUSES)
+
+
+def _upstream_failure_response(error: BaseException, *, tool: str | None) -> dict[str, Any]:
+    status = getattr(error, "status_code", None)
+    attempts = int(getattr(error, "start_attempts", 1))
+    reference = uuid.uuid4().hex
+    logger.warning(
+        "XSIAM upstream failure: tool=%s status=%s cause=%s attempts=%d reference=%s",
+        tool,
+        status,
+        type(error.__cause__ or error).__name__,
+        attempts,
+        reference,
+    )
+    record_xql_upstream_error(status=status, attempts=attempts, reference=reference)
+    return {
+        "query_id": None,
+        "error": UPSTREAM_SERVER_ERROR,
+        "class": UPSTREAM_SERVER_ERROR,
+        "message": UPSTREAM_SERVER_ERROR_MESSAGE,
+        "retryable": True,
+        "upstream_status": status,
+        "upstream_attempts": attempts,
+        "error_reference": reference,
+    }
 
 
 def _extract_query_id(response_data: dict[str, Any]) -> str | None:

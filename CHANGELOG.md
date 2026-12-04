@@ -4,6 +4,13 @@ This project follows a lightweight changelog format until stable releases begin.
 
 ## Unreleased
 
+- An HTTP 5xx reply to `start_xql_query`, or a dropped connection, is now
+  retried once with a short backoff (`XQL_START_RETRY_ATTEMPTS`,
+  `XQL_START_RETRY_BACKOFF_SECONDS`). A start that timed out is not retried. If
+  the retry fails, every query tool returns one shape, `upstream_server_error`
+  with `retryable: true`, the upstream status and an `error_reference` that the
+  gateway log line and the audit event's new `xql_upstream_error` field carry.
+  The helpers return that error instead of reporting a dataset as quiet (#96).
 - CodeQL no longer analyses `tests/` (`.github/codeql/codeql-config.yml`). The
   tests create group-readable paths and assert on host names in strings on
   purpose, which were reported as findings. `src/` and `scripts/` are analysed
