@@ -1,4 +1,5 @@
 import logging
+from dataclasses import replace
 from typing import Annotated, Any, Literal
 
 import mcp.types
@@ -17,8 +18,36 @@ from usecase.engagement import (
     needs_user_confirmation,
 )
 from usecase.identity import resolve_mcp_context
+from usecase.tool_policy import authorize_tool
 
 logger = logging.getLogger(__name__)
+
+# Named in the set_engagement reply for incident_response, so the agent need not make a second call to learn them.
+INCIDENT_RESPONSE_FIRST_STEPS: tuple[tuple[str, str], ...] = (
+    ("dataset_health", "Call with check_expected=true first: it reports expected log sources that are stale, empty or missing."),
+    ("get_dataset_query_guidance", "Read the workflow for this mode."),
+    ("resolve_entity", "Resolve a host, user or address before querying by it. Never guess an IP address."),
+    ("entity_activity", "See what an entity has been doing across datasets."),
+    ("firewall_traffic", "Aggregate firewall traffic between two things."),
+    ("firewall_verdict", "Find out whether the firewall is dropping traffic."),
+)
+
+
+async def _first_steps(ctx: Context, principal, mode: str) -> list[dict[str, str]]:
+    """Helpers the caller can run in this mode. A tool that is not registered, or that policy hides or denies, is not named."""
+    if mode != "incident_response":
+        return []
+    try:
+        registered = {tool.name for tool in await ctx.fastmcp.list_tools(run_middleware=False)}
+    except Exception as e:
+        logger.debug("Could not list registered tools: %s", type(e).__name__)
+        return []
+    return [
+        {"tool": name, "use": use}
+        for name, use in INCIDENT_RESPONSE_FIRST_STEPS
+        if name in registered and authorize_tool(principal, name).allowed
+    ]
+
 
 ModeName = Literal["incident_response", "threat_hunt", "operations", "unset"]
 SourceName = Literal["human", "agent_inferred", "header"]
@@ -95,7 +124,8 @@ async def set_engagement(
     await _notify_tool_list_changed(ctx)
     current = result["engagement"]
     policy = get_mode_policy(current.mode)
-    return {
+    first_steps = await _first_steps(ctx, replace(principal, mode=current.mode, case_id=current.case_id), current.mode)
+    reply = {
         "success": True,
         "engagement": _engagement_view(current),
         "confirm_with_user": needs_user_confirmation(current),
@@ -105,6 +135,9 @@ async def set_engagement(
         "mode_policy": policy.model_dump(mode="json"),
         "next_step": "Call get_dataset_query_guidance for the workflow of this mode, then re-list tools.",
     }
+    if first_steps:
+        reply["first_steps"] = first_steps
+    return reply
 
 
 async def get_engagement(ctx: Context) -> dict[str, Any]:

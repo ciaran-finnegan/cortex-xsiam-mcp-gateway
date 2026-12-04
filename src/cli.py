@@ -13,8 +13,9 @@ import zipfile
 
 import requests
 
+from batch import MAX_BATCH_INPUT_BYTES, BatchInputError, parse_batch_input, run_batch
 from config.config import get_config, reload_config
-from main import async_main
+from main import async_main, initialize_mcp_server
 from pkg.setup_logging import setup_logging
 from pkg.util import MAIN_DIR, REMOTE_DIR
 from usecase.fetcher import Fetcher, get_papi_url
@@ -90,6 +91,34 @@ def setup_commands(subparsers: argparse._SubParsersAction):
                                                                    help='display version information.')
     version_parser.set_defaults(func=display_version)
 
+    # --- 'batch' command ---
+    batch_parser: argparse.ArgumentParser = subparsers.add_parser(
+        'batch',
+        help='Run a JSON list of tool calls in one process, through the same policy, cost guard and audit as MCP calls.',
+        description=(
+            'Reads a JSON list of {"tool": ..., "args": {...}} and prints one JSON document with a result per call. '
+            'Credentials come from the environment only (CORTEX_MCP_PAPI_URL, CORTEX_MCP_PAPI_AUTH_ID, '
+            'CORTEX_MCP_PAPI_AUTH_HEADER), as for the start command.'
+        ),
+    )
+    batch_parser.add_argument('--input', default='-', help='Path to the JSON file of calls, or - for stdin (default).')
+    batch_parser.add_argument(
+        '--mode',
+        choices=['incident_response', 'threat_hunt', 'operations'],
+        help='Set the engagement mode before the first call. Omit it to set the engagement from a set_engagement call in the list.',
+    )
+    batch_parser.add_argument(
+        '--human-chose-mode',
+        action='store_true',
+        help=(
+            'Record the --mode engagement as chosen by a person (source "human"). Use it only when the analyst '
+            'picked the mode. Without it the engagement is recorded as agent_inferred. Needs --mode.'
+        ),
+    )
+    batch_parser.add_argument('--case-id', default=None, help='Case identifier for the engagement. Needs --mode.')
+    batch_parser.add_argument('--stop-on-error', action='store_true', help='Stop at the first call that fails or is denied.')
+    batch_parser.set_defaults(func=run_batch_command)
+
 def setup_env(args: argparse.Namespace):
     """
     Setup environment variables for MCP server configuration.
@@ -164,6 +193,49 @@ async def start_server(args: argparse.Namespace):
     except Exception as error:
         logger.error(f"\n[Shell] Failed to execute the MCP server as expected: {error}")
         # Exit non-zero so supervisors see a failed start, for example an invalid catalogue overlay.
+        sys.exit(1)
+
+
+async def run_batch_command(args: argparse.Namespace):
+    """Contains the logic for the 'batch' command. Exits 1 if any call fails or is denied, 2 on bad input or setup."""
+    if (args.case_id or getattr(args, 'human_chose_mode', False)) and not args.mode:
+        logger.error("[Python] Error: --case-id and --human-chose-mode need --mode.")
+        sys.exit(2)
+    # Credentials are read from the environment only, as the server does. None are taken from arguments.
+    current = reload_config()
+    if not (current.papi_auth_id_key and current.papi_auth_header_key and current.papi_url_env_key):
+        logger.error(
+            "[Python] Error: set CORTEX_MCP_PAPI_URL, CORTEX_MCP_PAPI_AUTH_ID and CORTEX_MCP_PAPI_AUTH_HEADER in the environment."
+        )
+        sys.exit(2)
+    try:
+        # Read one byte past the cap so an oversized or endless input is refused without being held in memory.
+        if args.input == '-':
+            raw = sys.stdin.buffer.read(MAX_BATCH_INPUT_BYTES + 1)
+        else:
+            with open(args.input, 'rb') as handle:
+                raw = handle.read(MAX_BATCH_INPUT_BYTES + 1)
+        if len(raw) > MAX_BATCH_INPUT_BYTES:
+            raise BatchInputError(f"Batch input exceeds {MAX_BATCH_INPUT_BYTES} bytes")
+        calls = parse_batch_input(raw.decode('utf-8'))
+    except (BatchInputError, OSError, UnicodeDecodeError) as error:
+        logger.error(f"[Python] Error: {error}")
+        sys.exit(2)
+
+    try:
+        server = await initialize_mcp_server(
+            current.papi_auth_header_key, current.papi_auth_id_key, current.papi_url_env_key
+        )
+        report = await run_batch(server, calls, mode=args.mode,
+            case_id=args.case_id,
+            stop_on_error=args.stop_on_error,
+            engagement_source='human' if getattr(args, 'human_chose_mode', False) else 'agent_inferred',
+        )
+    except Exception as error:
+        logger.error(f"[Python] Batch could not run: {type(error).__name__}: {error}")
+        sys.exit(2)
+    sys.stdout.write(json.dumps(report, indent=2, default=str) + "\n")
+    if not report["all_ok"]:
         sys.exit(1)
 
 

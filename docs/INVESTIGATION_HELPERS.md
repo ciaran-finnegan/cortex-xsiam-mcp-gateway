@@ -99,6 +99,35 @@ Give an exact `dataset`, or a `topic` to check the three best catalogue
 matches. It works for datasets with no catalogue record, since it only needs
 the dataset's own timestamp field.
 
+#### Expected log sources
+
+`dataset_health` checks datasets that exist. To find a source that has no
+dataset at all, the operator lists the sources they expect for each engagement
+mode in `DATASET_HEALTH_EXPECTED_SOURCES`, a JSON object from mode to list. An
+entry is a dataset name or `domain:<catalogue domain>`:
+
+```json
+{"incident_response": ["panw_ngfw_traffic_raw", "domain:authentication_identity"]}
+```
+
+`dataset_health(check_expected=true)` (no `dataset` or `topic`) then checks the
+list for the current engagement mode and reports each source as `receiving`,
+`stale`, `no_data`, `missing` (the tenant has no such dataset), `unknown`, or
+`not_available`. The list is configuration only: no tool can read it in bulk or
+change it, and a malformed value is refused rather than ignored.
+
+- **Policy.** A source the caller may not read is `not_available`, with the same
+  text whether or not the dataset exists, and is never queried. A `domain:`
+  entry covers only datasets the caller may read.
+- **Cost.** At most 8 entries and 8 datasets per call, each through the
+  cost guard like any helper query (up to three bounded queries each, no
+  samples). If the tenant dataset list cannot be read, sources are `unknown`,
+  not `missing`.
+
+In `incident_response`, the `set_engagement` reply carries `first_steps`: the
+helpers the caller may run, starting with this check. A helper that is not
+registered or that policy denies is not named.
+
 ### `threat_intel_lookup`
 
 Looks one indicator up in the Cortex threat intelligence datasets and walks to

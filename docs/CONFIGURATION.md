@@ -61,6 +61,7 @@ this repository.
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `DATASET_CATALOGUE_OVERLAY_PATH` | empty | Path to an operator-authored overlay JSON file. Overlay entries win over built-in entries. An unreadable, oversized, or invalid overlay stops the server at startup. |
+| `DATASET_HEALTH_EXPECTED_SOURCES` | `{}` | JSON object from engagement mode to expected log sources (dataset names or `domain:<catalogue domain>`), checked by `dataset_health(check_expected=true)`. Not writable through any tool. A malformed value is refused at call time. See [Investigation Helpers](INVESTIGATION_HELPERS.md). |
 
 See [Dataset Catalogue](DATASET_CATALOGUE.md) for the file format and security
 properties.
