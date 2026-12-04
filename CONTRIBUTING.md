@@ -27,6 +27,39 @@ poetry run ruff check src tests
 `mypy src` is encouraged for typed changes but is not yet a required gate
 because the fork still carries inherited typing debt.
 
+## Client Data Guard
+
+This is a public repository, so client and tenant data must never reach it.
+Install the hooks once per clone:
+
+```bash
+pre-commit install
+```
+
+They run `scripts/check_client_data.py` on staged changes, on the commit
+message, and on the commits being pushed.
+
+- Maintainers keep a private denylist outside the repository, at
+  `~/.config/cortex-xsiam-mcp-gateway/client-denylist.txt` (or the path in
+  `CLIENT_DATA_DENYLIST`): one Python regex per line, `#` for comments, matched
+  case-insensitively (use `(?-i:...)` for a case-sensitive part). A missing or
+  empty denylist fails the check. Never commit it or quote it in an issue.
+- The script also blocks office, PDF, mail and packet-capture files and
+  real-looking Cortex XSIAM API hosts. Use placeholders such as
+  `api-your-tenant`.
+- Outside contributors hold no client data and can set `CLIENT_DATA_CHECK=off`.
+  The check prints a warning and is skipped.
+- For a branch built somewhere else (a cloud session, another machine), run
+  `python3 scripts/check_client_data.py --range origin/main..HEAD` before
+  pushing. `--range` checks every commit in the range (its message and the
+  full content of each file it touches), so text added and later removed is
+  still caught. `--all` scans every tracked file.
+- The pre-commit pre-push hook checks the first ref of a push. To check every
+  ref (`git push --all`, tags, a branch you are not on), install the native
+  hook instead of, or as well: `cp scripts/git-hooks/pre-push
+  "$(git rev-parse --git-common-dir)/hooks/pre-push"`.
+- A path that matches the denylist is shown as a hash, not as text.
+
 ## Contribution Rules
 
 - Do not commit secrets, `.env` files, logs containing query results, or tenant
