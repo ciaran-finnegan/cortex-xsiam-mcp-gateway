@@ -181,7 +181,11 @@ Tool invocation end events carry `result.script_run_rule` for a refusal, with
 
 `get_case_details`, `get_alert_playbook_run` and `retrieve_endpoint_files` emit
 `event_type=cortex_xsiam_mcp.triage` (schema version `1.0`), allowed or
-refused, in addition to the tool invocation events. The envelope matches
+refused, in addition to the tool invocation events. A call that the tool policy
+middleware denies before the tool runs (no `TOOL_ACCESS_POLICY` grant, feature
+off, caller outside `FILE_RETRIEVAL_GROUPS`, or a hidden mode) produces only the
+tool invocation event, with `outcome=denied`; filter on both event types to see
+every refusal. Endpoint script tools behave the same way. The envelope matches
 endpoint script events (`decision`, `outcome`, `tool`, `principal`,
 `engagement`).
 
@@ -189,13 +193,13 @@ endpoint script events (`decision`, `outcome`, `tool`, `principal`,
 | --- | --- |
 | `decision` | `refused`, `read`, `elicitation`, `approved`, `submitted`, `status`, or `download`. |
 | `outcome` | `denied`, `approved`, `success`, `error`, `rejected`, or `unknown`; for elicitation as for script runs. |
-| `triage.rule` | Refusal rule, for example `disabled`, `group_required`, `mode`, `tool_policy`, `invalid_request`, `path_cap`, `path_denied`, `reason_required`, `results_dir_unavailable`, `daily_cap`, `endpoint_unknown`, `approval_required`, `approval_declined`, or `not_owner`. |
+| `triage.rule` | Refusal rule, for example `disabled`, `group_required`, `mode`, `tool_policy`, `invalid_request`, `path_cap`, `path_denied`, `reason_required`, `results_dir_unavailable`, `daily_cap`, `action_capacity`, `endpoint_unknown`, `approval_required`, `approval_declined`, or `not_owner`. |
 | `triage.case_id`, `alert_count`, `file_artifact_count` | `get_case_details` request and counts. |
 | `triage.alert_id`, `include_war_room`, `task_count` | `get_alert_playbook_run` request and counts. |
 | `triage.endpoint_id`, `path_count`, `paths` | File retrieval request. `paths` is logged once the paths pass validation and the deny list; a denied path is never logged. |
 | `triage.request_sha256`, `reason_sha256`, `approval_method`, `approval_sha256` | As for script runs. Reason and approval text are never logged. |
 | `triage.action_id`, `action_status` | XSIAM action id and the endpoint's status. |
-| `triage.zip_bytes`, `zip_sha256`, `files[].bytes`, `files[].sha256` | Size and SHA-256 of the saved zip and of each file in it. |
+| `triage.zip_bytes`, `zip_sha256`, `files[].bytes`, `files[].sha256` | Size and SHA-256 of the saved zip and of each file in it. A member's `sha256` is null when it did not fit in the remaining `FILE_RETRIEVAL_MAX_FILE_BYTES` hashing budget. |
 | `triage.error_type` | Exception type of a failed call or download. |
 
 Alert, playbook and war-room text, file names inside the zip, file content, the
