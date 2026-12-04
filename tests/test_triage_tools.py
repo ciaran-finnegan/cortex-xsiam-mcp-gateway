@@ -886,3 +886,49 @@ def test_omitted_tasks_include_skipped_sub_playbooks(monkeypatch):
     trace = triage.playbook_trace(PLAYBOOK_REPLY)
     assert len(trace["tasks"]) == 3 and trace["tasks_omitted"] == 1
     assert trace["sub_playbooks_not_expanded"] == 1
+
+
+def _archive(members: dict[str, bytes]) -> bytes:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_STORED) as archive:
+        for name, content in members.items():
+            archive.writestr(name, content)
+    return buffer.getvalue()
+
+
+def _corrupt(data: bytes, marker: bytes) -> bytes:
+    """Flip one byte of a stored member's content so its CRC no longer matches."""
+    index = data.index(marker)
+    return data[:index] + bytes([data[index] ^ 0xFF]) + data[index + 1 :]
+
+
+@pytest.mark.parametrize(
+    "archive",
+    [
+        # A corrupt member after a good one.
+        _corrupt(_archive({"a.txt": b"good member", "b.txt": b"CORRUPTED-MEMBER"}), b"CORRUPTED-MEMBER"),
+        # More members than can be checked: the corrupt one is past the member cap.
+        _corrupt(
+            _archive({**{f"m{index}.txt": b"x" for index in range(triage.MAX_ZIP_MEMBERS)}, "z.txt": b"LAST-ONE"}),
+            b"LAST-ONE",
+        ),
+        # A member that expands beyond the byte budget.
+        _archive({"big.bin": b"y" * 4096}),
+    ],
+)
+def test_archives_that_cannot_be_fully_checked_are_refused(tmp_path, archive):
+    path = tmp_path / "staged.zip"
+    path.write_bytes(archive)
+
+    with pytest.raises(script_run.ScriptFileError):
+        triage.describe_zip(path, 1024)
+
+
+def test_every_member_of_a_good_archive_is_hashed(tmp_path):
+    path = tmp_path / "staged.zip"
+    path.write_bytes(ZIP)
+
+    digest, members = triage.describe_zip(path, 1024 * 1024)
+
+    assert digest == hashlib.sha256(ZIP).hexdigest()
+    assert all(len(member["sha256"]) == 64 for member in members) and len(members) == 2

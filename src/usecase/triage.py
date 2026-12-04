@@ -1144,7 +1144,10 @@ def download_url_on_api_host(link: Any) -> str:
 
 
 def describe_zip(path: Path, max_bytes: int) -> tuple[str, list[dict[str, Any]]]:
-    """SHA-256 of the zip and of each member, read in memory and never extracted. Names are shown, not trusted."""
+    """SHA-256 of the zip and of each member, read in memory and never extracted. Names are shown, not trusted.
+
+    Raises ScriptFileError unless every member can be read and CRC-checked within the limits.
+    """
     digest = hashlib.sha256()
     with path.open("rb") as handle:
         for chunk in iter(lambda: handle.read(1 << 16), b""):
@@ -1153,25 +1156,36 @@ def describe_zip(path: Path, max_bytes: int) -> tuple[str, list[dict[str, Any]]]
     try:
         with zipfile.ZipFile(path) as archive:
             budget = max_bytes
-            for info in archive.infolist()[:MAX_ZIP_MEMBERS]:
+            infos = archive.infolist()
+            # Every member is read in full, which also checks its CRC. An archive that cannot be fully
+            # checked within the limits is refused rather than saved with members left unverified.
+            if len(infos) > MAX_ZIP_MEMBERS:
+                raise script_run.ScriptFileError(
+                    f"the retrieved zip has more than {MAX_ZIP_MEMBERS} members, so it cannot be fully checked"
+                )
+            for info in infos:
                 if info.is_dir():
                     continue
-                entry: dict[str, Any] = {"name": script_run._short_text(info.filename, 255), "bytes": info.file_size}
                 if info.file_size > budget:
-                    entry["sha256"] = None
-                    entry["note"] = "not hashed: larger than the remaining FILE_RETRIEVAL_MAX_FILE_BYTES budget"
-                else:
-                    member_digest = hashlib.sha256()
-                    read = 0
-                    with archive.open(info) as member:
-                        for chunk in iter(lambda: member.read(1 << 16), b""):
-                            read += len(chunk)
-                            if read > budget:
-                                raise script_run.ScriptFileError("a zip member is larger than it declares")
-                            member_digest.update(chunk)
-                    budget -= read
-                    entry["sha256"] = member_digest.hexdigest()
-                members.append(entry)
+                    raise script_run.ScriptFileError(
+                        "the retrieved zip expands beyond FILE_RETRIEVAL_MAX_FILE_BYTES, so it cannot be fully checked"
+                    )
+                member_digest = hashlib.sha256()
+                read = 0
+                with archive.open(info) as member:
+                    for chunk in iter(lambda: member.read(1 << 16), b""):
+                        read += len(chunk)
+                        if read > budget:
+                            raise script_run.ScriptFileError("a zip member is larger than it declares")
+                        member_digest.update(chunk)
+                budget -= read
+                members.append(
+                    {
+                        "name": script_run._short_text(info.filename, 255),
+                        "bytes": read,
+                        "sha256": member_digest.hexdigest(),
+                    }
+                )
     except (zipfile.BadZipFile, zipfile.LargeZipFile, EOFError) as e:
         # Not a zip, or a member fails its CRC: the download is reported as failed, never as saved.
         raise script_run.ScriptFileError("the retrieved file is not a readable zip archive") from e

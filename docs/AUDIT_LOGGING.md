@@ -199,7 +199,7 @@ endpoint script events (`decision`, `outcome`, `tool`, `principal`,
 | `triage.endpoint_id`, `path_count`, `paths` | File retrieval request. `paths` is logged once the paths pass validation and the deny list; a denied path is never logged. |
 | `triage.request_sha256`, `reason_sha256`, `approval_method`, `approval_sha256` | As for script runs. Reason and approval text are never logged. |
 | `triage.action_id`, `action_status` | XSIAM action id and the endpoint's status. |
-| `triage.zip_bytes`, `zip_sha256`, `files[].bytes`, `files[].sha256` | Size and SHA-256 of the saved zip and of each file in it. A member's `sha256` is null when it did not fit in the remaining `FILE_RETRIEVAL_MAX_FILE_BYTES` hashing budget. |
+| `triage.zip_bytes`, `zip_sha256`, `files[].bytes`, `files[].sha256` | Size and SHA-256 of the saved zip and of each file in it. Written only for an archive whose every member was read and CRC-checked. |
 | `triage.error_type` | Exception type of a failed call or download. |
 
 Alert, playbook and war-room text, file names inside the zip, file content, the

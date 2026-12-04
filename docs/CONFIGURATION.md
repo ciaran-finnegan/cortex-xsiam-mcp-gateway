@@ -661,10 +661,11 @@ Approval uses the same rules, store, 15-minute window and elicitation settings
 (`SCRIPT_RUN_ELICITATION_ENABLED`, `SCRIPT_RUN_ELICITATION_TIMEOUT_SECONDS`) as
 endpoint scripts. Call the tool with only `action_id` for status; once the
 action completes, the same call downloads the zip and returns its local path,
-size and SHA-256, and each member's name and size. Members are hashed in order
-within the `FILE_RETRIEVAL_MAX_FILE_BYTES` budget of uncompressed bytes; a member
-that does not fit is returned with `sha256: null`. A download that is not a
-readable zip is reported as failed and never replaces a result already saved.
+size and SHA-256, and each member's name, size and SHA-256. Every member is read
+in memory, never extracted, and CRC-checked. A download that is not a readable
+zip, has more than 40 members, or expands beyond `FILE_RETRIEVAL_MAX_FILE_BYTES`
+of uncompressed bytes cannot be fully checked, so it is reported as failed and
+never replaces a result already saved.
 Action records and daily counts are kept in memory only, so a restart clears
 them; the action remains in the XSIAM Action Center. At most 1000 actions are
 held; only those whose files were saved are retired to make room, and when every
