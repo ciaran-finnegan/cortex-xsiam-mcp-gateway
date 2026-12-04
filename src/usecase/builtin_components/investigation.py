@@ -20,10 +20,12 @@ from usecase.entity_resolution import EntityTerm, Resolution, parse_entity, reso
 from usecase.helper_runtime import (
     DEFAULT_WINDOW_HOURS,
     HelperRun,
+    HelperUpstreamError,
     discovered_field_names,
     refusal_response,
     run_plan,
     select_datasets,
+    upstream_error_response,
     verified_roles,
     window_timeframe,
 )
@@ -80,6 +82,8 @@ async def resolve_entity(
         return response
     except CostGuardRefusal as e:
         return refusal_response(e, run)
+    except HelperUpstreamError as e:
+        return upstream_error_response(e, run)
     except (ValueError, DatasetAuthorizationError) as e:
         return _error(str(e), run)
     except CatalogueError:
@@ -324,6 +328,8 @@ async def _answer_traffic(
         return response
     except CostGuardRefusal as e:
         return refusal_response(e, run)
+    except HelperUpstreamError as e:
+        return upstream_error_response(e, run)
     except (ValueError, DatasetAuthorizationError) as e:
         return _error(str(e), run)
     except CatalogueError:

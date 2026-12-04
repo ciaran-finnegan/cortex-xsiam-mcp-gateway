@@ -30,6 +30,7 @@ from pkg.setup_logging import setup_logging
 from pkg.util import bundle_openapi_from_folders, get_papi_auth_headers, get_papi_url
 from service.cortex_mcp.identity_middleware import IdentityMiddleware
 from service.cortex_mcp.server import create_mcp_server
+from usecase import cost_guard
 from usecase.dataset_catalogue import get_catalogue
 from usecase.identity import load_api_key_registry
 from usecase.module_util import discover_and_register_modules
@@ -89,6 +90,7 @@ async def async_main(transport: Transport):
     logger.info("Starting Cortex MCP Server")
 
     validate_transport_security(transport)
+    cost_guard.warn_if_daily_quota_unset()
 
     loop = asyncio.get_running_loop()
 

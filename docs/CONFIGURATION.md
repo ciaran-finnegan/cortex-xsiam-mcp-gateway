@@ -226,7 +226,7 @@ Modes only narrow what `TOOL_ACCESS_POLICY` grants. See
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `DATASET_QUERY_MAX_ROWS` | `100` | Maximum rows or aggregate groups returned by one call; valid range 1-1000. Continuation pages reserve one XSIAM result slot for lookahead, so their effective maximum is 999. |
+| `DATASET_QUERY_MAX_ROWS` | `100` | Maximum rows or aggregate groups returned by one call; valid range 1-1000. `query_dataset`, `continue_dataset_query` and `search_logs` reserve one XSIAM result slot for a lookahead row that tells a cut result from a complete one, so their effective maximum is 999. |
 | `DATASET_QUERY_MAX_FIELDS` | `25` | Maximum projected fields. Unrequested fields are removed server-side. |
 | `DATASET_QUERY_MAX_FILTERS` | `20` | Maximum typed filters. |
 | `DATASET_QUERY_MAX_METRICS` | `8` | Maximum aggregate metrics. |
@@ -237,6 +237,8 @@ Modes only narrow what `TOOL_ACCESS_POLICY` grants. See
 | `DATASET_QUERY_CURSOR_SECRET` | empty | Secret used to encrypt and authenticate continuation cursors. Required for continuation. |
 | `DATASET_QUERY_CURSOR_TTL_SECONDS` | `900` | Cursor validity period. |
 | `XQL_MAX_CONCURRENT_QUERIES` | `4` | Process-level XQL concurrency, hard-capped at XSIAM's four-query limit. |
+| `XQL_START_RETRY_ATTEMPTS` | `1` | Retries of `start_xql_query` when the request certainly never reached XSIAM (connection refused, could not be opened, or connect or pool timeout); valid range 0-2. An HTTP 5xx, a read or write error, a dropped connection or a read timeout is never retried, because XSIAM may already have started and billed the query. |
+| `XQL_START_RETRY_BACKOFF_SECONDS` | `2` | Wait before each start retry, multiplied by the retry number; valid range 0-30. |
 | `XQL_MAX_QUERY_CHARS` | `32768` | Maximum compiled or privileged raw XQL length. |
 | `XQL_ENUM_FIELDS` | `{}` | JSON object mapping dataset names or glob patterns to enum-backed field names, for `validate_xql`. Adds to the built-in vendor-standard list. Example: `{"sample_*": ["event_category"]}`. |
 
@@ -346,7 +348,12 @@ Rules, in order:
    `COST_GUARD_QUOTA_STALE_SECONDS`, the guard reads `/xql/get_quota` and uses
    its `remaining_quota`, or `COST_GUARD_DAILY_QUOTA_UNITS` minus
    `daily_used_quota`. If it still cannot tell, heavy and extreme queries are
-   refused. A query that times out or fails without a reply after its start
+   refused. On a tenant whose `get_quota` reply has no `remaining_quota`, only a
+   light query (whose result reports it) or `COST_GUARD_DAILY_QUOTA_UNITS`
+   makes the figure known, and the refusal says so; the gateway logs a warning
+   at start-up while that setting is `0`. `get_xql_query_quota` records the
+   remaining units whenever it can work them out, so it clears the refusal when
+   the daily budget is set. A query that times out or fails without a reply after its start
    request was sent stays debited at its estimate until the next XSIAM
    reading, because XSIAM may still be running it. A query cancelled before
    submission is released without a debit.
@@ -383,8 +390,26 @@ before relying on that alternative.
 Every result carries `quota`: `estimate_units`, `estimate_class`,
 `estimate_band`, `actual_units` (from `query_cost`, else the drop in
 `remaining_quota`), `actual_units_source`, `debited_units` (the estimate held
-against a timed-out query), `remaining_units`,
-`session_spent_units`, `cached`, `approved`, and `approval_method`.
+against a timed-out query), `session_spent_units`, `cached`, `approved`,
+`approval_method`, and this gateway process's view of the quota position:
+`remaining_units` today (the last XSIAM reading less this process's own debits),
+`remaining_source` (`get_quota` or `query_result`), `remaining_age_seconds` (age
+of that reading, up to `COST_GUARD_QUOTA_STALE_SECONDS` and older when a refresh
+failed), `local_debit_units`, `reserve_units` (the mode's reserve),
+`inflight_units` (estimates of this process's queries still running),
+`usable_units` (remaining less the reserve and in-flight estimates),
+`low_quota_warning_units`, and a fixed `quota_view` note saying the figures are
+estimates. With more than one gateway process or other API clients on the tenant,
+the figures can be too high until the next XSIAM reading; the reserve check uses
+the same figures. When usable units fall below that
+threshold the block adds a fixed `low_quota_warning`; when the remaining quota is
+unknown it adds `remaining_unknown`, naming what would make it known.
+`get_engagement` returns the same position as `tenant_quota`, and
+`get_xql_query_quota` as `quota_position`. The figures are numbers and fixed text
+only; no tool can change the reserve at run time. A principal allowed
+`get_engagement` but not `get_xql_query_quota` (such as the Tier1 example below)
+still sees these quota figures through `tenant_quota` and every result's `quota`
+block, and `get_engagement` reads `get_quota` when the figure is stale.
 
 | Variable | Default | Description |
 | --- | --- | --- |
@@ -401,6 +426,7 @@ against a timed-out query), `remaining_units`,
 | `COST_GUARD_APPROVAL_DAILY_CAP_UNITS` | `10.0` | Units one principal may approve per UTC day with the `approval` argument. `0` disables the argument, including for timeout extensions. Elicitation approvals are not capped. |
 | `COST_GUARD_DAILY_QUOTA_UNITS` | `0` | The tenant's daily API budget, used with `get_quota`'s `daily_used_quota` when that reply has no `remaining_quota`. `0` means unknown. `license_quota` is never used, because tenants report it either as an annual total or as a daily allowance. |
 | `COST_GUARD_QUOTA_STALE_SECONDS` | `300` | Age after which the last observed `remaining_quota` is refreshed from `get_quota`. |
+| `COST_GUARD_LOW_QUOTA_WARNING_UNITS` | `0` | Usable units below which results carry `low_quota_warning`. `0` uses the highest unit band's upper bound (32 by default), so the warning appears before any query class can be refused by the reserve. |
 | `COST_GUARD_ELICITATION_ENABLED` | `true` | Ask the analyst through MCP elicitation when the client supports it. |
 | `COST_GUARD_ELICITATION_TIMEOUT_SECONDS` | `120` | Time to wait for an answer before treating the prompt as unanswered. |
 | `COST_GUARD_LONG_SLOT_SECONDS` | `60` | Slot age that counts as long-running. |

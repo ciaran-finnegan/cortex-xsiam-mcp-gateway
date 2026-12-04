@@ -1176,6 +1176,15 @@ def learned_enum_fields(dataset: str) -> frozenset[str]:
     return frozenset(entry["fact"]["field"] for entry in _safe_read("enum_fields") if entry["dataset"] == dataset)
 
 
+def learned_non_string_fields(dataset: str) -> frozenset[str]:
+    """Hook for the typed builder: fields discovery saw holding arrays or objects in a dataset."""
+    return frozenset(
+        entry["fact"]["field"]
+        for entry in _safe_read("schema")
+        if entry["dataset"] == dataset and entry["fact"]["type"] in {"array", "object"}
+    )
+
+
 def learned_absent_fields(dataset: str) -> frozenset[str]:
     """Hook for the validator: fields XSIAM reported as unknown in a dataset."""
     return frozenset(entry["fact"]["field"] for entry in _safe_read("absent_fields") if entry["dataset"] == dataset)

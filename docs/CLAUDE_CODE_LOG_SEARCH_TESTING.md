@@ -61,7 +61,8 @@ any call failed or was denied, and 2 on bad input or missing credentials.
 - **Audit.** Each call writes the usual tool audit events, plus
   `batch: {id, call_index}`.
 - **Engagement.** `--mode` (and `--case-id`) make the first call a recorded
-  `set_engagement` with source `human`; without them, put `set_engagement` first
+  `set_engagement` with source `agent_inferred` (add `--human-chose-mode` only when
+  the analyst picked the mode, which records source `human`); without them, put `set_engagement` first
   in the list.
 - **Limits.** At most 100 calls and 1 MB of input. `--stop-on-error` stops at
   the first failure. There are no credential flags. An `approval` argument in a

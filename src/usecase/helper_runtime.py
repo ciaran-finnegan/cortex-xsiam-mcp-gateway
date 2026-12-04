@@ -50,6 +50,7 @@ from usecase.xql_discovery import (
     extract_xql_rows,
     parse_dataset_reply,
 )
+from usecase.xql_errors import UPSTREAM_SERVER_ERROR, xql_error_details
 from usecase.xql_executor import run_xql_query
 from usecase.xql_results import bound_result_rows
 
@@ -102,6 +103,28 @@ class HelperRun:
         self.spent += 1
 
 
+class HelperUpstreamError(Exception):
+    """XSIAM failed a helper query with a server error or a transport failure.
+
+    The executor retries only a start that never reached XSIAM; the audit event gets the details through
+    the tool call's shared holder in ``xql_errors``, even when the query ran under ``asyncio.gather``.
+
+    Raised instead of returning no rows, so a helper never reports an upstream fault as absence.
+    """
+
+    def __init__(self, response: dict[str, Any]):
+        super().__init__(UPSTREAM_SERVER_ERROR)
+        self.details = xql_error_details(response)
+
+
+def upstream_error_response(error: HelperUpstreamError, run: HelperRun | None = None) -> dict[str, Any]:
+    """Return the upstream failure in the same shape query_dataset uses, with the queries already run."""
+    response: dict[str, Any] = {"success": False, "error": UPSTREAM_SERVER_ERROR, **error.details}
+    if run is not None:
+        response["provenance"] = run.provenance()
+    return response
+
+
 def refusal_response(refusal: CostGuardRefusal, run: HelperRun | None = None) -> dict[str, Any]:
     """Return the cost guard's structured refusal as the helper's result, with the queries already run.
 
@@ -132,6 +155,11 @@ async def execute_query(run: HelperRun, xql: str, limit: int, timeframe: QueryTi
         run.queries.append(record)
         raise
     record["query_id"] = response.get("query_id")
+    if response.get("class") == UPSTREAM_SERVER_ERROR:
+        record["error"] = True
+        record["error_class"] = UPSTREAM_SERVER_ERROR
+        run.queries.append(record)
+        raise HelperUpstreamError(response)
     return response
 
 
@@ -273,8 +301,14 @@ async def run_generated_xql(
     return rows
 
 
-async def run_plan(run: HelperRun, plan: DatasetQueryPlan, purpose: str) -> list[dict[str, Any]]:
+async def run_plan(
+    run: HelperRun, plan: DatasetQueryPlan, purpose: str, *, meta: dict[str, Any] | None = None
+) -> list[dict[str, Any]]:
     """Execute one typed plan under policy and output budgets. Returns bounded rows; errors return [].
+
+    When ``meta`` is given, it receives ``has_more``: true when the rows reached the plan's limit or
+    the response budget cut them. It means more rows may exist, not that they do: a result of exactly
+    the limit is complete but still sets it.
 
     The plan must carry a timeframe: the gateway applies no default window, so a helper that
     builds a plan without one is a programming error, not a query to run.
@@ -290,11 +324,14 @@ async def run_plan(run: HelperRun, plan: DatasetQueryPlan, purpose: str) -> list
         record["error"] = True
         run.queries.append(record)
         return []
+    raw_rows = extract_xql_rows(response)
     rows, _budget = bound_result_rows(
-        extract_xql_rows(response)[: compiled.page_limit],
+        raw_rows[: compiled.page_limit],
         hidden_fields=compiled.hidden_fields,
         allowed_fields=_output_fields(plan),
     )
+    if meta is not None:
+        meta["has_more"] = len(raw_rows) >= compiled.page_limit or len(rows) < min(len(raw_rows), compiled.page_limit)
     record["returned"] = len(rows)
     run.queries.append(record)
     return rows

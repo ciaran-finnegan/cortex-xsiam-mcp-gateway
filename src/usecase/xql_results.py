@@ -5,6 +5,67 @@ from config.config import get_config
 
 TRUNCATION_MARKER = "...<truncated>"
 
+# Fixed gateway text, never built from row content: it is read by the agent.
+INCOMPLETE_RESULT_WARNING = (
+    "INCOMPLETE RESULT: more rows or groups matched than this response returns. Do not conclude that an "
+    "event, value or entity is absent because it is not in these rows. Narrow the filter or timeframe, "
+    "aggregate with a count, or follow the continuation."
+)
+# For a query run without a lookahead row: reaching the limit does not prove more rows exist.
+POSSIBLY_INCOMPLETE_RESULT_WARNING = (
+    "POSSIBLY INCOMPLETE RESULT: this result reached its row limit, so more rows or groups may exist that it "
+    "does not return. Do not conclude that an event, value or entity is absent because it is not in these "
+    "rows. Raise the limit, narrow the filter or timeframe, or aggregate with a count."
+)
+
+
+def completeness_fields(
+    *,
+    fetched: int,
+    page_limit: int,
+    returned: int,
+    lookahead: bool,
+    response_data: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Return the warning, ``has_more`` and ``total_matches`` fields for a row-returning result.
+
+    ``fetched`` is the number of rows XSIAM returned, ``page_limit`` the rows the caller asked for, and
+    ``returned`` the rows left after the response budget. With ``lookahead`` the query fetched one row
+    more than the page, so ``fetched > page_limit`` proves more rows exist. Without it, a result that
+    reaches the limit is reported as possibly incomplete (``has_more_certain`` false and a "may" warning),
+    since it can also be exactly complete. ``total_matches`` is a count, never row
+    content: ``relation`` ``eq`` is exact, ``gte`` a lower bound. XSIAM's ``number_of_results`` counts
+    results after the query's own limit stage, so it raises the bound but cannot replace a count.
+    """
+    if lookahead:
+        has_more = fetched > page_limit
+    else:
+        has_more = fetched >= page_limit
+    budget_cut = returned < min(fetched, page_limit)
+    reported = 0
+    reply = (response_data or {}).get("reply")
+    if isinstance(reply, dict) and isinstance(reply.get("number_of_results"), int) and not isinstance(
+        reply.get("number_of_results"), bool
+    ):
+        reported = max(reply["number_of_results"], 0)
+    # XSIAM reporting more results than it sent proves rows are missing, whatever the limit says.
+    reported_more = reported > min(fetched, page_limit)
+    exact = not has_more and not reported_more
+    total = {"value": fetched if exact else max(fetched, reported), "relation": "eq" if exact else "gte"}
+    # Certain when the lookahead row arrived, XSIAM reported more results, or the response budget cut rows.
+    certain = (lookahead and has_more) or reported_more or budget_cut
+    fields: dict[str, Any] = {}
+    if certain:
+        fields["incomplete_result_warning"] = INCOMPLETE_RESULT_WARNING
+    elif has_more:
+        fields["incomplete_result_warning"] = POSSIBLY_INCOMPLETE_RESULT_WARNING
+    fields["has_more"] = has_more or budget_cut or reported_more
+    if fields["has_more"]:
+        # False when the result only reached its limit: more rows may exist, or the result may be exactly complete.
+        fields["has_more_certain"] = certain
+    fields["total_matches"] = total
+    return fields
+
 
 def bound_result_rows(
     rows: list[dict[str, Any]],

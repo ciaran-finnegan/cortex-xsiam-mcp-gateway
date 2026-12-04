@@ -40,6 +40,10 @@ def parse_batch_input(text: str) -> list[BatchCall]:
         parsed = json.loads(text)
     except json.JSONDecodeError as e:
         raise BatchInputError(f"Batch input is not valid JSON: {e.msg}") from e
+    except RecursionError as e:
+        raise BatchInputError("Batch input is nested too deeply") from e
+    except ValueError as e:
+        raise BatchInputError("Batch input could not be parsed as JSON") from e
     if not isinstance(parsed, list) or not parsed:
         raise BatchInputError("Batch input must be a non-empty JSON list of {tool, args} objects")
     if len(parsed) > MAX_BATCH_CALLS:
@@ -86,16 +90,19 @@ async def run_batch(
     case_id: str | None = None,
     stop_on_error: bool = False,
     batch_id: str | None = None,
+    engagement_source: str = "agent_inferred",
 ) -> dict[str, Any]:
     """Run the calls in order in one session, so one engagement and one spend ledger cover them all.
 
     With ``mode`` the batch first calls ``set_engagement`` like any other call (audited, same
-    policy); otherwise the engagement comes from a ``set_engagement`` call in the list.
+    policy); otherwise the engagement comes from a ``set_engagement`` call in the list. The
+    engagement source defaults to ``agent_inferred``: batch is driven by agents with a shell, so it
+    never claims a person chose the mode unless the caller says so explicitly.
     """
     batch_id = batch_id or str(uuid.uuid4())
     planned = list(calls)
     if mode:
-        engagement_args: dict[str, Any] = {"mode": mode, "source": "human"}
+        engagement_args: dict[str, Any] = {"mode": mode, "source": engagement_source}
         if case_id:
             engagement_args["case_id"] = case_id
         planned.insert(0, BatchCall(tool="set_engagement", args=engagement_args))

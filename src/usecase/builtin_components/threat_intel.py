@@ -21,9 +21,11 @@ from usecase.cost_guard import APPROVAL_ARGUMENT_DESCRIPTION, CostGuardRefusal
 from usecase.dataset_query import DatasetQueryPlan, QueryFilter, QueryTimeframe
 from usecase.helper_runtime import (
     HelperRun,
+    HelperUpstreamError,
     discovered_field_names,
     refusal_response,
     run_plan,
+    upstream_error_response,
     window_timeframe,
 )
 from usecase.identity import resolve_mcp_context
@@ -189,6 +191,8 @@ async def threat_intel_lookup(
         return response
     except CostGuardRefusal as e:
         return refusal_response(e, run)
+    except HelperUpstreamError as e:
+        return upstream_error_response(e, run)
     except (ValueError, DatasetAuthorizationError) as e:
         return {"success": False, "error": str(e), **({"provenance": run.provenance()} if run else {})}
     except Exception as e:

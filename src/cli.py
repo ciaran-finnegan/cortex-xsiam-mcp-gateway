@@ -13,7 +13,7 @@ import zipfile
 
 import requests
 
-from batch import BatchInputError, parse_batch_input, run_batch
+from batch import MAX_BATCH_INPUT_BYTES, BatchInputError, parse_batch_input, run_batch
 from config.config import get_config, reload_config
 from main import async_main, initialize_mcp_server
 from pkg.setup_logging import setup_logging
@@ -107,6 +107,14 @@ def setup_commands(subparsers: argparse._SubParsersAction):
         choices=['incident_response', 'threat_hunt', 'operations'],
         help='Set the engagement mode before the first call. Omit it to set the engagement from a set_engagement call in the list.',
     )
+    batch_parser.add_argument(
+        '--human-chose-mode',
+        action='store_true',
+        help=(
+            'Record the --mode engagement as chosen by a person (source "human"). Use it only when the analyst '
+            'picked the mode. Without it the engagement is recorded as agent_inferred. Needs --mode.'
+        ),
+    )
     batch_parser.add_argument('--case-id', default=None, help='Case identifier for the engagement. Needs --mode.')
     batch_parser.add_argument('--stop-on-error', action='store_true', help='Stop at the first call that fails or is denied.')
     batch_parser.set_defaults(func=run_batch_command)
@@ -190,8 +198,8 @@ async def start_server(args: argparse.Namespace):
 
 async def run_batch_command(args: argparse.Namespace):
     """Contains the logic for the 'batch' command. Exits 1 if any call fails or is denied, 2 on bad input or setup."""
-    if args.case_id and not args.mode:
-        logger.error("[Python] Error: --case-id needs --mode.")
+    if (args.case_id or getattr(args, 'human_chose_mode', False)) and not args.mode:
+        logger.error("[Python] Error: --case-id and --human-chose-mode need --mode.")
         sys.exit(2)
     # Credentials are read from the environment only, as the server does. None are taken from arguments.
     current = reload_config()
@@ -201,12 +209,15 @@ async def run_batch_command(args: argparse.Namespace):
         )
         sys.exit(2)
     try:
+        # Read one byte past the cap so an oversized or endless input is refused without being held in memory.
         if args.input == '-':
-            text = sys.stdin.read()
+            raw = sys.stdin.buffer.read(MAX_BATCH_INPUT_BYTES + 1)
         else:
-            with open(args.input, encoding='utf-8') as handle:
-                text = handle.read()
-        calls = parse_batch_input(text)
+            with open(args.input, 'rb') as handle:
+                raw = handle.read(MAX_BATCH_INPUT_BYTES + 1)
+        if len(raw) > MAX_BATCH_INPUT_BYTES:
+            raise BatchInputError(f"Batch input exceeds {MAX_BATCH_INPUT_BYTES} bytes")
+        calls = parse_batch_input(raw.decode('utf-8'))
     except (BatchInputError, OSError, UnicodeDecodeError) as error:
         logger.error(f"[Python] Error: {error}")
         sys.exit(2)
@@ -215,7 +226,11 @@ async def run_batch_command(args: argparse.Namespace):
         server = await initialize_mcp_server(
             current.papi_auth_header_key, current.papi_auth_id_key, current.papi_url_env_key
         )
-        report = await run_batch(server, calls, mode=args.mode, case_id=args.case_id, stop_on_error=args.stop_on_error)
+        report = await run_batch(server, calls, mode=args.mode,
+            case_id=args.case_id,
+            stop_on_error=args.stop_on_error,
+            engagement_source='human' if getattr(args, 'human_chose_mode', False) else 'agent_inferred',
+        )
     except Exception as error:
         logger.error(f"[Python] Batch could not run: {type(error).__name__}: {error}")
         sys.exit(2)

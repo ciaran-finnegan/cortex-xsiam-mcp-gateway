@@ -25,10 +25,12 @@ from usecase.entity_resolution import EntityTerm, Resolution, parse_entity, reso
 from usecase.helper_runtime import (
     DEFAULT_WINDOW_HOURS,
     HelperRun,
+    HelperUpstreamError,
     discovered_field_names,
     refusal_response,
     run_plan,
     select_datasets,
+    upstream_error_response,
     verified_roles,
     window_timeframe,
 )
@@ -159,6 +161,7 @@ async def _add_samples(run: HelperRun, summary: dict[str, Any], timeframe) -> No
         for name in plan_parts["roles"].get(role, [])[:1]:
             if name not in fields and len(fields) < 8:
                 fields.append(name)
+    meta: dict[str, Any] = {}
     summary["samples"] = await run_plan(
         run,
         DatasetQueryPlan(
@@ -172,7 +175,10 @@ async def _add_samples(run: HelperRun, summary: dict[str, Any], timeframe) -> No
             limit=MAX_SAMPLE_ROWS,
         ),
         "recent_samples",
+        meta=meta,
     )
+    # The samples are the most recent records only; more may match.
+    summary["samples_has_more"] = bool(meta.get("has_more"))
 
 
 async def entity_activity(
@@ -223,7 +229,7 @@ async def entity_activity(
             return_exceptions=True,
         )
         for result in results:
-            if isinstance(result, (DatasetAuthorizationError, ValueError, CostGuardRefusal)):
+            if isinstance(result, (DatasetAuthorizationError, ValueError, CostGuardRefusal, HelperUpstreamError)):
                 raise result
             if isinstance(result, BaseException):
                 logger.warning("entity_activity dataset summary failed: %s", type(result).__name__)
@@ -259,6 +265,8 @@ async def entity_activity(
         return response
     except CostGuardRefusal as e:
         return refusal_response(e, run)
+    except HelperUpstreamError as e:
+        return upstream_error_response(e, run)
     except (ValueError, DatasetAuthorizationError) as e:
         return {"success": False, "error": str(e), **({"provenance": run.provenance()} if run else {})}
     except CatalogueError:

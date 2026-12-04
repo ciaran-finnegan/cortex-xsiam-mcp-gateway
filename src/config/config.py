@@ -175,6 +175,18 @@ class Settings(BaseSettings):
         4,
         validation_alias="XQL_MAX_CONCURRENT_QUERIES",
     )
+    xql_start_retry_attempts: int = Field(
+        1,
+        ge=0,
+        le=2,
+        validation_alias="XQL_START_RETRY_ATTEMPTS",
+    )
+    xql_start_retry_backoff_seconds: float = Field(
+        2.0,
+        ge=0,
+        le=30,
+        validation_alias="XQL_START_RETRY_BACKOFF_SECONDS",
+    )
     xql_max_query_chars: int = Field(
         32768,
         validation_alias="XQL_MAX_QUERY_CHARS",
@@ -234,6 +246,11 @@ class Settings(BaseSettings):
     )
     cost_guard_daily_quota_units: float = Field(0.0, ge=0, validation_alias="COST_GUARD_DAILY_QUOTA_UNITS")
     cost_guard_quota_stale_seconds: int = Field(300, ge=0, validation_alias="COST_GUARD_QUOTA_STALE_SECONDS")
+    cost_guard_low_quota_warning_units: float = Field(
+        0.0,
+        ge=0,
+        validation_alias="COST_GUARD_LOW_QUOTA_WARNING_UNITS",
+    )
     cost_guard_elicitation_enabled: bool = Field(True, validation_alias="COST_GUARD_ELICITATION_ENABLED")
     cost_guard_elicitation_timeout_seconds: int = Field(
         120,

@@ -322,6 +322,12 @@ async def test_engagement_tools_round_trip_and_record_facts_against_executed_que
     assert current["session_spend"]["query_count"] == 1
     assert current["session_spend"]["units"] == 0.25
     assert current["case_store"] == "disabled"
+    # The tenant-wide quota position, numbers only, with the mode's reserve.
+    reserve = set_result["mode_policy"]["reserve_units"]
+    assert current["tenant_quota"]["remaining_units"] == 40.0
+    assert current["tenant_quota"]["reserve_units"] == reserve
+    assert current["tenant_quota"]["usable_units"] == max(40.0 - reserve, 0.0)
+    assert query["quota"]["reserve_units"] == reserve and query["quota"]["usable_units"] == max(40.0 - reserve, 0.0)
     assert log["source"] == "session"
     assert [item["key"] for item in log["facts"]] == ["c2.ip"]
     entry = log["queries"][0]

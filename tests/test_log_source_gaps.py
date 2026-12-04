@@ -148,6 +148,21 @@ async def test_unlisted_tenant_is_unknown_not_missing(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_unlisted_tenant_domain_entry_is_unknown_not_not_available(monkeypatch):
+    fake = FakeXsiam()
+    _install(monkeypatch, fake, [AUDIT], [AUDIT], {"incident_response": ["domain:email"]})
+
+    async def broken(ctx):
+        raise ValueError("no listing")
+
+    monkeypatch.setattr(helper_runtime, "get_fetcher", broken)
+
+    rows = _by_source(await health.dataset_health(_ctx(), check_expected=True))
+
+    assert rows["domain:email"]["status"] == "unknown"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "raw",
     ["not json", "[]", '{"nope": ["x"]}', '{"incident_response": "x"}', '{"incident_response": ["domain:nope"]}', '{"incident_response": ["bad name"]}'],

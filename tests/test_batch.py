@@ -7,6 +7,7 @@ import pytest
 import cli
 from batch import (
     MAX_BATCH_CALLS,
+    MAX_BATCH_INPUT_BYTES,
     BatchCall,
     BatchInputError,
     parse_batch_input,
@@ -156,7 +157,7 @@ async def test_command_refuses_to_run_without_environment_credentials(monkeypatc
         monkeypatch.delenv(name, raising=False)
     path = tmp_path / "calls.json"
     path.write_text('[{"tool": "get_engagement"}]')
-    args = cli.argparse.Namespace(input=str(path), mode=None, case_id=None, stop_on_error=False)
+    args = cli.argparse.Namespace(input=str(path), mode=None, case_id=None, stop_on_error=False, human_chose_mode=False)
 
     with pytest.raises(SystemExit) as exit_info:
         await cli.run_batch_command(args)
@@ -179,3 +180,92 @@ def test_json_string_failures_count_as_failed_calls():
     assert denied["ok"] is False and denied["result"]["error"] == "Dataset not allowed"
     assert fine["ok"] is True and fine["result"]["rows"] == []
     assert plain["ok"] is True and plain["result"] == "not json"
+
+
+@pytest.mark.asyncio
+async def test_mode_engagement_is_agent_inferred_unless_a_person_chose_it(server_factory, events):
+    server = await server_factory()
+    report = await run_batch(server, _calls("get_engagement"), mode="operations")
+    assert report["results"][1]["result"]["engagement"]["source"] == "agent_inferred"
+
+    server = await server_factory()
+    report = await run_batch(server, _calls("get_engagement"), mode="operations", engagement_source="human")
+    assert report["results"][1]["result"]["engagement"]["source"] == "human"
+
+
+def test_human_chose_mode_flag_is_explicit_and_off_by_default():
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    cli.setup_commands(parser.add_subparsers(dest="command"))
+    assert parser.parse_args(["batch", "--mode", "operations"]).human_chose_mode is False
+    assert parser.parse_args(["batch", "--mode", "operations", "--human-chose-mode"]).human_chose_mode is True
+
+
+def test_deeply_nested_json_is_a_batch_input_error():
+    with pytest.raises(BatchInputError, match="nested too deeply"):
+        parse_batch_input("[" * 200_000)
+
+
+def _env_credentials(monkeypatch):
+    monkeypatch.setenv("CORTEX_MCP_PAPI_URL", "https://api.example.test")
+    monkeypatch.setenv("CORTEX_MCP_PAPI_AUTH_ID", "1")
+    monkeypatch.setenv("CORTEX_MCP_PAPI_AUTH_HEADER", "test-key")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("content", ["[" * 200_000, "x" * (MAX_BATCH_INPUT_BYTES + 1)])
+async def test_command_exits_2_on_nested_or_oversize_input(monkeypatch, tmp_path, content):
+    _env_credentials(monkeypatch)
+    path = tmp_path / "calls.json"
+    path.write_text(content)
+    args = cli.argparse.Namespace(input=str(path), mode=None, case_id=None, stop_on_error=False, human_chose_mode=False)
+
+    with pytest.raises(SystemExit) as exit_info:
+        await cli.run_batch_command(args)
+
+    assert exit_info.value.code == 2
+
+
+@pytest.mark.asyncio
+async def test_oversize_stdin_is_read_only_up_to_the_cap(monkeypatch):
+    import io
+
+    _env_credentials(monkeypatch)
+
+    class Endless(io.RawIOBase):
+        total = 0
+
+        def readable(self):
+            return True
+
+        def readinto(self, buffer):
+            buffer[:] = b"x" * len(buffer)
+            Endless.total += len(buffer)
+            return len(buffer)
+
+    stdin = type("Stdin", (), {"buffer": io.BufferedReader(Endless(), buffer_size=65536)})()
+    monkeypatch.setattr(cli.sys, "stdin", stdin)
+    args = cli.argparse.Namespace(input="-", mode=None, case_id=None, stop_on_error=False, human_chose_mode=False)
+
+    with pytest.raises(SystemExit) as exit_info:
+        await cli.run_batch_command(args)
+
+    assert exit_info.value.code == 2
+    assert Endless.total < MAX_BATCH_INPUT_BYTES + 200_000
+
+
+def test_cost_guard_and_script_events_carry_the_batch_id():
+    from entities.MCPContext import MCPContext
+    from usecase import audit
+
+    principal = MCPContext(auth_headers={}, principal_id="p", groups=("Tier1",), mode="operations")
+    common = {"decision": "deny", "outcome": "refused", "principal": principal, "details": {}}
+    with audit.batch_audit_scope("batch-x") as tag:
+        tag["call_index"] = 3
+        cost = audit.create_cost_guard_audit_event(tool="query_dataset", **common)
+        script = audit.create_script_run_audit_event(tool="run_script", **common)
+    outside = audit.create_cost_guard_audit_event(tool="query_dataset", **common)
+
+    assert cost["batch"] == script["batch"] == {"id": "batch-x", "call_index": 3}
+    assert "batch" not in outside

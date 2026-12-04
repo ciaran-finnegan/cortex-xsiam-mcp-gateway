@@ -35,10 +35,12 @@ from usecase.engagement import ENGAGEMENT_MODES
 from usecase.helper_runtime import (
     DEFAULT_WINDOW_HOURS,
     HelperRun,
+    HelperUpstreamError,
     allowed_dataset_names,
     execute_query,
     refusal_response,
     run_plan,
+    upstream_error_response,
     window_timeframe,
 )
 from usecase.identity import resolve_mcp_context
@@ -239,10 +241,11 @@ async def _expected_source_report(run: HelperRun, window_hours: int) -> dict[str
         if entry.startswith(DOMAIN_PREFIX):
             domain = entry[len(DOMAIN_PREFIX) :]
             found = [name for name in names if catalogue.resolve(name).entry.domain == domain]
-            if not found:
-                rows.append({"expected": entry, "status": "not_available", "detail": "No dataset in this domain is available to you."})
-            elif not tenant_listed:
+            if not tenant_listed:
+                # Without the tenant list the names come from policy, so absence proves nothing.
                 rows.append({"expected": entry, **unlisted})
+            elif not found:
+                rows.append({"expected": entry, "status": "not_available", "detail": "No dataset in this domain is available to you."})
             else:
                 for name in found[:2]:
                     row = {"expected": entry, "dataset": name}
@@ -353,7 +356,7 @@ async def dataset_health(
             *(_check_dataset(run, target, clamped_hours, include_samples) for target in targets), return_exceptions=True
         )
         for report in reports:
-            if isinstance(report, (DatasetAuthorizationError, ValueError, CostGuardRefusal)):
+            if isinstance(report, (DatasetAuthorizationError, ValueError, CostGuardRefusal, HelperUpstreamError)):
                 raise report
             if isinstance(report, BaseException):
                 logger.warning("dataset_health check failed: %s", type(report).__name__)
@@ -372,6 +375,8 @@ async def dataset_health(
         return refusal_response(e, run)
     except ExpectedSourcesError as e:
         return {"success": False, "error": f"{e}; contact the gateway operator."}
+    except HelperUpstreamError as e:
+        return upstream_error_response(e, run)
     except (ValueError, DatasetAuthorizationError) as e:
         return {"success": False, "error": str(e), **({"provenance": run.provenance()} if run else {})}
     except CatalogueError:

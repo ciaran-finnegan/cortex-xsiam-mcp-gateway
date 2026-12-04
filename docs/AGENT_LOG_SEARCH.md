@@ -160,11 +160,29 @@ mechanism is privileged. Privileged raw XQL must end with a numeric
 `query_dataset` returns rows plus:
 
 - `returned` and `has_more`;
+- `total_matches`, `{"value": N, "relation": "eq" | "gte"}`: `eq` is the exact
+  count of matching rows or groups, `gte` a lower bound when the result was cut;
+- `incomplete_result_warning`, the first key of the result, only when the result
+  was cut at the limit or by the response budget;
 - continuation availability/reason;
 - query ID, query hash, and frozen timeframe provenance;
 - XSIAM quota/cost metadata when supplied upstream;
 - truncation counts and response-budget status;
 - `content_trust=untrusted_data`.
+
+`query_dataset`, `continue_dataset_query` and `search_logs` fetch one row or group
+beyond the requested limit and drop it, so `has_more` is exact.
+`execute_xql_query` runs the analyst's query as written, so a result that reaches
+its own `| limit N` is reported as possibly incomplete (`has_more: true`,
+`has_more_certain: false`, `relation: "gte"`) with a warning that says rows may be
+missing, since the result may also be exactly complete. `has_more_certain` is true
+when the lookahead row arrived, XSIAM reported more results than it returned, or
+the response budget cut rows.
+`entity_activity` marks each dataset's samples with `samples_has_more` when they
+reach the sample limit; more samples may exist, and a set of exactly the limit
+also sets it. The warning text is fixed by the gateway, never built from
+row content. XSIAM's `number_of_results` counts results after the query's limit
+stage, so a total beyond the limit needs a `count` aggregate.
 
 The gateway removes unrequested columns even if XSIAM returns them and truncates
 oversized values. Agents should disclose truncation or incomplete pagination
