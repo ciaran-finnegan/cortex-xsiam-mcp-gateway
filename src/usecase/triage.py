@@ -1197,8 +1197,7 @@ def describe_zip(path: Path, max_bytes: int) -> tuple[str, list[dict[str, Any]]]
                     f"the retrieved zip has more than {MAX_ZIP_MEMBERS} members, so it cannot be fully checked"
                 )
             for info in infos:
-                if info.is_dir():
-                    continue
+                # Directory entries are read and CRC-checked too: a name ending in "/" can still carry data.
                 if info.file_size > budget:
                     raise script_run.ScriptFileError(
                         "the retrieved zip expands beyond FILE_RETRIEVAL_MAX_FILE_BYTES, so it cannot be fully checked"
@@ -1212,6 +1211,8 @@ def describe_zip(path: Path, max_bytes: int) -> tuple[str, list[dict[str, Any]]]
                             raise script_run.ScriptFileError("a zip member is larger than it declares")
                         member_digest.update(chunk)
                 budget -= read
+                if info.is_dir() and read == 0:
+                    continue
                 members.append(
                     {
                         "name": script_run._short_text(info.filename, 255),

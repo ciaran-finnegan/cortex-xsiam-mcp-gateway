@@ -999,3 +999,37 @@ async def test_omitted_alerts_do_not_assume_total_count_semantics(monkeypatch, f
     result = await get_case_details(_ctx(), case_id=CASE_ID, max_alerts=limit)
 
     assert result["alerts_omitted"] == expected
+
+
+@pytest.mark.asyncio
+async def test_corrupt_directory_entry_fails_the_download_and_keeps_a_good_result(
+    monkeypatch, fetcher, download, audit_events, results_dir
+):
+    ctx = _ctx()
+    await _approved(ctx)
+    assert (await retrieve_endpoint_files(ctx, action_id=ACTION_ID))["files"]["saved"] is True
+    corrupt = _corrupt(_archive({"ordinary.txt": b"good", "directory/": b"CORRUPT-PAYLOAD"}), b"CORRUPT-PAYLOAD")
+    monkeypatch.setattr(
+        script_run,
+        "_download_client",
+        lambda: httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda request: httpx.Response(200, content=corrupt)),
+            follow_redirects=False,
+        ),
+    )
+
+    again = await retrieve_endpoint_files(ctx, action_id=ACTION_ID)
+
+    assert again["files"]["saved"] is False
+    saved = results_dir / f"file-retrieval-{ACTION_ID}-{ENDPOINT}.zip"
+    assert saved.read_bytes() == ZIP and sorted(path.name for path in results_dir.iterdir()) == [saved.name]
+    assert (audit_events[-1]["decision"], audit_events[-1]["outcome"]) == ("download", "error")
+
+
+def test_empty_directory_entries_are_checked_but_not_listed(tmp_path):
+    path = tmp_path / "staged.zip"
+    path.write_bytes(_archive({"folder/": b"", "folder/file.txt": b"content"}))
+
+    _, members = triage.describe_zip(path, 1024)
+
+    assert [member["name"] for member in members] == ["folder/file.txt"]
