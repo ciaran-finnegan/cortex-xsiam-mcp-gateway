@@ -223,6 +223,43 @@ def create_script_run_audit_event(
     }
 
 
+def create_triage_audit_event(
+    *,
+    decision: str,
+    outcome: str,
+    principal: MCPContext,
+    tool: str,
+    details: dict[str, Any],
+) -> dict[str, Any]:
+    """Build a triage tool event: case details, playbook-run lookup and endpoint file retrieval.
+
+    Callers pass identifiers, counts, requested paths, sizes and hashes only: never file
+    content, alert or war-room text, approval text, a download link or credentials.
+    """
+    config = get_config()
+    return {
+        "schema_version": "1.0",
+        "event_type": "cortex_xsiam_mcp.triage",
+        "event_id": str(uuid.uuid4()),
+        "timestamp": datetime.now(UTC).isoformat(),
+        "service": "cortex-xsiam-mcp-gateway",
+        "decision": decision,
+        "outcome": outcome,
+        "tool": tool,
+        "transport": config.mcp_transport,
+        "principal": {
+            "id": principal.principal_id,
+            "groups": list(principal.groups),
+        },
+        "engagement": {
+            "mode": principal.mode,
+            "case_id": principal.case_id,
+            "source": principal.engagement_source,
+        },
+        "triage": {key: value for key, value in details.items() if value is not None},
+    }
+
+
 MAX_LEARNING_AUDIT_CHANGES = 100
 
 

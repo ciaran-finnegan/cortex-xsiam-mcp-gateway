@@ -44,6 +44,8 @@ SCOPE_LISTS: tuple[str, ...] = ("iocs", "internal", "front_ends", "servers")
 # table, so an ENGAGEMENT_MODE_POLICY override of heavy_tools_hidden cannot expose them elsewhere.
 SCRIPT_RUN_TOOL_NAMES: tuple[str, ...] = ("list_endpoint_scripts", "run_endpoint_script", "get_endpoint_script_run")
 SCRIPT_RUN_MODES: tuple[str, ...] = ("incident_response", "threat_hunt")
+# Endpoint file retrieval starts actions on endpoints, so it has the same mode lock as script runs.
+FILE_RETRIEVAL_TOOL_NAMES: tuple[str, ...] = ("retrieve_endpoint_files",)
 
 MAX_NOTES_CHARS = 2000
 MAX_FACT_VALUE_CHARS = 1024
@@ -167,6 +169,7 @@ def hidden_tools_for_mode(mode: str) -> frozenset[str]:
     hidden = set(get_mode_policy(mode).heavy_tools_hidden)
     if mode not in SCRIPT_RUN_MODES:
         hidden.update(SCRIPT_RUN_TOOL_NAMES)
+        hidden.update(FILE_RETRIEVAL_TOOL_NAMES)
     return frozenset(hidden)
 
 

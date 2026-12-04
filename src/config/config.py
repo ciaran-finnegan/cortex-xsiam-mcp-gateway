@@ -299,6 +299,20 @@ class Settings(BaseSettings):
         validation_alias="SCRIPT_RUN_RECORD_RETENTION_DAYS",
     )
 
+    # --- Endpoint File Retrieval Settings ---
+    file_retrieval_enabled: bool = Field(False, validation_alias="FILE_RETRIEVAL_ENABLED")
+    file_retrieval_groups: str = Field("", validation_alias="FILE_RETRIEVAL_GROUPS")
+    file_retrieval_results_dir: str = Field("", validation_alias="FILE_RETRIEVAL_RESULTS_DIR")
+    file_retrieval_max_paths: int = Field(10, ge=1, le=20, validation_alias="FILE_RETRIEVAL_MAX_PATHS")
+    file_retrieval_max_file_bytes: int = Field(
+        52428800,
+        ge=1024,
+        le=1073741824,
+        validation_alias="FILE_RETRIEVAL_MAX_FILE_BYTES",
+    )
+    file_retrieval_denied_paths: str = Field("[]", validation_alias="FILE_RETRIEVAL_DENIED_PATHS")
+    file_retrieval_daily_max_actions: int = Field(10, ge=0, validation_alias="FILE_RETRIEVAL_DAILY_MAX_ACTIONS")
+
     # --- Tenant Pack and Learning Settings ---
     tenant_pack_dir: str = Field("", validation_alias="TENANT_PACK_DIR")
     learning_enabled: bool = Field(True, validation_alias="LEARNING_ENABLED")

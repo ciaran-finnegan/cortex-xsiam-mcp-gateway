@@ -3,7 +3,11 @@ from dataclasses import dataclass
 
 from config.config import get_config
 from entities.MCPContext import MCPContext
-from usecase.engagement import SCRIPT_RUN_TOOL_NAMES, hidden_tools_for_mode
+from usecase.engagement import (
+    FILE_RETRIEVAL_TOOL_NAMES,
+    SCRIPT_RUN_TOOL_NAMES,
+    hidden_tools_for_mode,
+)
 from usecase.log_policy import ToolAuthorizationError
 
 ALL_TOOLS = "*"
@@ -87,6 +91,8 @@ def script_run_refusal(context: MCPContext, tool_name: str) -> tuple[str, str] |
     The gate only narrows: it runs after group policy has allowed the tool. Run and result
     tools need an explicit SCRIPT_RUN_GROUPS membership as well as the tool policy grant.
     """
+    if tool_name in FILE_RETRIEVAL_TOOL_NAMES:
+        return file_retrieval_refusal(context, tool_name)
     if tool_name not in SCRIPT_RUN_TOOL_NAMES:
         return None
     if not get_config().script_run_enabled:
@@ -95,6 +101,26 @@ def script_run_refusal(context: MCPContext, tool_name: str) -> tuple[str, str] |
         granted = get_script_run_groups()
         if not any(group in granted for group in context.groups):
             return "group_required", "principal is not in a group listed in SCRIPT_RUN_GROUPS"
+    return None
+
+
+def get_file_retrieval_groups() -> tuple[str, ...]:
+    return tuple(group.strip() for group in get_config().file_retrieval_groups.split(",") if group.strip())
+
+
+def file_retrieval_refusal(context: MCPContext, tool_name: str) -> tuple[str, str] | None:
+    """Return (rule, reason) when the endpoint file retrieval gate refuses a tool, else None.
+
+    Like the script-run gate it only narrows: a ``*`` tool grant is not enough, the principal
+    must also be in a group named in FILE_RETRIEVAL_GROUPS, and there is no wildcard group.
+    """
+    if tool_name not in FILE_RETRIEVAL_TOOL_NAMES:
+        return None
+    if not get_config().file_retrieval_enabled:
+        return "disabled", "endpoint file retrieval is disabled (FILE_RETRIEVAL_ENABLED=false)"
+    granted = get_file_retrieval_groups()
+    if not any(group in granted for group in context.groups):
+        return "group_required", "principal is not in a group listed in FILE_RETRIEVAL_GROUPS"
     return None
 
 
