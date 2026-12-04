@@ -977,3 +977,25 @@ async def test_a_submission_across_utc_midnight_counts_once_on_the_new_day(monke
 
     assert (await _call(ctx, approval=APPROVAL))["success"] is True
     assert triage._daily_actions.get((owner, new_day)) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("total", "rows", "limit", "expected"),
+    [
+        (5, 1, 1, 4),  # A total above the rows returned proves alerts were withheld.
+        (1, 1, 1, None),  # Exactly at the limit, total no higher: XSIAM may have withheld more.
+        (None, 1, 1, None),
+        (1, 1, 20, 0),  # Fewer rows than asked for: nothing was withheld.
+        (None, 2, 20, 0),
+    ],
+)
+async def test_omitted_alerts_do_not_assume_total_count_semantics(monkeypatch, fetcher, total, rows, limit, expected):
+    block = {"data": [{"alert_id": str(70000 + index)} for index in range(rows)]}
+    if total is not None:
+        block["total_count"] = total
+    monkeypatch.setitem(CASE_REPLY, "reply", {"alerts": block, "file_artifacts": {"data": []}})
+
+    result = await get_case_details(_ctx(), case_id=CASE_ID, max_alerts=limit)
+
+    assert result["alerts_omitted"] == expected

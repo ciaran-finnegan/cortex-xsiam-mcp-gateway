@@ -367,23 +367,32 @@ async def case_details(ctx: Any, *, case_id: Any, max_alerts: Any = 20) -> dict[
         "case": {key: _text(incident.get(key)) for key in _CASE_FIELDS if incident.get(key) is not None},
         "alerts": alerts,
         "alerts_total": _number(alerts_block.get("total_count")),
-        "alerts_omitted": _omitted(alerts_block.get("total_count"), len(alerts)),
+        "alerts_omitted": _omitted(alerts_block.get("total_count"), len(alerts), len(raw_alerts), max_alerts),
         "file_artifacts": files,
         "file_artifacts_total": _number(files_block.get("total_count")),
-        "file_artifacts_omitted": _omitted(files_block.get("total_count"), len(files)),
+        "file_artifacts_omitted": _omitted(files_block.get("total_count"), len(files), len(raw_files), None),
         "content_trust": "untrusted_data",
         "trust_note": UNTRUSTED_NOTE,
     }
 
 
-def _omitted(total: Any, returned: int) -> int | None:
-    """Rows in the case that are not returned, from XSIAM's case-wide total_count.
+def _omitted(total: Any, returned: int, received: int, limit: int | None) -> int | None:
+    """Rows of the case that are not returned, or None when that cannot be known.
 
-    XSIAM applies ``alerts_limit`` itself, so the rows in the reply cannot show what was
-    left out. None when XSIAM gives no usable total: the count is then unknown, not zero.
+    The gateway does not rely on whether XSIAM's ``total_count`` covers the whole case or
+    only the rows sent. A total above the rows returned proves rows were withheld. Rows
+    received beyond the local cap were withheld here. Fewer rows than ``limit`` (the
+    ``alerts_limit`` sent) proves nothing was withheld upstream. A reply exactly at the limit,
+    or one with no usable total, is reported as unknown, not as complete.
     """
     count = _number(total)
-    return max(count - returned, 0) if count is not None and count >= 0 else None
+    if count is not None and count > returned:
+        return count - returned
+    if received > returned:
+        return received - returned
+    if limit is not None:
+        return 0 if received < limit else None
+    return 0 if count is not None and count >= 0 else None
 
 
 def _alert_view(item: dict[str, Any]) -> dict[str, Any]:

@@ -610,6 +610,9 @@ work with a read-only API key.
 - `get_case_details` calls `incidents/get_incident_extra_data` and returns a
   fixed field allowlist per alert (at most 50 alerts, command lines cut to 2048
   characters, other fields to 1024) and up to 100 file artifacts.
+  `alerts_omitted` is the number of the case's alerts not returned. It is `null`
+  when that cannot be known: XSIAM returned exactly `max_alerts` alerts and its
+  `total_count` is no higher. Ask again with a larger `max_alerts` to see more.
 - `get_alert_playbook_run` calls `GET /xsoar/public/v1/inv-playbook/<alert id>`
   and returns the tasks that ran (at most 200, sub-playbooks three levels
   deep). With `include_war_room=true` it also calls
