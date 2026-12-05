@@ -441,6 +441,86 @@ the key. Redirects are not followed. To reach a provider that does not speak thi
 format, implement the one-method `LabelProvider` interface in
 `src/intents/provider.py` and return it from `build_provider`.
 
+### Amazon Bedrock
+
+`INTENT_PROVIDER_KIND=bedrock` calls Anthropic Claude on Amazon Bedrock through the
+Converse API instead of a chat-completions URL. It refuses any model id that is not
+an Anthropic Claude model or a cross-region inference profile for one
+(`au.anthropic.claude-opus-5-5`, `global.anthropic.claude-sonnet-5-5`), and refuses
+ARNs, which carry an account id and do not say which model they serve.
+
+| Setting | Meaning |
+| --- | --- |
+| `INTENT_PROVIDER_KIND` | `bedrock`. |
+| `INTENT_PROVIDER_MODEL` | Model or inference profile id. |
+| `INTENT_BEDROCK_REGION` | Region to call, `ap-southeast-2` by default. An `au.` profile serves from `ap-southeast-2` and `ap-southeast-4`. |
+| `INTENT_BEDROCK_ROLE_ARN` | Optional role to assume, for example a role in a separate AI account that allows only Claude inference profiles. |
+| `INTENT_BEDROCK_SESSION_NAME` | Role session name, `cortex-xsiam-intents` by default. |
+| `INTENT_PROVIDER_EXTRA_BODY` | Optional `{"max_tokens": N, "temperature": T, "top_p": P, "stop_sequences": [...]}`. `max_tokens` defaults to `4096`; nothing else is accepted. |
+| `INTENT_PROVIDER_TIMEOUT_SECONDS` | Read timeout per call, as for the other adapter. |
+
+There is no key setting. Credentials come from boto3's default chain: on ECS that is
+the task role. With `INTENT_BEDROCK_ROLE_ARN` set, the task role is only the source:
+the provider calls `sts:AssumeRole` in the chosen region on the first model call
+(never while building the provider, and never in a dry run), asks for a one hour
+session, and botocore fetches a new one when fewer than 15 minutes remain, so a long
+run never signs with an expired session. `INTENT_PROVIDER_ENDPOINT` and
+`INTENT_PROVIDER_API_KEY` must be empty with this adapter, so nobody believes a
+static key is in use.
+
+Errors reach the report and the audit trail as AWS's error code only
+(`AccessDeniedException`, `ThrottlingException`, `AccessDenied` from STS), or the
+botocore exception class for credential and network failures (`NoCredentialsError`,
+`ReadTimeoutError`). A reply that stopped for any reason other than the end of its
+turn is counted as `stopped_<reason>`, for example `stopped_max_tokens`. Audit
+events carry `provider_host` (`bedrock-runtime.<region>.amazonaws.com`), `model` and
+the prompt hash, as for the other adapter. Throttling is retried up to three
+attempts by botocore before it counts as an error.
+
+IAM the role needs, with placeholders for your own account and profile:
+
+```json
+{
+  "Effect": "Allow",
+  "Action": ["bedrock:InvokeModel"],
+  "Resource": [
+    "arn:aws:bedrock:ap-southeast-2:<ai-account-id>:inference-profile/au.anthropic.claude-opus-5-5",
+    "arn:aws:bedrock:ap-southeast-2::foundation-model/anthropic.claude-opus-5-5",
+    "arn:aws:bedrock:ap-southeast-4::foundation-model/anthropic.claude-opus-5-5"
+  ]
+}
+```
+
+Its trust policy names the task role of the job, and the task role needs
+`sts:AssumeRole` on it. Converse is authorised by `bedrock:InvokeModel`.
+
+#### Running nightly on ECS
+
+The gateway and `python -m learner` still never start the pilot. An operator may
+choose to run it from a scheduled task they own, as a separate ECS task:
+
+1. A task definition from the gateway image, with the tenant pack on the same EFS
+   access point and user as the gateway, `PYTHONPATH=/app/src`, the settings above
+   and the XSIAM key settings `python -m intents sessions` needs (from Secrets
+   Manager, as for the gateway). Its task role is allowed `sts:AssumeRole` on the
+   Bedrock role and nothing else beyond what the learner already needs.
+2. One EventBridge Scheduler schedule per command, or one task that runs them in
+   order with a shell command override. For example, at 02:00 local time:
+
+   ```json
+   ["sh", "-c", "python -m intents sessions --days 1 --max-units 2 && python -m intents label --max-sessions 50"]
+   ```
+
+   Exit code `1` (stopped early or refused) and `2` (error) show as a failed task, so
+   alarm on stopped tasks with a non-zero exit code for this task family.
+3. Before the first scheduled run, run the same task once by hand with
+   `label --dry-run` and read `intents/dry_run.json`, so you know what will leave the
+   tenant. A dry run builds no AWS client.
+
+`--max-sessions` and `--max-units` cap each night; the provider stops a run after
+repeated errors (`stopped: provider_failing`). Leave `LEARNING_ENABLED=false` to stop
+every stage without changing the schedule.
+
 ### Reading the history
 
 `sessions` reuses the backfill's query path as the learner principal, so dataset

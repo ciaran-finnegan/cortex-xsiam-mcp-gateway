@@ -817,7 +817,9 @@ policy that covers the facts they revert.
 Read only by `python -m intents`, never by the gateway or the learner. See
 [Learning](LEARNING.md#intent-labelling-pilot). `TENANT_PACK_DIR` and
 `LEARNING_ENABLED` apply too. There is no default provider: with the first three
-unset, `python -m intents label` refuses to run.
+unset, `python -m intents label` refuses to run. `INTENT_PROVIDER_KIND=bedrock`
+needs only `INTENT_PROVIDER_MODEL`, see
+[Amazon Bedrock](LEARNING.md#amazon-bedrock).
 
 | Variable | Default | Description |
 | --- | --- | --- |
@@ -827,6 +829,10 @@ unset, `python -m intents label` refuses to run.
 | `INTENT_PROVIDER_AUTH_HEADER` | `Authorization` | Header for the credential. `Authorization` sends `Bearer <key>`; any other header sends the key as written. |
 | `INTENT_PROVIDER_EXTRA_BODY` | `{}` | JSON object merged into each request, for example `{"max_tokens": 800}`. Cannot replace `model` or `messages`. |
 | `INTENT_PROVIDER_TIMEOUT_SECONDS` | `120` | Read timeout per call. |
+| `INTENT_PROVIDER_KIND` | `chat_completions` | Adapter: `chat_completions` (the settings above) or `bedrock` (Amazon Bedrock Converse API). With `bedrock`, `INTENT_PROVIDER_ENDPOINT` and `INTENT_PROVIDER_API_KEY` must be empty, `INTENT_PROVIDER_MODEL` must be an Anthropic Claude model or inference profile id such as `au.anthropic.claude-opus-5-5` (ARNs are refused), and `INTENT_PROVIDER_EXTRA_BODY` may hold only `max_tokens` (default `4096`), `temperature`, `top_p` and `stop_sequences`. |
+| `INTENT_BEDROCK_REGION` | `ap-southeast-2` | Bedrock region. The endpoint follows from it; there is no URL setting. |
+| `INTENT_BEDROCK_ROLE_ARN` | empty | Optional IAM role to assume for Bedrock calls. Source credentials come from the default chain (the ECS task role, for example); no static key is configured. Assumed on the first call and refreshed before it expires. |
+| `INTENT_BEDROCK_SESSION_NAME` | `cortex-xsiam-intents` | Role session name, visible in CloudTrail in the role's account. 2 to 64 characters of `A-Za-z0-9+=,.@_-`. |
 | `INTENT_KEEP_LITERALS` | `ip,host` | Literal types sent as written: `ip`, `host`, `user`, `email`, `hash`, `uuid`, `number`, `duration`, `time`, `term`. All others become type tokens. Adding `term` sends free-text search terms, which can hold anything a person typed. |
 | `INTENT_SESSION_GAP_MINUTES` | `30` | Time between two of a person's queries that starts a new session. |
 
