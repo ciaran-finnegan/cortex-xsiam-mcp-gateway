@@ -5,21 +5,30 @@ This project follows a lightweight changelog format until stable releases begin.
 ## Unreleased
 
 - Response action tools, each feature off by default behind its own switch and
-  group list: `isolate_endpoint` and `unisolate_endpoint`
-  (`ENDPOINT_ISOLATION_*`), `quarantine_file` and `restore_file`
-  (`FILE_QUARANTINE_*`), `block_hash` and `allow_hash` (`HASH_EXCEPTIONS_*`),
-  `scan_endpoint` (`ENDPOINT_SCAN_*`), `update_case` (`CASE_UPDATE_*`) and
-  `update_alert` (`ALERT_UPDATE_*`), plus `get_endpoint_action_status` to follow
-  the actions that return an action id. Every call needs a `*`-proof group
-  grant, `incident_response` or `threat_hunt` mode, a reason and the analyst's
-  approval (elicitation, or a typed approval on an identical repeat within 15
-  minutes), within per-call and daily caps. Isolation shows each endpoint's
-  name, platform, last-seen time, users and isolation state before approval,
-  refuses one already in the requested state or with a change pending, and
-  honours an operator deny list of endpoint names. Hashes must be SHA-256;
-  case and alert updates accept only allow-listed fields and values. Each
-  write emits a `cortex_xsiam_mcp.response_action` audit event before and
-  after the XSIAM call. The PAPI client now reads a 204 reply as `{}`.
+  group list, with containment and undo switched separately:
+  `isolate_endpoint` (`ENDPOINT_ISOLATION_*`), `unisolate_endpoint`
+  (`ENDPOINT_RELEASE_*`), `quarantine_file` (`FILE_QUARANTINE_*`),
+  `restore_file` (`FILE_RESTORE_*`), `block_hash` (`HASH_BLOCKLIST_*`),
+  `allow_hash` (`HASH_ALLOWLIST_*`), `scan_endpoint` (`ENDPOINT_SCAN_*`),
+  `update_case` (`CASE_UPDATE_*`) and `update_alert` (`ALERT_UPDATE_*`), plus
+  `get_endpoint_action_status` to follow actions that return an action id.
+  Every call needs a `*`-proof group grant, `incident_response` or
+  `threat_hunt` mode, a reason and the analyst's approval, within per-call and
+  daily caps. Turning any feature on requires `AUDIT_LOG_FAIL_CLOSED=true` and a
+  write-capable `RESPONSE_ACTION_CREDENTIAL_PROFILE`; startup fails otherwise.
+  Approval previews read endpoints (name, platform, last seen, users, isolation
+  state), cases, alerts (name, severity, status, hosts) and, with a `case_id`,
+  hash file names and WildFire verdicts. `RESPONSE_ACTION_DENIED_ENDPOINT_NAMES`
+  refuses isolation, quarantine and restore on matching endpoints, and
+  quarantine refuses paths on the file retrieval deny list. Each write emits a
+  `cortex_xsiam_mcp.response_action` audit event before and after the XSIAM
+  call. The write tools are refused in `batch` input. The PAPI client now
+  reads a 204 reply as `{}`.
+- Security: when the client supports elicitation, a cancelled, timed-out or
+  failed approval prompt now refuses the request (`approval_cancelled`) for
+  endpoint scripts, file retrieval and response actions, instead of falling
+  back to a typed `approval` argument the model could write. `batch` input now
+  refuses `run_endpoint_script` and `retrieve_endpoint_files`.
 
 - `python -m intents propose`, phase 1 of the AI learner (#99): an operator-run
   command that reads engagement manifests, mined step pairs, replay scores and the

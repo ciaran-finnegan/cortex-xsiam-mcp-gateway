@@ -195,7 +195,7 @@ endpoint script events (`decision`, `outcome`, `tool`, `principal`,
 | --- | --- |
 | `decision` | `refused`, `read`, `elicitation`, `approved`, `submitted`, `status`, or `download`. |
 | `outcome` | `denied`, `approved`, `success`, `error`, `rejected`, or `unknown`; for elicitation as for script runs. |
-| `triage.rule` | Refusal rule, for example `disabled`, `group_required`, `mode`, `tool_policy`, `invalid_request`, `path_cap`, `path_denied`, `reason_required`, `results_dir_unavailable`, `daily_cap`, `action_capacity`, `endpoint_unknown`, `approval_required`, `approval_declined`, or `not_owner`. |
+| `triage.rule` | Refusal rule, for example `disabled`, `group_required`, `mode`, `tool_policy`, `invalid_request`, `path_cap`, `path_denied`, `reason_required`, `results_dir_unavailable`, `daily_cap`, `action_capacity`, `endpoint_unknown`, `approval_required`, `approval_declined`, `approval_cancelled`, or `not_owner`. |
 | `triage.case_id`, `alert_count`, `file_artifact_count` | `get_case_details` request and counts. |
 | `triage.alert_id`, `include_war_room`, `task_count` | `get_alert_playbook_run` request and counts. |
 | `triage.endpoint_id`, `path_count`, `paths` | File retrieval request. `paths` is logged once the paths pass validation and the deny list; a denied path is never logged. |
@@ -225,7 +225,7 @@ call is not made.
 | --- | --- |
 | `decision` | `refused`, `elicitation`, `approved`, `submitted`, or `status`. |
 | `outcome` | `denied`, `approved`, `success`, `rejected`, `partial` (alerts only), `unknown`, or `error`. |
-| `response_action.rule` | Refusal rule: `disabled`, `group_required`, `mode`, `tool_policy`, `invalid_request`, `reason_required`, `settings_invalid`, `endpoint_cap`, `hash_cap`, `alert_cap`, `daily_cap`, `endpoint_lookup_failed`, `endpoint_unknown`, `endpoint_platform_unknown`, `endpoint_denied`, `already_in_state`, `isolation_pending`, `isolation_state_unknown`, `case_lookup_failed`, `case_unknown`, `field_not_allowed`, `value_not_allowed`, `approval_required`, `approval_declined`, or `not_owner`. |
+| `response_action.rule` | Refusal rule: `disabled`, `group_required`, `mode`, `tool_policy`, `invalid_request`, `reason_required`, `settings_invalid`, `endpoint_cap`, `hash_cap`, `alert_cap`, `daily_cap`, `endpoint_lookup_failed`, `endpoint_unknown`, `endpoint_platform_unknown`, `endpoint_denied`, `already_in_state`, `isolation_pending`, `isolation_state_unknown`, `case_lookup_failed`, `case_unknown`, `field_not_allowed`, `value_not_allowed`, `approval_required`, `approval_declined`, `approval_cancelled`, `audit_required`, `credential_unavailable`, `path_denied`, `alert_lookup_failed`, `alert_unknown`, or `not_owner`. |
 | `response_action.endpoint_ids`, `endpoint_count` | Endpoints named in the request. Endpoint names and users are never logged. |
 | `response_action.file_path`, `hashes`, `hash_count` | Quarantine path and SHA-256 hashes. |
 | `response_action.case_id`, `alert_ids`, `alert_count`, `fields`, `changes` | Case and alert updates. `changes` holds the allow-listed status and resolve reason and the assignee address. |
