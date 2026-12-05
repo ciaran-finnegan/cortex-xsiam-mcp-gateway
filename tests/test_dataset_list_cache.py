@@ -178,6 +178,36 @@ async def test_malformed_reply_is_not_cached(xsiam, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("envelope", [{}, {"error": "unavailable"}, {"reply": None}])
+async def test_a_reply_with_no_dataset_list_is_a_failed_listing_not_an_empty_tenant(xsiam, monkeypatch, envelope):
+    replies = [envelope]
+
+    async def send_request(path, data):
+        xsiam.requests.append(path)
+        return replies.pop(0) if replies else {"reply": [{"Dataset Name": "acme_auth_raw", "Type": "CUSTOM"}]}
+
+    monkeypatch.setattr(xsiam, "send_request", send_request)
+    ctx = _ctx(("Security",))
+    principal = ctx.request_context.lifespan_context
+
+    # Cached as an empty list, this would make validate_xql call every dataset unknown for five minutes.
+    assert await xql_validation._tenant_dataset_names(ctx, principal) is None
+    assert dataset_list_cache._cache == {}
+    names, source, warning = await _names(("Security",))
+    assert (names, source, warning) == (["acme_auth_raw"], "xsiam_api", None)
+    assert len(xsiam.requests) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_tenant_that_really_has_no_datasets_is_cached_as_empty(xsiam):
+    xsiam.names = []
+
+    assert await _names(("Security",)) == ([], "xsiam_api", None)
+    assert await _names(("Security",)) == ([], "xsiam_api", None)
+    assert len(xsiam.requests) == 1
+
+
+@pytest.mark.asyncio
 async def test_credential_profiles_do_not_share_an_entry(xsiam, broker):
     await _names(("Tier1",))
     await _names(("Security",))

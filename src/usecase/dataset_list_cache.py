@@ -59,6 +59,10 @@ async def get_dataset_records(
     response = await fetcher.send_request("/xql/get_datasets", data={"request_data": {}})
     if not isinstance(response, dict):
         raise ValueError("Unexpected get_datasets response: expected a JSON object")
+    if not isinstance(response.get("reply"), list):
+        # An error envelope or a reply with no dataset list is a failed listing, not a tenant with
+        # no datasets. Cached as empty, every dataset would read as unknown until the entry expired.
+        raise ValueError("Unexpected get_datasets response: no dataset list in the reply")
     records = parse_dataset_reply(response)
     if key is not None:
         _store(key, (now, tuple(dict(record) for record in records)))
