@@ -181,8 +181,8 @@ budget the gateway already tracks (CTL-4).
 No role combines attacker-controlled input, access to sensitive data and a way
 to send data out or change a system. Investigators and the verifier read logs
 and can only write typed fields to the record. The liaison can post, but only
-to the incident channel, and holds no source tools. Nothing in phases 1 and 2
-can change a system (CTL-1, CTL-3).
+to the incident channel, and holds no source tools. No role in phases 1
+and 2 holds a tool that changes a system (CTL-1, CTL-3).
 
 ## A finding is checked before people see it
 
@@ -336,10 +336,10 @@ entity, time or technique the record does not hold (REC-8).
 
 | Story | Control | Where |
 | --- | --- | --- |
-| CTL-1 | The agent's group has no grant for endpoint scripts or file retrieval. Other source servers get read-only credentials. Action proposals in phase 3 go through the gateway's per-run approval. | Gateway policy |
+| CTL-1 | The agent's group has no grant for endpoint scripts or file retrieval. Other source servers get read-only credentials. Phase 3 action proposals need an approval path the agent cannot answer itself. The gateway's typed `approval` argument is not one, because an unattended agent can send it (see [approval without elicitation](../SECURITY_MODEL.md#approval-without-elicitation)). | Gateway policy, new for phase 3 |
 | CTL-2 | The agent has its own service identity. The gateway audits every call with principal and case id. SDK tool hooks log every other tool call to the same collector. | Gateway, new hooks |
 | CTL-3 | The gateway labels returned rows `content_trust: "untrusted_data"`. Agents return schema-bound output, the record caps and types every field, and the roles are split as above. | Gateway, new |
-| CTL-4 | The gateway's cost guard and case budget bound query spend. The coordinator caps model spend and run time per lead and per case. | Gateway, new |
+| CTL-4 | The gateway's case budget and reserve bound query spend, and approval cannot lift either. The cost guard's approval threshold is no limit on an unattended agent, which can type the approval itself up to the daily approval cap. The coordinator caps model spend and run time per lead and per case. | Gateway, new |
 | CTL-5 | The record stores each piece of evidence with hash, source and collection time | New |
 | CTL-6 | The record store sits on a host you control and reports pass renderer redaction rules | New, decision 1 |
 | CTL-7 | State lives in the record | New |
@@ -375,7 +375,7 @@ review.
 | 1b | Coordinator, investigators, verifier, entity playbooks, first-hour plan and sweeps | On a replayed incident the agent rebuilds an agreed share of the reviewed record within an agreed number of prompts |
 | 2a | Liaison in the incident chat with the roster check | Responders get answers from the record in chat during a tabletop |
 | 2b | Transcript feed, decision capture and read-back | The responder timeline from a tabletop call matches the scribe's notes |
-| 3 | Scheduled hunts, detection drafts, exercise scoring, action proposals through gateway approval and the phone bridge | Set after phase 2 |
+| 3 | Scheduled hunts, detection drafts, exercise scoring, action proposals through a person-only approval path and the phone bridge | Set after phase 2 |
 
 Phase 1a has value without any agent autonomy: the hand-driven setup can write
 to the record through MCP from the first day.
@@ -390,7 +390,9 @@ to the record through MCP from the first day.
    This design assumes the first.
 3. Which platform the calls run on and which channel is the fallback.
 4. Whether the agent's identity must work when Entra is the victim.
-5. Who may approve labels and actions.
+5. Who may approve labels and actions, and through which channel. For actions
+   the channel must be one the agent cannot answer: elicitation only, failing
+   closed without a person's response, or a separate approval broker.
 6. Where the code lives. The gateway carries the upstream Palo Alto Networks
    licence, so the record service and harness fit better in a separate
    repository as clients of the gateway.
