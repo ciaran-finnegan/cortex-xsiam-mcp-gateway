@@ -1689,6 +1689,57 @@ async def test_overlapping_queries_in_one_process_book_the_drop_once_and_say_the
 
 
 @pytest.mark.asyncio
+async def test_overlapping_replies_handled_out_of_order_are_not_counted_again():
+    ctx = _ctx()
+    _observe(100.0)
+
+    async def admit(dataset):
+        return await cost_guard.prepare_query(
+            ctx, f"dataset = {dataset} | fields alert_id | limit 5", timeframe=_days(1), result_limit=5, timeout_seconds=60
+        )
+
+    early, late = await admit("acme_alerts"), await admit("acme_flow_logs")
+    # XSIAM answered the early query first (99 left), then the late one (97 left), but this process
+    # handles the late reply first. That reply's drop of 3 already holds the early query's unit.
+    late_quota = (await cost_guard.finish_query(ctx, late, _success(remaining_quota=97.0)))["quota"]
+    early_quota = (await cost_guard.finish_query(ctx, early, _success(remaining_quota=99.0)))["quota"]
+    after = await admit("acme_alerts")
+    after_quota = (await cost_guard.finish_query(ctx, after, _success(remaining_quota=96.5)))["quota"]
+
+    assert late_quota["actual_units"] == 3.0
+    assert (early_quota["actual_units"], early_quota["actual_units_source"]) == (0.0, "remaining_quota_delta")
+    assert (early_quota["actual_units_overlap"], early_quota["actual_units_approximate"]) == (True, True)
+    # The older reply must not move the reading back up, or the next query would pay for those units again.
+    assert early_quota["remaining_units"] == 97.0
+    assert after_quota["actual_units"] == 0.5
+    assert late_quota["actual_units"] + early_quota["actual_units"] + after_quota["actual_units"] == 3.5
+
+
+@pytest.mark.asyncio
+async def test_a_reply_above_the_last_reading_is_not_called_free_without_a_later_overlapping_reply(monkeypatch):
+    ctx = _ctx()
+    _observe(100.0)
+    query = "dataset = acme_alerts | fields alert_id | limit 5"
+
+    # Not overlapped: nothing says another reply already carried these units, so the query is left unmeasured.
+    alone = await cost_guard.prepare_query(ctx, query, timeframe=_days(1), result_limit=5, timeout_seconds=60)
+    _observe(97.0)
+    alone_quota = (await cost_guard.finish_query(ctx, alone, _success(remaining_quota=99.0)))["quota"]
+    assert (alone_quota["actual_units"], alone_quota["actual_units_overlap"]) == (None, None)
+
+    # Overlapped, but the lower figure is this process's own estimate held against a timed-out query,
+    # not a later reading from XSIAM.
+    cost_guard.reset_state()
+    _observe(100.0)
+    first = await cost_guard.prepare_query(ctx, query, timeframe=_days(1), result_limit=5, timeout_seconds=60)
+    second = await cost_guard.prepare_query(ctx, query + " ", timeframe=_days(1), result_limit=5, timeout_seconds=60)
+    second.submitted = True
+    cost_guard.abandon(second)
+    first_quota = (await cost_guard.finish_query(ctx, first, _success(remaining_quota=99.8)))["quota"]
+    assert (first_quota["actual_units"], first_quota["actual_units_overlap"]) == (None, None)
+
+
+@pytest.mark.asyncio
 async def test_actual_units_are_marked_approximate_only_when_derived_from_the_quota_delta(fetcher):
     ctx = _ctx()
     _observe(100.0)

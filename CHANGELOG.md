@@ -14,6 +14,8 @@ This project follows a lightweight changelog format until stable releases begin.
     (`process` or `case`) and `quota.actual_units_overlap` say how the figure
     was derived, and both reach the audit summary. A reply the guard could not
     measure is recorded at its estimate, not from the session's older reading.
+    Overlapping replies handled out of order in one process no longer move the
+    quota reading back up, which charged the next query for the same units.
   - Raw-record fields are recognised by name on every dataset (`raw_log`,
     `_raw_log`, `_raw_json` and similar, not only `_raw_log`), and on a medium
     or heavy dataset the raw-text penalty grows with the window. A 30-day regex

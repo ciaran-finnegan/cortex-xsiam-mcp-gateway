@@ -315,8 +315,9 @@ exact name when its recorded `actual_units` disagree with its catalogue volume.
 heavy like `xdr_data`, the `xdr_*` datasets and the `*_story` datasets: the
 default tier map pins it and the catalogue lists it as `very_high`, which keeps
 it heavy under an operator's own tier map that does not name it. It used to
-take medium from a catalogue volume of `high`, which rated an un-narrowed
-7-day aggregate light (up to 0.5 units); the same query is now extreme.
+take medium from a catalogue volume of `high`, which rated a 7-day aggregate
+with a `contains` filter and no host filter light (up to 0.5 units); the same
+query is now extreme, and without the `contains` it is heavy.
 
 The points and the default bands were fitted to 880 queries with recorded
 compute units, taken from eight days of one tenant's `xql_query_center_history`.
@@ -427,17 +428,23 @@ The mode's `session_budget_units` is enforced with rule `budget`
 ([Engagement Modes](ENGAGEMENT_MODES.md#cost-guard-hooks)). Despite the name,
 the budget is not always per MCP session: it is checked against the larger of
 the session's recorded spend and, with `ENGAGEMENT_STORE_DIR` set, the spend
-recorded on the case by every session and gateway process that worked it. The
-refusal says which applied and gives the recorded units and the units held by
-queries still running separately:
+recorded on the case by every session and gateway process the same principal
+worked it from. Case files are per principal, so two analysts who use one case
+id each have their own case spend and their own budget; nothing here is a
+limit across analysts. The refusal says which ledger applied and gives the
+recorded units and the units held by queries still running separately:
 
 ```text
 Query not allowed by the cost guard (budget): the incident_response mode's
 session budget is 25 units; it is counted per case, not per MCP session: 22.8
-units are recorded on this case across sessions (case HUNT-1) and 0 more are
+units are recorded on this case across sessions (case HUNT-1) and 0.5 more are
 held by queries still running; even the low estimate of 2 units would exceed
 it. ...
 ```
+
+The held units are the estimates of this principal's queries still running in
+this gateway process. Queries running in another gateway process are not seen
+until their spend is recorded on the case.
 
 Without a case, or when this session alone has spent more than the case shows,
 the same message reads "22.8 units are recorded on this session". The payload
@@ -459,7 +466,11 @@ reading it uses decides whether a unit is counted once:
    overlap in one process are each measured from the reading before their own
    reply and share the drop between them. Their sum is what the tenant spent;
    the split between them is not exact, and `actual_units_overlap: true` marks
-   both.
+   both. If the process handles two overlapping replies in the opposite order
+   to the one XSIAM produced them in, the newer reply's drop already holds the
+   older query's units: the older reply is recorded at 0 and does not move the
+   reading back up. Before this, it did move the reading up, and the next query
+   was charged for the same units again.
 2. **The lowest reading on the case today, when that is lower.** With
    `ENGAGEMENT_STORE_DIR` set, every recorded query also leaves the tenant's
    `remaining_quota` on the case file (`quota_readings`, the lowest of the UTC
@@ -469,7 +480,11 @@ reading it uses decides whether a unit is counted once:
    and `process` otherwise. A process with no reading of its own, such as a
    new stdio gateway on a tenant whose `get_quota` reply has no
    `remaining_quota`, uses the case's reading only while it is at most
-   `COST_GUARD_QUOTA_STALE_SECONDS` old.
+   `COST_GUARD_QUOTA_STALE_SECONDS` old. A reply priced by its own
+   `query_cost` leaves no reading on the case, because it booked only its own
+   cost and not the rest of the drop. A higher reading replaces the stored one
+   once that is more than 60 seconds old, which covers the daily reset and a
+   quota top-up.
 
 When neither reading is at or above the reply's figure the query has no
 measured cost and is recorded at its estimate's high bound, flagged
@@ -484,8 +499,22 @@ What the rule cannot see: spend by other API clients (playbooks, SOC tooling),
 and by gateway processes working a different case or none, between the two
 readings still lands in the figure. Lower `COST_GUARD_QUOTA_STALE_SECONDS` to
 shorten that interval where `get_quota` reports the remaining quota, or give
-the processes one case. The reserve does not depend on any of this: it is
-checked against XSIAM's own remaining figure.
+the processes one case. Two more limits, both of which record too much rather
+than too little:
+
+- The case reading is read when a reply is measured and written a few
+  milliseconds later with the query's log entry. Two processes that measure
+  inside that gap both start from the same reading, and the units between
+  their replies are recorded twice.
+- A reply from one process that is handled after a newer reply from another
+  process has been recorded finds the case reading below its own figure,
+  ignores it, and measures from its own process's last reading.
+
+The reserve does not use recorded spend at all. It is checked against this
+process's latest reading of XSIAM's remaining quota, less its own debits and
+in-flight estimates. That reading can be up to
+`COST_GUARD_QUOTA_STALE_SECONDS` old, so the reserve can lag spend by other
+processes and API clients by that long.
 
 Every result carries `quota`: `estimate_units`, `estimate_class`,
 `estimate_band`, `actual_units` (from `query_cost`, else the drop in

@@ -836,6 +836,8 @@ class GuardTicket:
     budget_hold: int | None = None
     # True once another of this process's queries on the tenant was in flight at the same time.
     overlapped: bool = False
+    # When the reservation was taken, on the guard's monotonic clock.
+    reserved_at: float | None = None
 
 
 _quota: dict[str, _QuotaObservation] = {}
@@ -1018,6 +1020,7 @@ async def prepare_query(
     await _check_reserve(context, remaining)
     await _check_budget(context, spend, final=True)
     ticket.reservation = next(_tokens)
+    ticket.reserved_at = _monotonic()
     inflight = _inflight.setdefault(ticket.quota_key, {})
     if inflight:
         # The drop in remaining quota between two readings is then shared by more than one query.
@@ -1082,6 +1085,12 @@ async def finish_query(ctx: Any, ticket: GuardTicket, response: dict[str, Any]) 
     ``actual_units_baseline`` names the reading used (``process`` or ``case``). Spend by other
     API clients, or by gateway processes on another case, between the two readings still lands
     in the figure, which is why ``actual_units_approximate`` stays true for every delta.
+
+    Replies of overlapping queries can be handled out of the order XSIAM produced them. The
+    older reply then reports more remaining quota than the reading this process already holds
+    from the newer one, whose drop included the older query's units. That reply is recorded at
+    zero and does not move the reading back up; moving it would charge the next query for the
+    same units again.
     """
     tracked = ticket.reservation is not None
     release(ticket)
@@ -1099,6 +1108,10 @@ async def finish_query(ctx: Any, ticket: GuardTicket, response: dict[str, Any]) 
         if baseline is not None:
             actual = round(baseline - remaining, 6)
             actual_source = "remaining_quota_delta"
+        elif _counted_by_a_later_reply(ticket, remaining):
+            actual, actual_source, baseline_source = 0.0, "remaining_quota_delta", "process"
+            # Keep the newer, lower reading this process already holds.
+            remaining = None
     from_delta = actual_source == "remaining_quota_delta"
     debited = None
     if remaining is not None:
@@ -1161,6 +1174,28 @@ def _delta_baseline(
     if baseline is None or baseline < remaining:
         return None, None
     return baseline, source
+
+
+def _counted_by_a_later_reply(ticket: GuardTicket, remaining: float) -> bool:
+    """True when a newer reply, handled while this query was in flight, already took its units.
+
+    Needs all of: another of this process's queries overlapped this one; the reading this process
+    holds came from a query reply handled after this query was admitted; and that reading, as
+    XSIAM reported it (without this process's own debits), is below this reply's figure. The
+    remaining quota only falls within a day, so the lower reading is the newer one and its drop
+    was measured across this query's spend. Anything less certain leaves the query unmeasured,
+    to be recorded at its estimate: an estimate held against a timed-out query, or a reading
+    from get_quota, never makes a query free.
+    """
+    previous = _current_observation(ticket.quota_key)
+    return (
+        ticket.overlapped
+        and ticket.reserved_at is not None
+        and previous is not None
+        and previous.source == "query_result"
+        and previous.observed_at >= ticket.reserved_at
+        and previous.remaining + previous.local_debit_units < remaining
+    )
 
 
 async def _case_quota_reading(ctx: Any, ticket: GuardTicket) -> dict[str, float] | None:

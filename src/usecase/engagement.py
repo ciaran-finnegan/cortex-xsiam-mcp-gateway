@@ -62,6 +62,9 @@ MAX_CASE_FACTS = 500
 MAX_CASE_FILE_BYTES = 2 * 1024 * 1024
 MAX_LOG_QUERIES_RETURNED = 100
 MAX_QUOTA_KEY_CHARS = 64
+# A higher quota reading this soon after a lower one is a reply handled out of order. Later than
+# this, the quota itself rose (the daily reset caught around midnight UTC, or a top-up).
+QUOTA_READING_REORDER_SECONDS = 60
 
 _STATE_KEY_PREFIX = "cortex_engagement"
 _CASE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
@@ -468,7 +471,11 @@ def _case_spend_units(case: dict[str, Any]) -> float:
 def _record_case_query(case: dict[str, Any], entry: dict[str, Any], quota_key: str | None = None) -> None:
     _add_spend(case, entry, "Case file")
     _append_capped(case, "queries", entry, MAX_CASE_QUERIES)
-    _note_quota_reading(case, entry.get("remaining_quota"), quota_key)
+    if entry.get("units_source") != "query_cost":
+        # A reply priced by its own query_cost booked that cost only. Units XSIAM had already
+        # charged to other running queries sit below its reading too, and a process measuring
+        # from that reading would never record them.
+        _note_quota_reading(case, entry.get("remaining_quota"), quota_key)
 
 
 def _note_quota_reading(case: dict[str, Any], remaining: Any, quota_key: str | None) -> None:
@@ -476,8 +483,10 @@ def _note_quota_reading(case: dict[str, Any], remaining: Any, quota_key: str | N
 
     Every gateway process working the case measures its next query from this reading when it is
     lower than its own, so spend by one process is not booked again by another. The quota only
-    falls within a day, so the lowest reading is the latest; a reply recorded out of order
-    cannot raise it.
+    falls within a day, so the lowest reading is the latest and a reply recorded out of order
+    cannot raise it. A higher reading does replace a stored one older than
+    QUOTA_READING_REORDER_SECONDS: by then the quota itself has risen, and the stale figure,
+    below every new reply, would leave the case without a usable reading.
     """
     reading = _finite_units(remaining)
     if reading is None or not isinstance(quota_key, str) or not 0 < len(quota_key) <= MAX_QUOTA_KEY_CHARS:
@@ -490,7 +499,7 @@ def _note_quota_reading(case: dict[str, Any], remaining: Any, quota_key: str | N
         if isinstance(value, dict) and value.get("utc_day") == today and _finite_units(value.get("remaining")) is not None
     }
     current = readings.get(quota_key)
-    if current is None or reading <= current["remaining"]:
+    if current is None or reading <= current["remaining"] or _reading_age_seconds(current) > QUOTA_READING_REORDER_SECONDS:
         readings[quota_key] = {"remaining": reading, "utc_day": today, "recorded_at": _now_iso()}
     case["quota_readings"] = readings
 
@@ -502,14 +511,19 @@ def case_quota_reading(case: dict[str, Any] | None, quota_key: str) -> dict[str,
     if not isinstance(reading, dict) or reading.get("utc_day") != _utc_day_iso():
         return None
     remaining = _finite_units(reading.get("remaining"))
+    age = _reading_age_seconds(reading)
+    if remaining is None or not math.isfinite(age):
+        return None
+    return {"remaining": remaining, "age_seconds": age}
+
+
+def _reading_age_seconds(reading: dict[str, Any]) -> float:
+    """Seconds since a stored quota reading was recorded; infinite when its timestamp is unreadable."""
     try:
         recorded_at = datetime.fromisoformat(str(reading.get("recorded_at")))
-        age = (datetime.now(UTC) - recorded_at).total_seconds()
+        return max((datetime.now(UTC) - recorded_at).total_seconds(), 0.0)
     except (TypeError, ValueError):
-        return None
-    if remaining is None:
-        return None
-    return {"remaining": remaining, "age_seconds": max(age, 0.0)}
+        return math.inf
 
 
 async def get_case_quota_reading(ctx: Any, principal: MCPContext, quota_key: str) -> dict[str, float] | None:

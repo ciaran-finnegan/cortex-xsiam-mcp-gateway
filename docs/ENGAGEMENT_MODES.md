@@ -163,7 +163,8 @@ later one that another gateway process left on the same case, so that
 processes sharing a case do not each book the other's spend
 ([Measured cost](CONFIGURATION.md#measured-cost)). The case file keeps that
 reading under `quota_readings`: the lowest `remaining_quota` of the UTC day for
-each tenant. Prefer `query_cost` when XSIAM returns it.
+each tenant, taken from replies measured by quota delta or recorded at their
+estimate. Prefer `query_cost` when XSIAM returns it.
 
 Recording is telemetry only. It never blocks, retries, or alters a query, and a
 recording failure is logged and ignored.
@@ -195,7 +196,9 @@ store is down), queries are refused with rule `budget_unknown` until the
 record is repaired; the budget is never silently switched off. A `budget`
 refusal says which ledger the budget was counted on ("recorded on this case
 across sessions", with the case id, or "recorded on this session") and gives
-the recorded units and the units held by queries still running separately. It
+the recorded units and the units held by this process's queries still running
+separately. The case ledger is the caller's own: case files are per principal.
+It
 carries `budget_units`, `recorded_units`, `inflight_units`, `spent_units` (their
 sum), `session_spent_units`, `case_spent_units` and `budget_basis`
 (`budget_unknown` carries `budget_units` and `budget_basis`), and both are

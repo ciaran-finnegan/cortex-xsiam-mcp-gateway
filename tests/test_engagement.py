@@ -4,6 +4,7 @@ import os
 import stat
 from contextlib import contextmanager
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from fake_context import FakeContext, fake_context
@@ -1310,6 +1311,45 @@ def test_the_case_keeps_the_lowest_quota_reading_of_the_day_per_tenant(tmp_path)
     assert engagement.case_quota_reading(store.read(owner, "HUNT-3"), "tenant:aaaa") is None
     assert engagement.case_quota_reading(store.read(owner, "HUNT-3"), "tenant:bbbb")["remaining"] == 40.0
     assert record(95.0)["quota_readings"]["tenant:aaaa"]["remaining"] == 95.0
+
+
+def test_a_reply_priced_by_query_cost_does_not_leave_its_reading_as_a_shared_baseline(tmp_path):
+    # A reply with its own query_cost books that cost only. Other queries XSIAM has already charged sit
+    # below its reading too, and a peer measuring from that reading would record none of them.
+    store = engagement.CaseStore(tmp_path)
+    owner = MCPContext(auth_headers={}, principal_id="analyst-a@example.test", groups=("Security",))
+
+    def record(entry):
+        return store.update(owner, "HUNT-5", lambda case: engagement._record_case_query(case, entry, "tenant:aaaa"))
+
+    record({"units": 2.0, "units_source": "remaining_quota_delta", "remaining_quota": 100.0})
+    case = record({"units": 1.0, "units_source": "query_cost", "remaining_quota": 98.0})
+    assert case["quota_readings"]["tenant:aaaa"]["remaining"] == 100.0
+    assert case["spend"]["units"] == 3.0
+    # A reply recorded at its estimate has no baseline of its own; its reading is the only one a new process can use.
+    case = record({"units": 0.5, "units_source": "estimate", "units_estimated": True, "remaining_quota": 97.0})
+    assert case["quota_readings"]["tenant:aaaa"]["remaining"] == 97.0
+
+
+def test_a_higher_quota_reading_replaces_a_stored_one_that_is_no_longer_fresh(tmp_path):
+    store = engagement.CaseStore(tmp_path)
+    owner = MCPContext(auth_headers={}, principal_id="analyst-a@example.test", groups=("Security",))
+
+    def record(remaining):
+        entry = {"units": 0.1, "remaining_quota": remaining}
+        return store.update(owner, "HUNT-6", lambda case: engagement._record_case_query(case, entry, "tenant:aaaa"))
+
+    def age_stored_reading(seconds):
+        stamp = (datetime.now(UTC) - timedelta(seconds=seconds)).isoformat()
+        store.update(owner, "HUNT-6", lambda case: case["quota_readings"]["tenant:aaaa"].update(recorded_at=stamp))
+
+    record(3.0)
+    # Seconds later a higher reading is a reply that was handled out of order: keep the lower one.
+    assert record(4.0)["quota_readings"]["tenant:aaaa"]["remaining"] == 3.0
+    # Once the stored reading is older than that, the quota itself went up: the daily reset caught at
+    # midnight UTC, or a top-up. Holding on to the old figure would leave the case without a usable reading.
+    age_stored_reading(engagement.QUOTA_READING_REORDER_SECONDS + 1)
+    assert record(99.0)["quota_readings"]["tenant:aaaa"]["remaining"] == 99.0
 
 
 def test_a_query_the_guard_could_not_measure_is_not_priced_from_the_sessions_older_reading():
