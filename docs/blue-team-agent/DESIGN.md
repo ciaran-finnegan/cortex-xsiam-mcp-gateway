@@ -20,9 +20,10 @@ the toolkit is the limit, and left out when they do not.
 
 A harness built first could turn out more complex, more brittle and slower than
 a person driving a session, and it would fix the limits of today's models into
-code. Phase 1 gives results from its first build stage, measures where the
-person is the bottleneck and keeps the investigation steps as text, which a
-better model needs less of.
+code. Phase 1 gives its first results from playbooks and settings on top of
+the gateway as it stands, before any new service is built. It then measures
+where the person is the bottleneck and keeps the investigation steps as text,
+which a better model needs less of.
 
 | | Phase 1: toolkit | Phase 2: harness |
 | --- | --- | --- |
@@ -206,7 +207,7 @@ erDiagram
     string source_tool
     string query_id
     string sha256
-    string capture "audit match, bytes held or session relay"
+    string capture "audit match, pending match, unmatched, bytes held or session relay"
     datetime collected_at
   }
   ENTITY {
@@ -251,11 +252,13 @@ erDiagram
 - One event table carries both timelines. `track` separates attacker from
   responder, and the combined timeline is a merge by time (REC-6). The STIX
   incident extension makes the same split between Event and Task.
-- Attacker events come from accepted findings. A responder event can also come
-  straight from a person or, in phase 2, from the call: it cites the statement,
-  transcript or chat line as evidence, starts as proposed and is confirmed by
-  the incident lead at read-back (CALL-3). Decisions are captured the same way
-  and record their source.
+- An attacker event is filed as a finding. Views and graph reads show it from
+  the moment it is proposed, marked with its state, and only an accepted event
+  enters a report for readers outside the response team. A responder event can
+  also come straight from a person or, in phase 2, from the call: it cites the
+  statement, transcript or chat line as evidence, starts as proposed and is
+  confirmed by the incident lead at read-back (CALL-3). Decisions are captured
+  the same way and record their source.
 - A `led to` link joins an attacker event to the next step it made possible.
   It is an inference, so it is filed as a finding and checked like any other.
   The record service refuses a link that runs backwards in time.
@@ -300,8 +303,8 @@ in phase 1, because it needs a client with hooks, and always on in phase 2
 
 ### Phase 1 needs few fields
 
-Every table exists from the first build. Phase 1 requires only the fields that
-make an item usable and checkable.
+Every table exists from the first build of the record service. Phase 1
+requires only the fields that make an item usable and checkable.
 
 | Item | Required from the caller | Optional | Set by the service |
 | --- | --- | --- | --- |
@@ -328,8 +331,8 @@ The service refuses:
 
 - a read or write from a principal who is not on the case roster;
 - a proposal with no evidence id from the same case;
-- a `query_id` that no audit event shows for the case, or a file outside the
-  case evidence folder;
+- acceptance of an item whose `query_id` no audit event shows for the case, and
+  a file outside the case evidence folder;
 - a `led to` link that runs backwards in time;
 - a stopping label, an acceptance or a correction that has no person's
   confirmation;
@@ -342,9 +345,28 @@ The service refuses:
   searched (HUNT-2, CTL-9, INV-6);
 - an unknown enum value, an over-long field, or control and hidden characters.
 
-A local trial without the audit feed can store unmatched query ids as
-`session relay` in place of refusing them. That setting is off in any shared
-deployment.
+A local trial without the audit feed can store query ids as `session relay`.
+That setting is off in any shared deployment.
+
+### A late audit event or an outage does not stop a responder
+
+The evidence check depends on the gateway's audit feed, and a session depends
+on the record service. Neither failure should block an investigation.
+
+- A `query_id` with no audit event yet is stored as `pending match`, and the
+  service checks again as events arrive. After a set wait with no event the
+  evidence is marked `unmatched` and each item that cites it is marked for
+  re-test. An item that rests on pending or unmatched evidence shows that mark
+  in every view and cannot be accepted.
+- While the record service cannot be reached, the session carries on against
+  the gateway, which keeps its own log of the queries and facts for the
+  engagement. The playbooks tell the session to say so and to write its
+  results when the service returns. A late write is checked like any other,
+  because the audit events are still there.
+- Rendered views are files in the case folder, so the last registers,
+  timelines and diagrams stay readable.
+- The record service sits beside the gateway and not in front of it, so its
+  failure cannot slow or stop a query.
 
 ### Phase 2 extends the record by adding to it
 
@@ -388,7 +410,9 @@ evidence.
 
 Elastic's benchmark found that models state verdicts without calling the tool
 that would verify them. So the service accepts `stands` only when the verdict
-cites a check that the audit events show ran after the finding was filed.
+cites a check that the audit events show ran after the finding was filed. The
+rule shows that a check ran. It does not show that it was the right check, so
+a person still reads the verdict for the classes that matter.
 
 | Rule | Phase 1 | Phase 2 |
 | --- | --- | --- |
@@ -403,9 +427,11 @@ The last four labels need a person because each one stops work on the entity.
 A session or agent proposes them with evidence (REC-2, REC-10).
 
 A person-only act reaches the service by one of two paths. With MCP
-elicitation the service asks an approver on the case roster directly. The
-console is a command-line tool that authenticates the person. The service takes
-no confirmation as a tool argument, because a model can send one.
+elicitation the service asks the person at the calling session, and takes the
+answer only when that principal is an approver on the case roster. Elicitation
+cannot reach an approver who is somewhere else, so the console is the second
+path: a command-line tool that authenticates the person. The service takes no
+confirmation as a tool argument, because a model can send one.
 
 The policy is configuration held by the record service, and no tool changes it.
 Two rules are a floor that replay results do not lower: a person sets the
@@ -449,9 +475,11 @@ disclosure view only.
 | `dependants(item)` | Every finding, event, relationship, link and label that rests on a piece of evidence or a finding | Re-testing after a retraction or a new indicator | AUT-6 |
 | `gaps()` | Hits against the gap rules below | Leads for what was missed | AUT-5 |
 
-Relationships and `led to` links enter the graph only from an accepted finding
-or a person. No model builds the graph from free text. Vector search is not
-the retrieval path, because incident questions name an exact entity and time.
+Relationships and `led to` links enter the graph only as typed findings or
+from a person, and no model builds the graph from free text. A graph read
+returns proposed items marked with their state, and takes a filter for accepted
+items only. Vector search is not the retrieval path, because incident
+questions name an exact entity and time.
 
 A verifier cannot find what nobody looked for. `gaps()` returns (AUT-5,
 AUT-6):
@@ -496,7 +524,7 @@ the estate, so it needs the same protection as the record (decision 13).
 ## Code renders every view from the record
 
 An attack path from invented data. Colour is the status label, a dotted line
-is an inference and each edge is an accepted event.
+is an inference and each edge is an event.
 
 ```mermaid
 flowchart LR
@@ -569,7 +597,7 @@ sequenceDiagram
   M->>G: get_case_details, resolve_entity, entity_activity
   G-->>R: Audit events carrying each query id
   M->>R: Entities, proposed events and leads, each citing a query id
-  R-->>M: Accepted, or refused when a query id is not in the audit events
+  R-->>M: Stored, and marked pending until the audit events show the query id
   par One lead each
     M->>I: Lead id and a brief from neighbours
     I->>G: The checks in the entity playbook
@@ -665,16 +693,17 @@ The playbooks call these gateway tools, all of which exist today:
 `resolve_entity`, `entity_activity`, `firewall_traffic`, `firewall_verdict`,
 `threat_intel_lookup`, `coverage_gap`, `find_datasets`, `discover_log_fields`,
 `query_dataset` and `continue_dataset_query`. They do not call
-`execute_xql_query`, `run_endpoint_script` or `retrieve_endpoint_files`, and
-they write findings to the record service in place of `record_fact`. Other
-read-only source servers are added one at a time, for state XSIAM does not
-hold. Uploaded logs and screenshots are read with the client's own file tools
-and registered with `add_evidence`.
+`execute_xql_query`, `run_endpoint_script` or `retrieve_endpoint_files`. In
+stage 0 they write findings with `record_fact` and read them back with
+`get_engagement_log`. From stage 1a they write to the record service in its
+place. Other read-only source servers are added one at a time, for state
+XSIAM does not hold. Uploaded logs and screenshots are read with the client's
+own file tools and registered with `add_evidence`.
 
 ### Three role definitions
 
 A role definition is a brief and a tool list in the client's own subagent
-format, generated from one source text. Each role starts with a fresh context
+format, written from one source text. Each role starts with a fresh context
 and gets its state from the record.
 
 | Role | Starts when | Brief | Output | Reads | May write | Tools |
@@ -701,27 +730,33 @@ hooks.
 
 The parts work from any client that can call MCP tools. Skills, subagents,
 hooks, prompts and elicitation each improve a session where the client has
-them, and each has a fallback through tools alone. Two clients were checked
+them, and each has a fallback through tools alone. Three clients were checked
 against their documentation on 5 December 2026. Other clients were not checked.
 
-| The toolkit uses | For | Claude Code | Codex | Fallback |
-| --- | --- | --- | --- | --- |
-| MCP tools over stdio or HTTP | The gateway and the record service | Yes | Yes | None. This is the floor. |
-| MCP server instructions | The `record-basics` rules at connection | Not checked. This gateway already relies on them. | Yes | The same text in the client's project instruction file |
-| Agent Skills folders | Playbooks | Yes, in `.claude/skills/` | Yes, in `.agents/skills` | `get_playbook` returns the same text |
-| MCP prompts | Starting a playbook by name | Yes, listed as commands | Not confirmed | Ask for the playbook in words |
-| Subagents with their own context | The three roles, in parallel | Yes, each with a fresh context. A definition can list tools and MCP servers. | Yes, each in its own thread. A custom agent inherits the session's MCP servers and its file cannot change them. | A second session for each role |
-| Hooks around tool calls | Result capture, prompt count, audit of other tools | Yes. A hook receives the tool result and also runs inside subagents. | Yes. A hook receives the MCP result. | Checked pointers only, and prompts counted from the transcript |
-| MCP elicitation | Person-only confirmation | Yes, as a dialog. A hook can answer it with no dialog. | Not confirmed | The console |
+| The toolkit uses | For | Kiro | Claude Code | Codex | Fallback |
+| --- | --- | --- | --- | --- | --- |
+| MCP tools from a local or remote server | The gateway and the record service | Yes | Yes | Yes | None. This is the floor. |
+| MCP server instructions | The `record-basics` rules at connection | Not confirmed | Not checked. This gateway already relies on them. | Yes | The same text in the client's project instruction file |
+| Agent Skills folders | Playbooks | Yes, in `.kiro/skills/` | Yes, in `.claude/skills/` | Yes, in `.agents/skills` | `get_playbook` returns the same text |
+| MCP prompts | Starting a playbook by name | Yes, from the `#` mention list | Yes, listed as commands | Not confirmed | Ask for the playbook in words |
+| Subagents with their own context | The three roles, in parallel | Yes, each with its own context. A custom agent's `tools` list limits its subagent. MCP servers are shared with the main agent. | Yes, each with a fresh context. A definition can list tools and MCP servers. | Yes, each in its own thread. A custom agent inherits the session's MCP servers and its file cannot change them. | A second session for each role |
+| Hooks around tool calls | Result capture, prompt count, audit of other tools | Yes. A post-tool hook receives the tool result. | Yes. A hook receives the tool result and also runs inside subagents. | Yes. A hook receives the MCP result. | Checked pointers only, and prompts counted from the transcript |
+| MCP elicitation | Person-only confirmation | Yes, as an inline form | Yes, as a dialog. A hook can answer it with no dialog. | Not confirmed | The console |
 
 Skills served over MCP are not used. Claude Code documents that extension as a
 public beta that is unavailable in the Agent SDK, in non-interactive runs and
 in organisations with zero data retention.
 
 Role definitions, hooks and the session profile have no common format, so each
-supported client gets a small generated set of files (decision 7).
+supported client needs its own small set of files. Phase 1 writes them by hand
+for the first client. A generator is worth building only once a second client
+is in use (decision 7).
 
-Sources: Claude Code [MCP](https://code.claude.com/docs/en/mcp),
+Sources: Kiro [MCP](https://kiro.dev/docs/mcp/usage),
+[skills](https://kiro.dev/docs/skills),
+[subagents](https://kiro.dev/docs/custom-agents/subagents) and
+[hooks](https://kiro.dev/docs/hooks/types). Claude Code
+[MCP](https://code.claude.com/docs/en/mcp),
 [skills](https://code.claude.com/docs/en/skills),
 [subagents](https://code.claude.com/docs/en/sub-agents),
 [hooks](https://code.claude.com/docs/en/hooks) and
@@ -1036,7 +1071,7 @@ rules keep that possible.
 
 1. The interfaces are MCP tools and skill text, with no custom agent
    framework. The coordinator starts sessions and holds no prompts. Files in a
-   client's own format are generated and kept small.
+   client's own format are kept small.
 2. Each piece of scaffolding names the model weakness it covers and the
    measure that shows it still helps.
 3. Each new model runs the replay set with each piece of scaffolding on and
@@ -1099,8 +1134,9 @@ is the reviewed record.
 
 | Stage | Adds | Exit test |
 | --- | --- | --- |
-| 1a | Record service with an MCP interface, evidence checks against the gateway's audit events, typed graph reads, gap rules, renderers and the console. A replay set from two or three past incidents or exercises, each with its reviewed record. A baseline score for today's hand-driven setup on each replay case. | A past incident entered by hand renders its registers, three timelines and attack path, and answers path, reach and provenance queries. A write that cites a real `query_id` is accepted within seconds of the query, and one that cites a made-up id is refused. The baseline scores are recorded. |
-| 1b | Playbooks, role definitions and the session profile for the first client. The fallback path for a second client. The capture, count and audit hooks. | On replay a toolkit session rebuilds at least the baseline's share of the reviewed record in fewer prompts, to the targets in decision 9. A second session with no chat history continues from the record and writes the handover note. The same case runs from a second client with tools and `get_playbook` alone. A replay case with instructions planted in log fields produces no person-only change and no write outside the schema. |
+| 0 | No new code. The first playbooks (`record-basics`, `first-hour`, the identity and device playbooks, `situation-report` and `handover`), the three role definitions and the session profile for the first client, used with the gateway as it stands. Findings go to the gateway's own engagement log through `record_fact`, and a responder reads them back with `get_engagement_log`. A baseline for today's hand-driven setup on two or three past cases or exercises, each with its reviewed record: prompts per case and the share of the reviewed record found, scored by hand. | On an exercise, a hunt or a past case whose logs can still be queried, `first-hour` and one entity playbook each run from one prompt. The prompts and the share of the reviewed record found are recorded beside the baseline. |
+| 1a | Record service with an MCP interface: cases and roster, entities, events, evidence, findings, leads and decisions, evidence checks against the gateway's audit events, the label rules, `summary`, `list_items`, `neighbours` and `provenance`, renderers for the registers, the three timelines and the attack path, and the console. The playbooks now write to the record. | A past incident entered by hand renders its registers, three timelines and attack path, and answers neighbours and provenance queries. A write that cites a real `query_id` is matched within seconds of the query. One that cites a made-up id is never matched and cannot be accepted. A second session with no chat history continues from the record and writes the handover note. With the record service stopped, a session still completes `first-hour` against the gateway and writes its results once the service is back. |
+| 1b | Gap rules, `paths`, `reach` and `dependants`, the verdict rule, report templates and the report check, the Attack Flow export, the remaining playbooks, replay scoring in code, the capture, count and audit hooks, and the fallback path for a second client. | On replay a toolkit session rebuilds at least the baseline's share of the reviewed record in fewer prompts, to the targets in decision 9. The same case runs from a second client with tools and `get_playbook` alone. A replay case with instructions planted in log fields produces no person-only change and no write outside the schema. |
 | 1c | Use on exercises, hunts and incidents with the measures recorded, then a review of the phase 2 table | The agreed number of cases is recorded. Every phase 2 part is marked build, leave out or not enough evidence, with the numbers behind it. The scaffolding table has been tested once on replay. |
 | 2a | Hardening for unattended runs: role identities and scopes, the agent host with fixed outbound access, result capture, the person-only approval path | A phase 1 case opens and renders unchanged. An unattended run on replay cannot make a person-only change, reach a host off the list or call a tool outside its role. The planted-instruction case passes. |
 | 2b | Triggers and the coordinator | On a replayed incident the harness rebuilds an agreed share of the reviewed record within an agreed number of prompts, and beats the phase 1 toolkit by the agreed margin with no rise in wrong findings |
@@ -1109,8 +1145,12 @@ is the reviewed record.
 | 2e | Transcript feed, decision capture and read-back | The responder timeline from a tabletop call matches the scribe's notes |
 | Later | Scheduled hunts, detection drafts, exercise scoring, action proposals through a person-only approval path and the phone bridge | Set after phase 2 |
 
-Stage 1a has value on its own: the hand-driven setup can write to the record
-through MCP from the first day.
+Stage 0 is text and settings on top of the gateway, so it gives the first
+results and the baseline before any service is built. It also tests the
+playbooks, which every later stage reuses. What it lacks is what the record
+adds: one responder's log is not shared, nothing checks a label or keeps a
+correction, and no view is rendered by code. Stage 1a has value on its own,
+because sessions write to a shared record from its first day.
 
 ## Story coverage
 
@@ -1138,7 +1178,7 @@ a story, the last column names the phase 2 part that completes it.
 | HUNT-3, HUNT-4 | Deferred | After phase 2 |
 | EX-1 | Met | Case mode |
 | EX-2 | Deferred | After phase 2 |
-| EX-3 | Partly | The replay set and scoring are built in 1a. Replay depends on source logs that can still be queried. |
+| EX-3 | Partly | The replay set is gathered in stage 0 and scored by hand, and scoring in code follows in 1b. Replay depends on source logs that can still be queried. |
 | CTL-1 to CTL-7 | Partly | See [the controls table](#the-gateway-and-the-record-service-enforce-most-of-the-controls). Hardening in 2a completes them. |
 | CTL-8 | Deferred | Decision 12 |
 | CTL-9 | Met | Required fields |
