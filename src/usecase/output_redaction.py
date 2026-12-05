@@ -46,6 +46,7 @@ import json
 import re
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Any
 
 from config.config import get_config
@@ -185,8 +186,6 @@ class RedactionStats:
 
 # --- Policy ---
 
-_parsed: tuple[str, tuple[RedactionRule, ...]] | None = None
-
 
 def parse_output_redaction_policy(raw: str | None) -> tuple[RedactionRule, ...]:
     """Parse and validate the policy. Unknown keys, empty lists and invalid names are refused."""
@@ -233,15 +232,15 @@ def _patterns(value: Any, index: int, key: str) -> tuple[str, ...]:
     return tuple(dict.fromkeys(patterns))
 
 
+@lru_cache(maxsize=4)
+def _parse_cached(raw: str) -> tuple[RedactionRule, ...]:
+    # Keyed by the raw text, so a changed setting is parsed again. A malformed value is never cached.
+    return parse_output_redaction_policy(raw)
+
+
 def get_output_redaction_policy() -> tuple[RedactionRule, ...]:
     """Return the parsed policy, cached by its raw text. Raises OutputRedactionPolicyError."""
-    global _parsed
-    raw = get_config().output_redaction_policy or ""
-    if _parsed is not None and _parsed[0] == raw:
-        return _parsed[1]
-    rules = parse_output_redaction_policy(raw)
-    _parsed = (raw, rules)
-    return rules
+    return _parse_cached(get_config().output_redaction_policy or "")
 
 
 def validate_output_redaction_policy() -> int:
