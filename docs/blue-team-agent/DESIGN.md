@@ -150,10 +150,17 @@ In both phases a session or an agent run starts from the record and writes
 typed results back. Evidence is stored as it is collected, so a crash costs
 only the unfinished reasoning on one lead (CTL-7). In phase 1 that holds from
 the point a session registers a result. A query that ran and was not yet
-registered is still in the gateway's audit events, so the next session can
-find it and run it again. Its rows are held only where capture is on. A model
-with a longer context eases the first of those problems only. Two responders, two subagents,
-the next shift and an auditor still need one place that holds the state.
+registered leaves a trace in the gateway's audit events: the tool, the
+dataset, the time, the names of the filter fields and a hash of the arguments.
+The event holds no filter values and no time window
+(`src/usecase/audit.py`), so the query cannot be rebuilt from it. The next
+session sees that a query ran with no registered result, works the lead again
+from the record and asks the query afresh. A second run can return different
+rows, and the rows of the first run are held only where capture is on.
+
+A model with a longer context eases only the first of the problems of working
+by hand. Two responders, two subagents, the next shift and an auditor still
+need one place that holds the state.
 
 The record service is code and calls no model, like the gateway. It validates
 each write against the schema, refuses a finding whose evidence it cannot
@@ -980,9 +987,11 @@ coordinator sizes the pool to the query ceiling. The gateway tracks the case
 budget for each principal separately, so with an identity for each role it
 does not bound the case total. The record service sums the query units in the
 audit events for the case, and the coordinator stops assigning leads at the
-case limit. A run already started can still spend up to its own identity's
-limit. Until the gateway tracks one case budget across principals, the worst
-case is the case limit for each identity that queries (decision 14, CTL-4).
+case limit. That watches the total and does not enforce it. A run already
+started can still spend up to its own identity's limit, so the worst case is
+the case limit for each identity that queries. A hard limit on the case total
+needs one gateway budget that every identity on the case draws from, with
+each query reserving its units before it runs (decision 14, CTL-4).
 
 Investigators and the verifier read attacker-controlled log content and
 sensitive data, and their only output is typed fields in the record. The
@@ -1093,7 +1102,7 @@ tenant-level access, which is the case CALL-7 covers.
 | CTL-1 | The session holds the person's grants, so it is read-only only where they are. Toolkit sessions use a gateway deployment with endpoint scripts and file retrieval off, which is the default (decision 5). Other source servers get read-only credentials. Where an action tool is on, a model in a person's session can send the gateway's typed `approval` argument just as an unattended agent can. | The agent's group has no grant for endpoint scripts or file retrieval. Other source servers get read-only credentials. Later action proposals need an approval path the agent cannot answer itself. The gateway's typed `approval` argument is not one, because an unattended agent can send it (see [approval without elicitation](../SECURITY_MODEL.md#approval-without-elicitation)). Elicitation is one only where the agent host cannot answer it in code. |
 | CTL-2 | The session acts as the person. The gateway and the record service audit every call with principal and case id. Other tool calls are logged only where the client runs the audit hook. | The agent has its own service identity. The gateway and the record service audit every call with principal and case id. SDK tool hooks log every other tool call to the same collector. |
 | CTL-3 | The gateway labels returned rows `content_trust: "untrusted_data"`. The record service labels its reads the same way, caps and types every field and takes person-only acts over a separate path. Roles are split by subagent definitions that the client enforces, and one session can hold source tools and record writes. | The same labels and typed fields. Agents return schema-bound output, the roles are split by identity as above and the liaison reads the record through a disclosure view. |
-| CTL-4 | The gateway's session and case budget and reserve bound query spend, and approval cannot lift either. The cost guard's approval threshold is no limit where a model can type the approval itself, up to the daily approval cap. The case budget follows a case across sessions only with the gateway's case store on, and for each principal separately. The toolkit sets no cap on model spend or run time. | The gateway's session and case budget and reserve bound each identity's query spend, and approval cannot lift either. The case budget is tracked for each principal, so the coordinator bounds the case total from the query units in the audit events and stops assigning leads at the limit (decision 14). The cost guard's approval threshold is no limit on an unattended agent, which can type the approval itself up to the daily approval cap. The coordinator caps model spend and run time per lead and per case. |
+| CTL-4 | The gateway's session and case budget and reserve bound query spend, and approval cannot lift either. The cost guard's approval threshold is no limit where a model can type the approval itself, up to the daily approval cap. The case budget follows a case across sessions only with the gateway's case store on, and for each principal separately. The toolkit sets no cap on model spend or run time. | The gateway's session and case budget and reserve bound each identity's query spend, and approval cannot lift either. The case budget is tracked for each principal, so nothing enforces the case total. The coordinator watches it from the query units in the audit events and stops assigning leads at the limit, and a run already started can spend on to its own identity's limit. A hard case limit needs one gateway budget across principals (decision 14). The cost guard's approval threshold is no limit on an unattended agent, which can type the approval itself up to the daily approval cap. The coordinator caps model spend and run time per lead and per case. |
 | CTL-5 | The record service hashes files and screenshots itself and stores source and collection time. An XSIAM result is a `query_id` matched to the gateway's audit events. Its rows are stored and hashed only where capture is on (decision 6). | A tool hook on the agent host captures every result, and the record stores each with hash, source and collection time |
 | CTL-6 | The record and its evidence sit in an approved store on a host you control. Raw evidence (query results, files, screenshots and transcripts) and the record built from it (findings, registers, rendered views and reports) each carry a retention period set by mode when the case opens. At expiry they are deleted or archived, a legal hold suspends that and each deletion is logged. Reports rendered through the record pass renderer redaction rules. The periods themselves are not set here (decisions 1 and 4). Session transcripts on the responder's workstation also hold incident data and sit outside these rules. | The same store, retention and redaction rules. Agent sessions run on the harness host, so their transcripts fall under the same rules. |
 | CTL-7 | State lives in the record once it is written. The playbooks tell the session to write as it goes, and work not yet written is lost with the session. | State lives in the record. Each run stores evidence as it is collected. |
@@ -1280,4 +1289,8 @@ Before the phase 2 parts they gate:
     through the estate, so it needs the same protection as the record.
 14. Whether the gateway tracks one case budget across principals. It tracks
     the case budget for each principal today, so each role identity on a case
-    gets the full limit.
+    gets the full limit. The coordinator only watches the case total and stops
+    new assignments. A hard limit needs one budget that every identity on the
+    case draws from, with each query reserving its units before it runs. If a
+    hard limit is wanted before unattended runs, that gateway change comes
+    before stage 2b.
