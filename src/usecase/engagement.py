@@ -475,10 +475,10 @@ def _record_case_query(case: dict[str, Any], entry: dict[str, Any], quota_key: s
         # A reply priced by its own query_cost booked that cost only. Units XSIAM had already
         # charged to other running queries sit below its reading too, and a process measuring
         # from that reading would never record them.
-        _note_quota_reading(case, entry.get("remaining_quota"), quota_key)
+        _note_quota_reading(case, entry.get("remaining_quota"), quota_key, observed_at=entry.get("recorded_at"))
 
 
-def _note_quota_reading(case: dict[str, Any], remaining: Any, quota_key: str | None) -> None:
+def _note_quota_reading(case: dict[str, Any], remaining: Any, quota_key: str | None, observed_at: Any = None) -> None:
     """Keep the lowest remaining-quota reading of the UTC day, per tenant, on the case.
 
     Every gateway process working the case measures its next query from this reading when it is
@@ -487,11 +487,18 @@ def _note_quota_reading(case: dict[str, Any], remaining: Any, quota_key: str | N
     cannot raise it. A higher reading does replace a stored one older than
     QUOTA_READING_REORDER_SECONDS: by then the quota itself has risen, and the stale figure,
     below every new reply, would leave the case without a usable reading.
+
+    ``observed_at`` is when the reply was logged. A reply observed on an earlier UTC day than
+    the one it is written on is not recorded: stamped with the write-time date, yesterday's
+    nearly spent quota would pass for today's.
     """
     reading = _finite_units(remaining)
     if reading is None or not isinstance(quota_key, str) or not 0 < len(quota_key) <= MAX_QUOTA_KEY_CHARS:
         return
     today = _utc_day_iso()
+    observed = _aware_utc(observed_at) or datetime.now(UTC)
+    if observed.date().isoformat() != today:
+        return
     stored = case.get("quota_readings")
     readings = {
         key: value
@@ -500,8 +507,17 @@ def _note_quota_reading(case: dict[str, Any], remaining: Any, quota_key: str | N
     }
     current = readings.get(quota_key)
     if current is None or reading <= current["remaining"] or _reading_age_seconds(current) > QUOTA_READING_REORDER_SECONDS:
-        readings[quota_key] = {"remaining": reading, "utc_day": today, "recorded_at": _now_iso()}
+        readings[quota_key] = {"remaining": reading, "utc_day": today, "recorded_at": observed.isoformat()}
     case["quota_readings"] = readings
+
+
+def _aware_utc(value: Any) -> datetime | None:
+    """Parse an ISO timestamp that carries a zone, in UTC; None for anything else."""
+    try:
+        parsed = datetime.fromisoformat(str(value))
+    except (TypeError, ValueError):
+        return None
+    return parsed.astimezone(UTC) if parsed.tzinfo is not None else None
 
 
 def case_quota_reading(case: dict[str, Any] | None, quota_key: str) -> dict[str, float] | None:

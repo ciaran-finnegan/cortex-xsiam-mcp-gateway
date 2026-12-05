@@ -1352,6 +1352,65 @@ def test_a_higher_quota_reading_replaces_a_stored_one_that_is_no_longer_fresh(tm
     assert record(99.0)["quota_readings"]["tenant:aaaa"]["remaining"] == 99.0
 
 
+def test_a_reply_observed_before_midnight_utc_is_not_recorded_as_todays_reading(tmp_path):
+    # The reply arrived just before 00:00 UTC and its log entry is written just after. Stamped with the
+    # write-time date, yesterday's nearly spent quota would pass for today's and hide the reset.
+    store = engagement.CaseStore(tmp_path)
+    owner = MCPContext(auth_headers={}, principal_id="analyst-a@example.test", groups=("Security",))
+
+    def record(remaining, observed):
+        entry = {"units": 0.1, "remaining_quota": remaining, "recorded_at": observed.isoformat()}
+        return store.update(owner, "HUNT-7", lambda case: engagement._record_case_query(case, entry, "tenant:aaaa"))
+
+    now = datetime.now(UTC)
+    case = record(1.0, now - timedelta(days=1))
+    assert case.get("quota_readings", {}) == {}
+    assert case["spend"]["units"] == 0.1
+    # Today's first reading is taken at once, with the time the reply was observed.
+    case = record(99.0, now)
+    assert case["quota_readings"]["tenant:aaaa"] == {"remaining": 99.0, "utc_day": now.date().isoformat(), "recorded_at": now.isoformat()}
+    # A timestamp that cannot be read falls back to the time of writing.
+    entry = {"units": 0.1, "remaining_quota": 98.0, "recorded_at": "not-a-time"}
+    case = store.update(owner, "HUNT-7", lambda case: engagement._record_case_query(case, entry, "tenant:aaaa"))
+    assert case["quota_readings"]["tenant:aaaa"]["remaining"] == 98.0
+
+
+@pytest.mark.asyncio
+async def test_a_peer_priced_by_query_cost_never_makes_the_case_record_less_than_was_spent(gateway, monkeypatch, tmp_path):
+    # Two processes each read 100 units remaining, then run one 1-unit query each at the same time. XSIAM
+    # prices the first reply with query_cost and both replies report 98 left. The second process cannot
+    # tell that one of the two units is its peer's, so it books both: 3 units for 2 spent. That is the
+    # side to err on. Booking nothing for the second query (1 unit for 2 spent) is what must not happen.
+    monkeypatch.setattr(get_config(), "engagement_store_dir", str(tmp_path / "cases"))
+    replies = [{"remaining_quota": 98.0, "query_cost": 1.0}, {"remaining_quota": 98.0}]
+
+    class Tenant:
+        api_key, api_key_id = "test-key", "test-key-id"
+
+        async def send_request(self, path, data=None, **kwargs):
+            reply = {"query_id": f"synthetic-query-{len(replies)}", "status": "SUCCESS", "number_of_results": 1}
+            return {"reply": {**reply, **replies.pop(0), "results": {"data": [{"host_name": "web-01", "_time": 1}]}}}
+
+    async def quota_reply(ctx):
+        return {"remaining_quota": 100.0}
+
+    monkeypatch.setattr(cost_guard, "_fetch_quota_reply", quota_reply)
+    server = gateway(fetcher=Tenant())
+    processes, results = [{}, {}], []
+    async with Client(server) as first, Client(server) as second:
+        for process, client in zip(processes, (first, second), strict=True):
+            with _gateway_process(process):
+                await client.call_tool("set_engagement", {"mode": "incident_response", "case_id": "HUNT-8"})
+                results.append(_payload(await client.call_tool("query_dataset", {**BUDGET_QUERY, "fields": [f"f{len(results)}"]})))
+        with _gateway_process(processes[0]):
+            state = _payload(await first.call_tool("get_engagement", {}))
+
+    assert [result["quota"]["actual_units_source"] for result in results] == ["query_cost", "remaining_quota_delta"]
+    assert results[0]["quota"]["actual_units"] == 1.0
+    assert 2.0 <= state["case_spend"]["units"] <= 3.0
+    assert results[1]["quota"]["actual_units"] >= 1.0
+
+
 def test_a_query_the_guard_could_not_measure_is_not_priced_from_the_sessions_older_reading():
     # After a timed-out query the guard holds its estimate against the quota, so the next reply can sit
     # above the guard's figure and it reports no actual_units. The session's own last reading may be far

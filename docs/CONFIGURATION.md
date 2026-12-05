@@ -462,9 +462,10 @@ the drop since an earlier reading (`actual_units_source:
 "remaining_quota_delta"`, `actual_units_approximate: true`). Which earlier
 reading it uses decides whether a unit is counted once:
 
-1. **This process's last reading.** Every reply moves it, so two queries that
-   overlap in one process are each measured from the reading before their own
-   reply and share the drop between them. Their sum is what the tenant spent;
+1. **This process's last reading.** Every reply moves it, except the late
+   overlapping reply described below, so two queries that overlap in one
+   process are each measured from the reading before their own reply and share
+   the drop between them. Their sum is what the tenant spent;
    the split between them is not exact, and `actual_units_overlap: true` marks
    both. If the process handles two overlapping replies in the opposite order
    to the one XSIAM produced them in, the newer reply's drop already holds the
@@ -482,13 +483,18 @@ reading it uses decides whether a unit is counted once:
    `remaining_quota`, uses the case's reading only while it is at most
    `COST_GUARD_QUOTA_STALE_SECONDS` old. A reply priced by its own
    `query_cost` leaves no reading on the case, because it booked only its own
-   cost and not the rest of the drop. A higher reading replaces the stored one
-   once that is more than 60 seconds old, which covers the daily reset and a
-   quota top-up.
+   cost and not the rest of the drop. A peer that measures by quota delta at
+   the same moment then books the whole drop, its own units and that reply's,
+   so the case records too much, never too little. A higher reading replaces
+   the stored one once that is more than 60 seconds old, which covers the daily
+   reset and a quota top-up, and a reply logged before 00:00 UTC is never
+   written as the new day's reading.
 
 When neither reading is at or above the reply's figure the query has no
 measured cost and is recorded at its estimate's high bound, flagged
 `units_estimated`; the session's own older reading is not used in its place.
+The one exception is the late overlapping reply in rule 1, which is recorded
+at 0 because a newer reply already carried its units.
 
 Before this rule two stdio gateways alternating 1-unit queries on one case
 each recorded 2 units per query after their first, because each measured from
