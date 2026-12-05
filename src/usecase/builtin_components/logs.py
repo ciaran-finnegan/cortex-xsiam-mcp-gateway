@@ -24,6 +24,7 @@ from usecase.cost_guard import (
     quota_position,
 )
 from usecase.cost_guard import result_fields as cost_guard_result_fields
+from usecase.dataset_list_cache import get_dataset_records
 from usecase.fetcher import get_fetcher
 from usecase.identity import resolve_mcp_context
 from usecase.learning_observers import observe_field_catalog
@@ -47,7 +48,6 @@ from usecase.xql_discovery import (
     filter_authorized_dataset_records,
     filter_field_catalog,
     infer_field_catalog,
-    parse_dataset_reply,
     policy_dataset_records,
 )
 from usecase.xql_errors import xql_error_details
@@ -266,9 +266,7 @@ async def list_log_datasets(
     """
     context = _get_lifespan_context(ctx)
     try:
-        fetcher = await get_fetcher(ctx)
-        response_data = await fetcher.send_request("/xql/get_datasets", data={"request_data": {}})
-        dataset_records = parse_dataset_reply(response_data)
+        dataset_records, _cached = await get_dataset_records(ctx, context, get_fetcher)
         allowed_records, truncated = filter_authorized_dataset_records(
             dataset_records,
             context,

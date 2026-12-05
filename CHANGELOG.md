@@ -4,6 +4,16 @@ This project follows a lightweight changelog format until stable releases begin.
 
 ## Unreleased
 
+- `list_log_datasets`, `find_datasets`, `validate_xql` and the investigation
+  helpers now share one per-process cache of the tenant dataset list, so a
+  burst of calls makes one `get_datasets` request. `DATASET_LIST_CACHE_TTL_SECONDS`
+  (default `300`, `0` disables) sets its lifetime; at most 16 lists are kept.
+  Entries are keyed by credential profile and a one-way fingerprint of the key
+  used, never by principal, so profiles never share a list and a rotated key
+  misses. The broker is checked before every lookup, dataset policy still
+  filters per principal, and failed or forbidden fetches are not cached.
+  `validate_xql` previously kept its own list for an hour keyed by tenant and
+  profile; it now uses the shared cache.
 - `query_dataset` aggregates that group by a field which may hold an array
   (`alerts.host_name` and `alerts.user_name`, plus fields discovery recorded as
   arrays), or count, count_distinct, min or max it, now add
