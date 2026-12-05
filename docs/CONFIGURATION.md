@@ -830,6 +830,53 @@ unset, `python -m intents label` refuses to run.
 | `INTENT_KEEP_LITERALS` | `ip,host` | Literal types sent as written: `ip`, `host`, `user`, `email`, `hash`, `uuid`, `number`, `duration`, `time`, `term`. All others become type tokens. Adding `term` sends free-text search terms, which can hold anything a person typed. |
 | `INTENT_SESSION_GAP_MINUTES` | `30` | Time between two of a person's queries that starts a new session. |
 
+## Example Role Policies
+
+[`docs/examples/enterprise-role-policy.env`](examples/enterprise-role-policy.env)
+is a copyable policy for six common roles. It sets `TOOL_ACCESS_POLICY`,
+`LOG_SEARCH_DATASET_POLICY`, `RAW_XQL_PRIVILEGED_GROUPS`, `SCRIPT_RUN_GROUPS`,
+`FILE_RETRIEVAL_GROUPS` and `XSIAM_CREDENTIAL_PROFILES`, with synthetic group
+names to replace with your own. The example turns on `SCRIPT_RUN_ENABLED` and
+`FILE_RETRIEVAL_ENABLED` so the gates can be shown; both stay off by default and
+need the settings in their own sections before startup succeeds.
+
+| Role (group) | Used for | Tools | Datasets | Raw XQL | Script runs and file retrieval |
+| --- | --- | --- | --- | --- | --- |
+| `SOC-Tier1` | First-line triage with typed queries | Triage set (24) | Short list (5) | No | No |
+| `SOC-Tier2` | Incident response on endpoints | Triage set plus asset reads and endpoint tools (33) | Wider list (10) | No | Yes |
+| `SOC-Hunter` | Hypothesis-driven hunting | Triage set plus asset reads and vulnerabilities (29) | Hunting list (14) | No | No |
+| `Platform-Admin` | Gateway and detection engineering | All, except the endpoint tools that need a gate group | All | Yes | No |
+| `GRC-Auditor` | Read-only review of cases and the caller's own engagement log | Case and engagement reads (6) | None | No | No |
+| `svc-soc-automation` | Scheduled log-source health checks | Fixed health and query tools (6) | Ingestion health (2) | No | No |
+
+The counts are the number of tools or datasets the example names for the role.
+The suite in `tests/test_enterprise_role_policies.py` loads the example file and
+checks each cell of this table, along with:
+
+- The exact tools each role can list and call, and the tools it is refused, in
+  every engagement mode. Modes only remove tools; none grants a role anything
+  its groups deny.
+- Datasets: a role may query only the datasets it lists, and `*` is not a
+  dataset it can name. Only `Platform-Admin` holds `*`.
+- Raw XQL (`execute_xql_query`) needs a group in `RAW_XQL_PRIVILEGED_GROUPS`,
+  the tool grant and a `*` dataset grant. Only `Platform-Admin` has all three,
+  and the tool is hidden in `operations` and `unset` mode.
+- `run_endpoint_script`, `get_endpoint_script_run` and `retrieve_endpoint_files`
+  need a group in `SCRIPT_RUN_GROUPS` or `FILE_RETRIEVAL_GROUPS`. `Platform-Admin`
+  holds `*` and is still refused; only `SOC-Tier2` can use them, and only in
+  `incident_response` or `threat_hunt`.
+- A principal with no group, or only groups the policy does not name, gets
+  nothing, including credentials. Group names are case-sensitive.
+- A principal in two roles gets the union of both roles' tools and datasets and
+  nothing more. For credentials the lowest `priority` number wins, so the
+  example gives the broadest key the lowest number.
+- Adding `*` to a low-privilege role, or adding a role to a gate group, changes
+  the tools the role can reach and fails the suite.
+
+`GRC-Auditor` can read only its own engagement log: `get_engagement_log` returns
+the caller's cases and no one else's. To change a role, edit the example file
+and update the expectations in the test in the same pull request.
+
 ## Example `.env`
 
 Non-secret settings only, the key, key id and cursor secret are injected at
