@@ -4,6 +4,16 @@ This project follows a lightweight changelog format until stable releases begin.
 
 ## Unreleased
 
+- Field-level output redaction (`OUTPUT_REDACTION_POLICY`), off by default: a
+  JSON list of `{datasets, fields, exempt_groups}` rules, validated at startup.
+  For a principal outside a rule's exempt groups, typed queries and helpers
+  return a redacted field as `"[REDACTED]"` and refuse it in a filter, sort,
+  group-by, metric, metric alias, time bucket or continuation key; raw-record
+  fields are redacted too. Raw XQL and the `validate_xql` probe are refused on
+  affected datasets and on queries whose datasets cannot be named;
+  `coverage_gap` and the case and issue API tools are refused under a matching
+  rule. Continuation cursors bind the redaction policy. Audit events carry an
+  `output_redaction` summary of datasets, counts and refusal rules, never values.
 - `query_dataset` aggregates that group by a field which may hold an array
   (`alerts.host_name` and `alerts.user_name`, plus fields discovery recorded as
   arrays), or count, count_distinct, min or max it, now add

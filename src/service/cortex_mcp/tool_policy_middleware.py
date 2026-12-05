@@ -8,6 +8,7 @@ from fastmcp.tools.tool import Tool, ToolResult
 
 from usecase.engagement import load_engagement
 from usecase.identity import resolve_mcp_context
+from usecase.output_redaction import ensure_api_records_unredacted
 from usecase.tool_policy import authorize_tool, ensure_tool_authorized
 
 logger = logging.getLogger(__name__)
@@ -23,6 +24,8 @@ class ToolPolicyMiddleware(Middleware):
     ) -> ToolResult:
         principal = resolve_mcp_context(context.fastmcp_context)
         ensure_tool_authorized(principal, context.message.name)
+        # Case and issue API records cannot be redacted field by field; refuse them under a matching rule.
+        ensure_api_records_unredacted(principal, context.message.name)
         return await call_next(context=context)
 
     async def on_list_tools(

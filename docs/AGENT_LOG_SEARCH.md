@@ -187,3 +187,11 @@ stage, so a total beyond the limit needs a `count` aggregate.
 The gateway removes unrequested columns even if XSIAM returns them and truncates
 oversized values. Agents should disclose truncation or incomplete pagination
 when it can affect the answer.
+
+When the operator has set an output redaction policy, a field may be redacted
+for the caller. Its values come back as `"[REDACTED]"`, and the result carries a
+`redaction` block (helpers: `provenance.redaction`) naming the fields. A call
+that uses a redacted field in a filter, sort, group-by or metric, or raw XQL on
+an affected dataset, returns `error: "output_redaction"` with the rule, dataset
+and field. Tell the user the field is redacted for them; do not try to recover
+its value another way. See [Configuration](CONFIGURATION.md#output-redaction).

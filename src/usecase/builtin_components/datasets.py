@@ -28,6 +28,13 @@ from usecase.dataset_query import (
 from usecase.engagement import current_mode, get_mode_policy
 from usecase.identity import resolve_mcp_context
 from usecase.log_policy import DatasetAuthorizationError, ensure_dataset_authorized
+from usecase.output_redaction import (
+    RedactionRefusal,
+    enforce_plan,
+    output_stats,
+    redact_rows,
+    response_block,
+)
 from usecase.xql_discovery import extract_xql_rows
 from usecase.xql_docs import DOCS_GUIDANCE, help_topic_docs
 from usecase.xql_errors import xql_error_details
@@ -173,6 +180,8 @@ async def query_dataset(
         )
         # The same lookahead row as the executed query, so a dry run shows the XQL that would run.
         compiled = build_dataset_xql(plan, lookahead=True)
+        # Before a dry run too: a refused plan is refused the same way whether or not it would run.
+        enforce_plan(principal, plan)
         if dry_run:
             return {
                 "success": True,
@@ -186,6 +195,8 @@ async def query_dataset(
             }
         return await _execute_plan(ctx, principal, plan, approval=approval, tool="query_dataset")
     except CostGuardRefusal as e:
+        return e.payload
+    except RedactionRefusal as e:
         return e.payload
     except (DatasetAuthorizationError, ValueError) as e:
         return {"success": False, "executed": False, "error": str(e)}
@@ -213,6 +224,8 @@ async def continue_dataset_query(
         )
     except CostGuardRefusal as e:
         return e.payload
+    except RedactionRefusal as e:
+        return e.payload
     except (DatasetAuthorizationError, ValueError) as e:
         return {"success": False, "executed": False, "error": str(e)}
     except Exception as e:
@@ -229,6 +242,8 @@ async def _execute_plan(
     tool: str | None = None,
 ) -> dict[str, Any]:
     compiled = build_dataset_xql(plan, seek_values=seek_values, lookahead=True)
+    # Checked again here so a decoded continuation plan meets the redaction policy in force now.
+    redaction = enforce_plan(principal, plan)
     response = await run_xql_query(
         ctx,
         compiled.xql,
@@ -251,7 +266,8 @@ async def _execute_plan(
 
     safe_limit = compiled.page_limit
     raw_rows = extract_xql_rows(response)
-    page_rows = raw_rows[:safe_limit]
+    # Redacted before the response budget, so a redacted value's length cannot show in the byte count.
+    page_rows = redact_rows(raw_rows[:safe_limit], redaction)
     rows, budget = bound_result_rows(
         page_rows,
         hidden_fields=compiled.hidden_fields,
@@ -267,6 +283,7 @@ async def _execute_plan(
     )
     has_more = completeness["has_more"]
     continuation = _continuation(plan, principal, emitted_raw_rows, has_more)
+    redaction_fields = response_block(redaction, output_stats(rows, redaction))
     warning = completeness.pop("incomplete_result_warning", None)
 
     return {
@@ -288,6 +305,7 @@ async def _execute_plan(
         },
         "xsiam": result_metadata(response),
         "truncation": budget,
+        **redaction_fields,
         **cost_guard_result_fields(response),
     }
 

@@ -38,6 +38,7 @@ from usecase.helper_runtime import (
     HelperUpstreamError,
     allowed_dataset_names,
     execute_query,
+    redaction_refusal_response,
     refusal_response,
     run_plan,
     upstream_error_response,
@@ -48,6 +49,11 @@ from usecase.log_policy import (
     DatasetAuthorizationError,
     authorize_dataset,
     ensure_dataset_authorized,
+)
+from usecase.output_redaction import (
+    RedactionRefusal,
+    dataset_redaction,
+    redact_field_catalog,
 )
 from usecase.xql_builder import _validate_identifier
 from usecase.xql_discovery import (
@@ -133,7 +139,10 @@ async def _check_dataset(run: HelperRun, resolved: ResolvedDataset, window_hours
         "description": resolved.entry.description,
         "catalogue_source": resolved.source,
         "fields_observed": len(fields),
-        "fields": [{"name": item["name"], "type": item["type"]} for item in fields[:MAX_HEALTH_FIELDS]],
+        "fields": [
+            {"name": item["name"], "type": item["type"]}
+            for item in redact_field_catalog(fields[:MAX_HEALTH_FIELDS], dataset_redaction(run.principal, dataset))
+        ],
         "fields_truncated": len(fields) > MAX_HEALTH_FIELDS,
     }
     if observed is None:
@@ -373,6 +382,8 @@ async def dataset_health(
         return response
     except CostGuardRefusal as e:
         return refusal_response(e, run)
+    except RedactionRefusal as e:
+        return redaction_refusal_response(e, run)
     except ExpectedSourcesError as e:
         return {"success": False, "error": f"{e}; contact the gateway operator."}
     except HelperUpstreamError as e:
