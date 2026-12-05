@@ -25,13 +25,19 @@ name: cortex-xsiam-gateway
 services:
   # Gives the state volume to the gateway user and closes it to everyone else.
   # A new named volume is owned by root, and the gateway user could not write to it.
+  # The mode is set before the hand-over: with only the CHOWN capability, root can
+  # no longer change the mode of a directory it has given away. On a later start the
+  # volume already belongs to the gateway user and is left alone. ($$ is Compose's
+  # escape for a literal $, so the shell runs the stat.)
   volume-init:
     image: busybox:1.37 # pin by digest in real use
     user: "0:0"
     command:
       - sh
       - -c
-      - "chown ${GATEWAY_UID:?set GATEWAY_UID}:${GATEWAY_GID:?set GATEWAY_GID} /state && chmod 700 /state"
+      - >-
+        if [ "$$(stat -c %u:%g /state)" != "${GATEWAY_UID:?set GATEWAY_UID}:${GATEWAY_GID:?set GATEWAY_GID}" ];
+        then chmod 700 /state && chown ${GATEWAY_UID}:${GATEWAY_GID} /state; fi
     volumes:
       - gateway-state:/state
     read_only: true

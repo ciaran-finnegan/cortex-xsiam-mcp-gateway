@@ -252,7 +252,11 @@ the setting off.
 
 [`docker-compose.yml`](examples/deploy/docker-compose.yml) runs two services. A
 one-shot `volume-init` gives a new named volume to the gateway user with mode
-`0700`, because a new named volume is owned by root. The `gateway` service runs
+`0700`, because a new named volume is owned by root. It sets the mode before it
+changes the owner, since it keeps only the `CHOWN` capability and could not
+change the mode afterwards, and it leaves a volume the gateway user already owns
+alone. That command sequence was run with those capabilities on throwaway
+volumes; the Compose file as a whole was not. The `gateway` service runs
 as that user, with a read-only root, a `/tmp` tmpfs, no capabilities and the
 `/ping/` health check.
 
