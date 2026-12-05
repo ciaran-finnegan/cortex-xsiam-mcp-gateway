@@ -217,7 +217,8 @@ A phone bridge is the out-of-band option that an agent can join, through
 Pipecat or LiveKit over SIP. Callers on a bridge are not authenticated the way
 chat senders are, and a spoken answer reaches everyone on the line. On a bridge
 the agent should speak incident data only when each caller has been verified
-against the roster, for example with a personal PIN, and otherwise acknowledge
-aloud and answer the requester over an authenticated channel. A standby tenant needs the application registered
-and consented before the incident. No bot API was found for Slack huddles or
-Signal calls.
+against the roster, for example with a personal PIN. Otherwise it should
+acknowledge aloud and answer a verified requester over an authenticated
+channel, and a caller who is not verified gets no incident data. A standby
+tenant needs the application registered and consented before the incident. No
+bot API was found for Slack huddles or Signal calls.

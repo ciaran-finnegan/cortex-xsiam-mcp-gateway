@@ -203,8 +203,10 @@ model:
   verified items in summary form. Raw evidence, credential material and
   unverified findings cannot be read through it.
 - Code checks the sender and every member of the destination against the
-  roster before a reply is posted. If anyone is not on the roster, the reply
-  goes privately to the requester and the incident lead is told.
+  roster before a reply is posted. A sender who is not on the roster gets no
+  incident data. Where the sender is on the roster and another member is not,
+  the reply goes privately to the sender. The incident lead is told in both
+  cases.
 - Replies are capped in size, logged against the case and can go only to the
   incident channel or the requester.
 - The liaison holds no source tools.
@@ -310,7 +312,7 @@ sequenceDiagram
 | --- | --- | --- |
 | 2a | Teams chat agent installed in the incident meeting chat or channel | Reads every message and replies without tenant-wide admin consent, where tenant policy allows the app and its resource-specific permissions. Messages carry the sender's authenticated identity for the roster check (CALL-6). |
 | 2b | Transcript feed: Work IQ real-time transcripts, or a self-hosted meeting bot if the preview or its lag is a blocker | The lag of 15 seconds to 1 minute suits logging decisions (CALL-3). Requests still go through chat. |
-| 3 | Phone bridge agent over SIP with Pipecat or LiveKit | Out of band (CALL-7). It speaks incident data only when every caller is verified against the roster. Otherwise it acknowledges aloud and answers the requester over an authenticated channel. |
+| 3 | Phone bridge agent over SIP with Pipecat or LiveKit | Out of band (CALL-7). It speaks incident data only when every caller is verified against the roster. Otherwise it acknowledges aloud and answers a verified requester over an authenticated channel. A caller who is not verified gets no incident data. |
 
 The liaison treats speech and chat as untrusted input. It logs decisions and
 actions as proposed responder events and reads them back in chat for the
@@ -319,10 +321,11 @@ lead has agreed (CALL-5).
 
 A sender check does not cover the audience. Before incident data is posted,
 code compares the members of the chat with the roster, which needs permission
-to read the chat's members. If anyone is not on the roster, the answer goes to
-the requester in a private chat and the incident lead is told (CALL-6). None of
-this helps when an attacker reads through a rostered account or tenant-level
-access, which is the case CALL-7 covers.
+to read the chat's members. A sender who is not on the roster gets no incident
+data in any channel. Where the sender is on the roster and another member is
+not, the answer goes to the sender in a private chat. The incident lead is told
+in both cases (CALL-6). None of this helps when an attacker reads through a
+rostered account or tenant-level access, which is the case CALL-7 covers.
 
 ## Code renders every view from the record
 
