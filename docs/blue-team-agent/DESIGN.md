@@ -59,9 +59,11 @@ files a person asked for. A long incident outgrows one context, parallel agents
 cannot see each other's findings, and a diagram drawn at 10:00 is wrong by
 14:00.
 
-Here every agent run starts from a brief built from the record and ends by
-writing typed results back. No run lasts long enough to need its context
-compacted, and a crash loses one lead's work in progress (CTL-7).
+Here every agent run starts from a brief built from the record and writes
+typed results back. An investigator stores each piece of evidence as it is
+collected, so a crash costs only the unfinished reasoning on one lead. The lead
+reopens and the next run starts from the stored evidence (CTL-7). No run lasts
+long enough to need its context compacted.
 
 The record service is code and calls no model, like the gateway. It validates
 each write against the schema, refuses a finding whose evidence it cannot
@@ -76,9 +78,10 @@ erDiagram
   LEAD ||--o{ FINDING : produces
   FINDING ||--o| VERDICT : "checked by"
   FINDING }o--|{ EVIDENCE : cites
-  FINDING ||--o{ EVENT : "accepted as"
-  FINDING ||--o{ RELATIONSHIP : "accepted as"
-  FINDING ||--o{ LABEL_CHANGE : "accepted as"
+  FINDING |o--o{ EVENT : "accepted as"
+  FINDING |o--o{ RELATIONSHIP : "accepted as"
+  FINDING |o--o{ LABEL_CHANGE : "accepted as"
+  EVENT }o--o{ EVIDENCE : cites
   ENTITY ||--o{ LABEL_CHANGE : "status history"
   ENTITY ||--o{ RELATIONSHIP : "source or target"
   EVENT }o--o{ ENTITY : "actor or target"
@@ -129,6 +132,8 @@ erDiagram
     string track "attacker or responder"
     string technique "ATT&CK id"
     string summary
+    string source "finding, call or person"
+    string state "proposed or confirmed"
   }
   LABEL_CHANGE {
     string from_status
@@ -140,6 +145,7 @@ erDiagram
     string text
     string owner
     string state
+    string source "call, chat or person"
     datetime decided_at
   }
 ```
@@ -147,6 +153,12 @@ erDiagram
 - One event table carries both timelines. `track` separates attacker from
   responder, and the combined timeline is a merge by time (REC-6). The STIX
   incident extension makes the same split between Event and Task.
+- Attacker events come from accepted findings. A responder event can also come
+  straight from the call: it cites the transcript or chat line as evidence,
+  starts as proposed and is confirmed by the incident lead at read-back
+  (CALL-3). Decisions are captured the same way and record their source.
+- A person can write an event, relationship or label change directly with a
+  reason, so the link to a finding is optional (REC-10).
 - Credentials and data stores are entity types, so the credentials and data
   registers (REC-3, REC-4) are filtered views with extra fields for rotation
   state, volume and classification.
@@ -164,7 +176,7 @@ erDiagram
 | Coordinator | A trigger fires, a finding lands or a timer ticks | Record summary | Leads and their priority | Record only |
 | Investigator | A lead is assigned | One lead and the slice of the record it concerns | Proposed findings, evidence, new entities, the labels `suspected` and `needs investigation` | Gateway, other read-only source servers, file reader, record |
 | Verifier | A finding is proposed | The claim and its cited evidence, without the investigator's reasoning | Verdicts | Same read-only sources, record |
-| Liaison | A call or channel opens | Transcript, chat, record | Leads, proposed responder events and decisions, chat replies | Record, chat post |
+| Liaison | A call or channel opens | Transcript, chat, the record's disclosure view | Leads, proposed responder events and decisions, chat replies | Record, chat post |
 | Reporter | A report is requested or scheduled | Record | Narrative text in report slots | Record only |
 
 The coordinator is a code loop with a planning step. It takes the
@@ -178,11 +190,26 @@ extra investigators add reasoning in parallel and no query throughput. The
 coordinator sizes the pool to the query ceiling and spends against the case
 budget the gateway already tracks (CTL-4).
 
-No role combines attacker-controlled input, access to sensitive data and a way
-to send data out or change a system. Investigators and the verifier read logs
-and can only write typed fields to the record. The liaison can post, but only
-to the incident channel, and holds no source tools. No role in phases 1
-and 2 holds a tool that changes a system (CTL-1, CTL-3).
+Investigators and the verifier read attacker-controlled log content and
+sensitive data, and their only output is typed fields in the record. The
+coordinator and the reporter read the record and have no way to send data out.
+
+The liaison is the exception. It reads untrusted speech and chat, reads the
+record and can post, so a planted instruction could try to make it disclose
+record content or post a false answer. Its limits are enforced outside the
+model:
+
+- The record service gives a liaison session a disclosure view: accepted and
+  verified items in summary form. Raw evidence, credential material and
+  unverified findings cannot be read through it.
+- Code checks the sender and every member of the destination against the
+  roster before a reply is posted. If anyone is not on the roster, the reply
+  goes privately to the requester and the incident lead is told.
+- Replies are capped in size, logged against the case and can go only to the
+  incident channel or the requester.
+- The liaison holds no source tools.
+
+No role in phases 1 and 2 holds a tool that changes a system (CTL-1, CTL-3).
 
 ## A finding is checked before people see it
 
@@ -265,7 +292,7 @@ sequenceDiagram
 
   R->>C: Asks the agent a question by name
   C->>L: Message or transcript line with sender identity
-  L->>S: Check sender against roster, search the record
+  L->>S: Check sender and channel members against roster, search the record
   alt The record holds the answer
     L->>C: Answer with evidence links
   else New question
@@ -281,14 +308,21 @@ sequenceDiagram
 
 | Step | Plumbing | Why |
 | --- | --- | --- |
-| 2a | Teams chat agent installed in the incident meeting chat or channel | Reads every message and replies without tenant-wide admin consent. Messages carry the sender's authenticated identity for the roster check (CALL-6). |
+| 2a | Teams chat agent installed in the incident meeting chat or channel | Reads every message and replies without tenant-wide admin consent, where tenant policy allows the app and its resource-specific permissions. Messages carry the sender's authenticated identity for the roster check (CALL-6). |
 | 2b | Transcript feed: Work IQ real-time transcripts, or a self-hosted meeting bot if the preview or its lag is a blocker | The lag of 15 seconds to 1 minute suits logging decisions (CALL-3). Requests still go through chat. |
-| 3 | Phone bridge agent over SIP with Pipecat or LiveKit | Out of band (CALL-7), and it brings spoken replies |
+| 3 | Phone bridge agent over SIP with Pipecat or LiveKit | Out of band (CALL-7). It speaks incident data only when every caller is verified against the roster. Otherwise it acknowledges aloud and answers the requester over an authenticated channel. |
 
 The liaison treats speech and chat as untrusted input. It logs decisions and
 actions as proposed responder events and reads them back in chat for the
 incident lead to confirm. It posts unprompted only for the urgent classes the
 lead has agreed (CALL-5).
+
+A sender check does not cover the audience. Before incident data is posted,
+code compares the members of the chat with the roster, which needs permission
+to read the chat's members. If anyone is not on the roster, the answer goes to
+the requester in a private chat and the incident lead is told (CALL-6). None of
+this helps when an attacker reads through a rostered account or tenant-level
+access, which is the case CALL-7 covers.
 
 ## Code renders every view from the record
 
@@ -329,8 +363,10 @@ flowchart LR
 | ATT&CK layer and Attack Flow file | Event techniques | INV-5 |
 | Exercise scorecard | Red team log matched to events, with time to detect | EX-2 |
 
-The reporter writes prose only. A check rejects any narrative that names an
-entity, time or technique the record does not hold (REC-8).
+The reporter writes prose only. A check rejects a narrative statement that
+lacks an observed or inferred mark, lacks a link to a record item with
+evidence, or names an entity, time or technique the record does not hold
+(REC-8).
 
 ## The gateway already enforces most of the controls
 
@@ -338,18 +374,20 @@ entity, time or technique the record does not hold (REC-8).
 | --- | --- | --- |
 | CTL-1 | The agent's group has no grant for endpoint scripts or file retrieval. Other source servers get read-only credentials. Phase 3 action proposals need an approval path the agent cannot answer itself. The gateway's typed `approval` argument is not one, because an unattended agent can send it (see [approval without elicitation](../SECURITY_MODEL.md#approval-without-elicitation)). | Gateway policy, new for phase 3 |
 | CTL-2 | The agent has its own service identity. The gateway audits every call with principal and case id. SDK tool hooks log every other tool call to the same collector. | Gateway, new hooks |
-| CTL-3 | The gateway labels returned rows `content_trust: "untrusted_data"`. Agents return schema-bound output, the record caps and types every field, and the roles are split as above. | Gateway, new |
+| CTL-3 | The gateway labels returned rows `content_trust: "untrusted_data"`. Agents return schema-bound output, the record caps and types every field, the roles are split as above and the liaison reads the record through a disclosure view. | Gateway, new |
 | CTL-4 | The gateway's case budget and reserve bound query spend, and approval cannot lift either. The cost guard's approval threshold is no limit on an unattended agent, which can type the approval itself up to the daily approval cap. The coordinator caps model spend and run time per lead and per case. | Gateway, new |
 | CTL-5 | The record stores each piece of evidence with hash, source and collection time | New |
-| CTL-6 | The record store sits on a host you control and reports pass renderer redaction rules | New, decision 1 |
+| CTL-6 | The record and its evidence sit in an approved store on a host you control. Raw evidence (query results, files, screenshots and transcripts) carries a retention period set by mode when the case opens. At expiry it is deleted or archived, a legal hold suspends that and each deletion is logged. Reports pass renderer redaction rules. The periods themselves are not set here. | New, decisions 1 and 7 |
 | CTL-7 | State lives in the record | New |
 | CTL-8 | The agent host, the record store and one channel sit outside the corporate tenant. The gateway accepts API-key or signed-header identity when Entra is in doubt. | Decision 4 |
 | CTL-9 | Confidence and the coverage note are required fields | New |
 
 One published test of planted log text reports 96% success against undefended
 summarisation and 38% with constrained output. Filters lower the rate. The permission split limits what a successful
-injection can do: write a wrong finding that the verifier and a person still
-review.
+injection can do. Through an investigator it can write a wrong finding, which
+the verifier and a person still review. Through the liaison it can post a wrong
+answer or one that shares too much, bounded by the disclosure view and the
+roster check.
 
 ## Reuse and build
 
@@ -382,9 +420,10 @@ to the record through MCP from the first day.
 
 ## Decisions needed
 
-1. Which model deployment is approved for incident data. Claude Managed Agents
-   is not eligible for zero data retention, which points to the Agent SDK on
-   your own host.
+1. Which model deployment is approved for incident data, and on what retention
+   terms. The Agent SDK keeps tools and state on your host, but every prompt
+   still goes to the model endpoint. Claude Managed Agents is not eligible for
+   zero data retention.
 2. Whether the record service is the source of truth with a one-way mirror to
    the case tool in use, or DFIR-IRIS holds the record with custom attributes.
    This design assumes the first.
@@ -396,3 +435,5 @@ to the record through MCP from the first day.
 6. Where the code lives. The gateway carries the upstream Palo Alto Networks
    licence, so the record service and harness fit better in a separate
    repository as clients of the gateway.
+7. How long raw evidence is kept for incidents, hunts and exercises, and who
+   may place a legal hold.

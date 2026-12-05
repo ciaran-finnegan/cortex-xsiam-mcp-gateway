@@ -88,7 +88,7 @@ chat and on the call. Phase 3 adds scheduled hunting and proposals for action.
 | CALL-3 | Incident lead | Decisions, actions and owners captured from the call into the responder timeline and read back for confirmation | The responder timeline is kept without a scribe | 2 |
 | CALL-4 | Incident lead | A short situation update at an agreed interval and on any material change | Late joiners catch up without stopping the call | 2 |
 | CALL-5 | Incident lead | The agent to stay silent unless addressed, except for agreed classes of urgent finding | It adds no noise | 2 |
-| CALL-6 | Incident lead | The agent to answer only verified responders on the incident roster | An attacker who joins the call learns nothing from it | 2 |
+| CALL-6 | Incident lead | The agent to answer only verified responders on the incident roster, and only where everyone who can see or hear the reply is on it | An attacker who joins the call learns nothing from it | 2 |
 | CALL-7 | Incident lead | The agent reachable over an out-of-band channel when the collaboration tenant may be compromised | The response does not depend on a platform the attacker may be reading | 2 |
 
 ### Reports
@@ -126,8 +126,8 @@ chat and on the call. Phase 3 adds scheduled hunting and proposals for action.
 | CTL-3 | Operator | Log content, file content and call speech treated as untrusted data and never as instructions | Attacker-controlled text cannot steer the agent | 1 |
 | CTL-4 | Operator | Limits on query quota, model spend and run time, with spend reported | Cost is bounded and visible | 1 |
 | CTL-5 | Operator | Raw evidence stored with hash, source and collection time | Findings stand up to audit and legal review | 1 |
-| CTL-6 | Operator | Incident data kept in approved stores, with redaction and retention rules | Sensitive data does not spread | 1 |
-| CTL-7 | Operator | All state held in the record, outside any agent's context | A restart, crash or handover loses nothing | 1 |
+| CTL-6 | Operator | Incident data kept in approved stores, with redaction rules and a retention period for raw evidence | Sensitive data does not spread or outlive its purpose | 1 |
+| CTL-7 | Operator | All state held in the record, outside any agent's context | A restart, crash or handover loses no evidence or finding | 1 |
 | CTL-8 | Operator | The agent's access, model path and record store independent of systems likely to be compromised | It still works when the identity provider or collaboration tenant is the victim | 2 |
 | CTL-9 | Responder | The agent to state its confidence and what it has not checked | People know how far to rely on an answer | 1 |
 

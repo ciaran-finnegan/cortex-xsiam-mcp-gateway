@@ -159,13 +159,13 @@ and another audit trail to collect.
 | CACAO 2.0 | Machine-readable playbooks | Small community |
 | [VERIS](https://github.com/vz-risk/veris) | Classifying the incident in the review | Timelines are deferred to a planned 2.0 |
 
-## The Claude Agent SDK, self-hosted, fits incident data best
+## The Claude Agent SDK, self-hosted, keeps tools and state on your host
 
 | Option | Fits | Limits |
 | --- | --- | --- |
 | Claude Code by hand | Today's setup | A person drives each step |
 | [Claude Code headless and scheduled tasks](https://code.claude.com/docs/en/headless.md) | Scheduled hunts and scripted runs. Triggers by schedule, API call or GitHub event. | Scheduled tasks are a research preview and are not built for multi-agent state lasting hours |
-| [Claude Agent SDK](https://code.claude.com/docs/en/agent-sdk/overview.md), self-hosted | The Claude Code harness as a library: subagents, hooks that can block a tool call, permissions, MCP, sessions and JSON-schema output. Runs on a host you control beside the gateway. | You operate it. Session files are local, so crash recovery needs your own state store. |
+| [Claude Agent SDK](https://code.claude.com/docs/en/agent-sdk/overview.md), self-hosted | The Claude Code harness as a library: subagents, hooks that can block a tool call, permissions, MCP, sessions and JSON-schema output. Runs on a host you control beside the gateway. | You operate it. Session files are local, so crash recovery needs your own state store. Model requests leave the host for Anthropic or the configured provider, so that endpoint's retention terms need separate approval. |
 | [Claude Managed Agents](https://platform.claude.com/docs/en/managed-agents/overview.md) (beta) | Hosted sessions, parallel subagents with their own context, memory stores, webhooks and scheduled deployments | Not eligible for zero data retention, and transcripts persist until deleted. Private-network MCP uses tunnels in research preview. |
 | [Claude in Slack](https://claude.com/docs/claude-tag/overview.md) | People address Claude in a channel, with admin-set connections and an audit trail | Slack only. Binding to a custom agent or MCP server was not confirmed. No Teams equivalent was found. |
 
@@ -180,7 +180,7 @@ give least-privilege access and screen tool output.
 
 | Option | Gives | Limits |
 | --- | --- | --- |
-| [Teams SDK chat agent](https://learn.microsoft.com/en-us/microsoftteams/platform/apps-in-teams-meetings/build-extensible-conversation-for-meeting-chat) with [resource-specific consent](https://learn.microsoft.com/en-us/microsoftteams/platform/graph-api/rsc/resource-specific-consent) | Reads every message in a meeting chat or channel where it is installed, replies and posts unprompted. The organiser consents at install, with no tenant-wide admin consent. | Chat only. It never receives other bots' messages, and anonymous participants cannot invoke it. |
+| [Teams SDK chat agent](https://learn.microsoft.com/en-us/microsoftteams/platform/apps-in-teams-meetings/build-extensible-conversation-for-meeting-chat) with [resource-specific consent](https://learn.microsoft.com/en-us/microsoftteams/platform/graph-api/rsc/resource-specific-consent) | Reads every message in a meeting chat or channel where it is installed, replies and posts unprompted. The organiser consents at install with no tenant-wide admin consent, provided tenant policy allows the custom app and resource-specific consent. Both can be switched off or limited to pre-approved apps, so this has to be arranged before an incident. | Chat only. It never receives other bots' messages, and anonymous participants cannot invoke it. |
 | [Work IQ real-time transcripts](https://learn.microsoft.com/en-us/microsoft-365/copilot/extensibility/work-iq/real-time-transcripts) (public preview, updated 24 November 2026) | Speaker-named transcript segments to any MCP client. Microsoft lists an incident-bridge assistant as a use. | Delegated to a signed-in user who has joined. Transcription must already be running. Lag of 15 seconds to 1 minute. Needs admin enablement and usage-based billing. |
 | [Graph calling bot](https://learn.microsoft.com/en-us/microsoftteams/platform/bots/calls-and-meetings/registering-calling-bot) with application-hosted media | Raw audio in and out | C# on Windows Server in Azure, still a developer preview, with admin consent for call and media permissions |
 | [Zoom RTMS](https://developers.zoom.us/docs/rtms/meetings/) | Audio, video and transcript over WebSocket without a bot | Host approves and participants see a disclosure. Inbound media only. |
@@ -214,6 +214,10 @@ takes requests only from authenticated senders on the roster and holds
 read-only tools.
 
 A phone bridge is the out-of-band option that an agent can join, through
-Pipecat or LiveKit over SIP. A standby tenant needs the application registered
+Pipecat or LiveKit over SIP. Callers on a bridge are not authenticated the way
+chat senders are, and a spoken answer reaches everyone on the line. On a bridge
+the agent should speak incident data only when each caller has been verified
+against the roster, for example with a personal PIN, and otherwise acknowledge
+aloud and answer the requester over an authenticated channel. A standby tenant needs the application registered
 and consented before the incident. No bot API was found for Slack huddles or
 Signal calls.
