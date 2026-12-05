@@ -83,7 +83,7 @@ STRING_MATCH_OPERATORS = frozenset({"contains", "not_contains", "regex", "not_re
 #   or max it, add "| alter field = to_string(field)" after every filter and before comp, keeping the
 #   field's name, so the group key and output column are the same whether the field is a string or an
 #   array. Issue #95: comp ... by host_name, user_name on alerts failed while the same comp by a plain
-#   field ran. The converted form is unproven live until it has been run against a tenant. sum and avg
+#   field ran. The converted form ran against a live tenant on 2026-12-05 and returned rows. sum and avg
 #   are left unconverted.
 BUILTIN_STRING_CAST_FIELDS: dict[str, frozenset[str]] = {
     "alerts": frozenset({"host_name", "user_name"}),
