@@ -4,6 +4,22 @@ This project follows a lightweight changelog format until stable releases begin.
 
 ## Unreleased
 
+- `python -m intents propose`, phase 1 of the AI learner (#99): an operator-run
+  command that reads engagement manifests, mined step pairs, replay scores and the
+  intent pilot's session signals from the tenant pack, asks the configured provider
+  for skill step changes, refuses anything outside a closed schema of allowlisted
+  tool and argument names, replays each candidate with `replay_engagement` (no
+  XSIAM call) and writes scored candidates with evidence, model, prompt hash and
+  expiry to `intents/proposals/<run_id>.json`. Nothing is served or applied, and no
+  MCP tool or resource reads the candidates. A candidate passes only when it is no
+  worse than the recorded sequence on facts, units and cache misses across at least
+  `PROPOSAL_MIN_ENGAGEMENTS` (5) engagements and better by `PROPOSAL_MIN_MARGIN`
+  (0.1) on one of them; a step the cache cannot answer counts against it. Model
+  calls and prompt size are capped (`PROPOSAL_MAX_MODEL_CALLS`, 2;
+  `PROPOSAL_MAX_INPUT_CHARS`, 40000), `--dry-run` writes the prompts and sends
+  nothing, and every run, send, candidate and refusal is audited. It refuses
+  without calling the model when the result cache is off or too few engagements
+  are recorded.
 - `query_dataset` aggregates that group by a field which may hold an array
   (`alerts.host_name` and `alerts.user_name`, plus fields discovery recorded as
   arrays), or count, count_distinct, min or max it, now add

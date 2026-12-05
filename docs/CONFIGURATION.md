@@ -830,6 +830,20 @@ unset, `python -m intents label` refuses to run.
 | `INTENT_KEEP_LITERALS` | `ip,host` | Literal types sent as written: `ip`, `host`, `user`, `email`, `hash`, `uuid`, `number`, `duration`, `time`, `term`. All others become type tokens. Adding `term` sends free-text search terms, which can hold anything a person typed. |
 | `INTENT_SESSION_GAP_MINUTES` | `30` | Time between two of a person's queries that starts a new session. |
 
+### Skill Proposals
+
+Read only by `python -m intents propose`, which uses the provider settings above. See
+[Learning](LEARNING.md#skill-proposals). The floors stop a gate being switched off
+by setting it to zero.
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `PROPOSAL_MIN_ENGAGEMENTS` | `5` | Recorded engagements with cached results needed before anything is sent, and engagements a candidate must be replayed on to pass. 2 to 100. |
+| `PROPOSAL_MIN_MARGIN` | `0.1` | Fraction by which a candidate must beat the recorded totals on at least one of facts reached, units or cache misses. 0.01 to 1. |
+| `PROPOSAL_MAX_MODEL_CALLS` | `2` | Model calls per run. 1 to 20. |
+| `PROPOSAL_MAX_INPUT_CHARS` | `40000` | Largest prompt (system and user text) per call. Engagements that do not fit are left out and counted. 4000 to 400000. |
+| `PROPOSAL_EXPIRY_DAYS` | `30` | Days until a stored candidate expires. 1 to 180. |
+
 ## Example `.env`
 
 Non-secret settings only, the key, key id and cursor secret are injected at
