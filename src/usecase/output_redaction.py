@@ -405,14 +405,28 @@ _UNION_WORD_RE = re.compile(r"(?<![\w.])union\b", re.IGNORECASE)
 _UNION_TAIL_RE = re.compile(r"\s*(\(|[A-Za-z_][A-Za-z0-9_]*(?![\w.*`?\-]))")
 _OPAQUE_SOURCE_RE = re.compile(r"(?<![\w.])(preset|datamodel|call|cold_dataset)\b", re.IGNORECASE)
 _PLAIN_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\Z")
+_FIRST_WORD_RE = re.compile(r"\s*([A-Za-z_]+)")
+# Words that open an XQL stage. A parenthesised group that starts with one is a pipeline, not a
+# value list or a function call.
+_STAGE_WORDS = frozenset(
+    {
+        "alter", "arrayexpand", "bin", "call", "comp", "config", "dedup", "fields", "filter", "getrole", "iploc",
+        "join", "limit", "replacenull", "search", "sort", "tag", "target", "top", "transaction", "union", "view",
+        "windowcomp",
+    }
+)  # fmt: skip
+_UNION_GROUP_RE = re.compile(r"(?<![\w.])union\s*\(", re.IGNORECASE)
+_JOIN_GROUP_RE = re.compile(r"(?<![\w.])join\b[^|()]*\([^|]*?\)\s*as\b", re.IGNORECASE)
 
 
 def raw_query_datasets(query: str) -> tuple[tuple[str, ...], bool]:
     """Return the datasets a raw query reads and whether that list is known to be complete.
 
     Reuses the cost guard's string masking and dataset extraction, then checks every ``dataset``
-    and ``union`` keyword was read as a plain name. Anything else (a preset, a data model, a
-    saved-query call, cold storage, a quoted or glob name, or no dataset clause) is incomplete.
+    and ``union`` keyword was read as a plain name and every pipeline starts from a dataset
+    clause of its own. Anything else (a preset, a data model, a saved-query call, cold storage,
+    a quoted or glob name, or a pipeline with no dataset clause, which reads the tenant's
+    default query target) is incomplete.
     """
     from usecase import cost_guard
 
@@ -422,7 +436,7 @@ def raw_query_datasets(query: str) -> tuple[tuple[str, ...], bool]:
         return (), False
     masked = cost_guard._mask_strings(stripped)
     datasets = cost_guard._datasets(masked)
-    complete = bool(datasets) and not _OPAQUE_SOURCE_RE.search(masked)
+    complete = bool(datasets) and not _OPAQUE_SOURCE_RE.search(masked) and _every_pipeline_names_its_source(masked)
     for match in _DATASET_WORD_RE.finditer(masked):
         tail = masked[match.end() :]
         if _DATASET_EQ_TAIL_RE.match(tail):
@@ -435,6 +449,61 @@ def raw_query_datasets(query: str) -> tuple[tuple[str, ...], bool]:
         if not _UNION_TAIL_RE.match(masked[match.end() :]):
             complete = False
     return datasets, complete
+
+
+def _every_pipeline_names_its_source(masked: str) -> bool:
+    """True when the top-level pipeline and every subquery start from an explicit ``dataset`` clause.
+
+    A pipeline with no dataset clause reads the tenant's default query target, so naming a
+    dataset somewhere else in the query (a later ``union``, a join's other side) says nothing
+    about what that pipeline reads. The cost guard's split returns each subquery that names a
+    dataset, then the top level, each with those subqueries blanked out; a parenthesised group
+    still left in one of them is a value list, a function call, or a pipeline with no source.
+    """
+    from usecase import cost_guard
+
+    for pipeline in cost_guard._pipelines(masked):
+        stages = [stage for stage in _split_stages(pipeline) if _first_word(stage) != "config"]
+        if not stages or _first_word(stages[0]) != "dataset":
+            return False
+        if _UNION_GROUP_RE.search(pipeline) or _JOIN_GROUP_RE.search(pipeline):
+            return False
+        if any("|" in group or _first_word(group) in _STAGE_WORDS for group in _groups(pipeline)):
+            return False
+    return True
+
+
+def _first_word(text: str) -> str:
+    match = _FIRST_WORD_RE.match(text)
+    return match.group(1).lower() if match else ""
+
+
+def _split_stages(pipeline: str) -> list[str]:
+    """Split a masked pipeline on the pipes outside parentheses."""
+    stages, depth, start = [], 0, 0
+    for position, char in enumerate(pipeline):
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth = max(depth - 1, 0)
+        elif char == "|" and depth == 0:
+            stages.append(pipeline[start:position])
+            start = position + 1
+    stages.append(pipeline[start:])
+    return stages
+
+
+def _groups(pipeline: str) -> list[str]:
+    """The text inside every parenthesised group of a masked pipeline, at any depth."""
+    groups, open_positions = [], []
+    for position, char in enumerate(pipeline):
+        if char == "(":
+            open_positions.append(position)
+        elif char == ")" and open_positions:
+            groups.append(pipeline[open_positions.pop() + 1 : position])
+    # An unclosed group still holds whatever follows it.
+    groups.extend(pipeline[position + 1 :] for position in open_positions)
+    return groups
 
 
 def ensure_raw_xql_unredacted(principal: MCPContext, query: str) -> None:

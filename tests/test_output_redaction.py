@@ -454,6 +454,16 @@ async def _raw(query, groups=("Security",)):
         (f"cold_dataset = {HR} | limit 5", "raw_xql_unresolved_dataset"),
         ("dataset = `acme_hr_payroll` | limit 5", "raw_xql_unresolved_dataset"),
         (f"dataset = {OTHER} | union acme_* | limit 5", "raw_xql_unresolved_dataset"),
+        # A pipeline that names no dataset reads the tenant's default query target, whatever a later
+        # union, join or subquery names. Every pipeline must name its own source.
+        (f"fields salary | union {OTHER} | limit 5", "raw_xql_unresolved_dataset"),
+        (f"config timeframe = 1d | fields salary | union {OTHER} | limit 5", "raw_xql_unresolved_dataset"),
+        (f"filter salary != null | join (dataset = {OTHER}) as o o.actor = employee_id | limit 5", "raw_xql_unresolved_dataset"),
+        (f"dataset = {OTHER} | join (filter salary != null) as p p.employee_id = actor | limit 5", "raw_xql_unresolved_dataset"),
+        (f"dataset = {OTHER} | join type = left (fields employee_id, salary | limit 5) as p p.employee_id = actor", "raw_xql_unresolved_dataset"),
+        (f"dataset = {OTHER} | union (fields salary) | limit 5", "raw_xql_unresolved_dataset"),
+        (f"dataset = {OTHER} | filter actor in (fields employee_id | limit 5) | limit 5", "raw_xql_unresolved_dataset"),
+        (f"dataset = {OTHER} | join (filter a = 1 | join (dataset = {OTHER}) as i i.a = a) as p p.a = actor", "raw_xql_unresolved_dataset"),
     ],
 )
 @pytest.mark.asyncio
@@ -472,9 +482,14 @@ async def test_raw_xql_runs_for_unaffected_datasets_and_exempt_principals(monkey
     other = await _raw(f"dataset = {OTHER} | fields employee_id | limit 5")
     exempt = await _raw(f"dataset = {HR} | alter pay = salary | fields pay | limit 5", groups=("Security", "HR", "Payroll"))
     no_dataset = await _raw("fields a | limit 5", groups=("Security", "HR", "Payroll"))
+    # Parentheses that hold a list or a function call are not subqueries, and a config stage may come first.
+    shaped = await _raw(
+        f'config timeframe = 1d | dataset = {OTHER} | filter actor in ("a", "b") and lowercase(to_string(actor)) != "c" '
+        f"| join type = left (dataset = {OTHER} | fields actor) as o o.actor = actor | comp count() as n by actor | limit 5"
+    )
 
-    assert other["returned"] == 2 and exempt["returned"] == 2 and no_dataset["returned"] == 2
-    assert len(fake.queries) == 3
+    assert other["returned"] == 2 and exempt["returned"] == 2 and no_dataset["returned"] == 2 and shaped["returned"] == 2
+    assert len(fake.queries) == 4
 
 
 @pytest.mark.asyncio
