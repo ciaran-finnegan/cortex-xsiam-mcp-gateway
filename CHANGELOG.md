@@ -4,6 +4,14 @@ This project follows a lightweight changelog format until stable releases begin.
 
 ## Unreleased
 
+- Added an example enterprise role policy, `docs/examples/enterprise-role-policy.env`
+  (Tier 1, Tier 2 responder, hunter, platform admin, auditor and a service
+  principal), a role table in `docs/CONFIGURATION.md`, and
+  `tests/test_enterprise_role_policies.py`. The suite loads the example file and
+  asserts each role's tools, datasets, raw XQL, script and file retrieval gates,
+  engagement-mode narrowing, the no-group and unknown-group cases, the union for
+  principals in two roles, and credential profile selection, so a change that
+  widens a role fails a test. No policy code or default changed.
 - `query_dataset` aggregates that group by a field which may hold an array
   (`alerts.host_name` and `alerts.user_name`, plus fields discovery recorded as
   arrays), or count, count_distinct, min or max it, now add
