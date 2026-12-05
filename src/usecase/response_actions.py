@@ -114,6 +114,7 @@ RESPONSE_ACTION_RULES: frozenset[str] = frozenset(
         "approval_required",
         "approval_declined",
         "approval_cancelled",
+        "audit_required",
         "not_owner",
     }
 )
@@ -289,9 +290,27 @@ def alert_allowed_resolve_reasons() -> tuple[str, ...]:
     )
 
 
-def validate_response_action_settings() -> None:
-    """Fail fast at startup on an invalid deny list or allowlist of a feature that is on."""
+def audit_refusal() -> str | None:
+    """Why the audit settings cannot back response actions, or None.
+
+    Every write emits an audit event before the XSIAM call and is not made if that event
+    cannot be emitted. That holds only with audit on and fail-closed.
+    """
     config = get_config()
+    if not config.audit_log_enabled:
+        return "response actions need AUDIT_LOG_ENABLED=true"
+    if not config.audit_log_fail_closed:
+        return "response actions need AUDIT_LOG_FAIL_CLOSED=true, so an action is never made without its audit event"
+    return None
+
+
+def validate_response_action_settings() -> None:
+    """Fail fast at startup on unsafe audit settings or an invalid deny list or allowlist of a feature that is on."""
+    config = get_config()
+    if any_feature_enabled():
+        problem = audit_refusal()
+        if problem is not None:
+            raise ResponseActionSettingsError(problem)
     if config.endpoint_isolation_enabled:
         denied_endpoint_patterns()
     if config.case_update_enabled:
@@ -425,6 +444,9 @@ async def _check_access(attempt: _Attempt) -> None:
     gate = response_action_refusal(principal, tool)
     if gate is not None:
         await attempt.refuse(gate[0], gate[1])
+    audit_problem = audit_refusal()
+    if audit_problem is not None:
+        await attempt.refuse("audit_required", audit_problem)
     if principal.mode not in SCRIPT_RUN_MODES or tool in hidden_tools_for_mode(principal.mode):
         await attempt.refuse(
             "mode",

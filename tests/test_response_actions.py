@@ -159,6 +159,9 @@ def settings(monkeypatch):
     )
     monkeypatch.setattr(config, "script_run_elicitation_enabled", True)
     monkeypatch.setattr(config, "script_run_api_timeout_seconds", 30)
+    monkeypatch.setattr(config, "audit_log_enabled", True)
+    monkeypatch.setattr(config, "audit_log_fail_closed", True)
+    monkeypatch.setattr(config, "audit_log_xsiam_http_collector_enabled", False)
     for feature in FEATURES:
         monkeypatch.setattr(config, f"{feature}_enabled", True)
         monkeypatch.setattr(config, f"{feature}_groups", "Security, Tier1")
@@ -305,6 +308,28 @@ async def test_status_tool_is_refused_when_no_action_feature_is_on(monkeypatch, 
     assert result["rule"] == "disabled"
     assert fetcher.requests == []
 
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("setting", "value"), [("audit_log_enabled", False), ("audit_log_fail_closed", False)])
+async def test_actions_need_audit_on_and_fail_closed(monkeypatch, fetcher, setting, value):
+    monkeypatch.setattr(get_config(), setting, value)
+
+    with pytest.raises(response_actions.ResponseActionSettingsError, match=setting.upper()):
+        response_actions.validate_response_action_settings()
+    with pytest.raises(response_actions.ResponseActionSettingsError):
+        create_mcp_server("test-key", "test-key-id")
+    scan = await tools.scan_endpoint(_ctx(), endpoint_ids=[ENDPOINT], reason=REASON, approval=APPROVAL)
+    assert scan["rule"] == "audit_required"
+    assert fetcher.requests == []
+
+
+def test_audit_settings_do_not_matter_when_every_feature_is_off(monkeypatch):
+    monkeypatch.setattr(get_config(), "audit_log_enabled", False)
+    for feature in FEATURES:
+        monkeypatch.setattr(get_config(), f"{feature}_enabled", False)
+
+    response_actions.validate_response_action_settings()
 
 # --- Groups, tool policy and engagement mode ---
 
