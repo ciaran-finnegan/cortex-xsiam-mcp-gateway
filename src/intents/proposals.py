@@ -325,7 +325,8 @@ def engagement_payload(
         "steps_omitted": len(engagement["steps"]) - len(steps),
         "facts_linked": engagement["facts_linked"],
         "weekly_replay_score": (
-            {key: score.get(key) for key in ("steps", "cache_hits", "queries", "units", "facts_reached")}
+            # Numbers only: the state file is not checked when it is loaded, so a string here would go out verbatim.
+            {key: _finite(score.get(key)) for key in ("steps", "cache_hits", "queries", "units", "facts_reached")}
             if isinstance(score, dict)
             else None
         ),
@@ -593,7 +594,7 @@ async def _audit(operation: str, details: dict[str, Any]) -> None:
 async def run_propose(
     *, dry_run: bool = False, provider: LabelProvider | None = None, now: datetime | None = None
 ) -> dict[str, Any]:
-    """Draft, replay and score skill candidates. Run by an operator; never scheduled, never applied.
+    """Draft, replay and score skill candidates. Started by an operator or their scheduled task; never applied.
 
     ``dry_run`` writes the exact prompts to ``intents/proposals_dry_run.json`` and sends nothing,
     so an operator can see what would leave the tenant before configuring a provider.

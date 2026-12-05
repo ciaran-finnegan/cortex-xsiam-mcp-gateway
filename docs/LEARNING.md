@@ -521,7 +521,14 @@ choose to run it from a scheduled task they own, as a separate ECS task:
    tenant. A dry run builds no AWS client.
 
 `--max-sessions` and `--max-units` cap each night; the provider stops a run after
-repeated errors (`stopped: provider_failing`). Leave `LEARNING_ENABLED=false` to stop
+repeated errors (`stopped: provider_failing`).
+
+To draft skill proposals in the same task, run `python -m intents propose` after
+`label` with `;` rather than `&&`, since `label` exits `1` when it stops early. Each run
+makes at most `PROPOSAL_MAX_MODEL_CALLS` calls of at most `PROPOSAL_MAX_INPUT_CHARS`
+characters, writes a new `intents/proposals/<run_id>.json` (older files are not
+removed), and applies nothing. Check it once by hand with `propose --dry-run` and read
+`intents/proposals_dry_run.json` first. Leave `LEARNING_ENABLED=false` to stop
 every stage without changing the schedule.
 
 ### Reading the history

@@ -91,6 +91,11 @@ def _isolated(monkeypatch):
         "INTENT_PROVIDER_ENDPOINT",
         "INTENT_PROVIDER_MODEL",
         "INTENT_PROVIDER_API_KEY",
+        "INTENT_PROVIDER_KIND",
+        "INTENT_PROVIDER_EXTRA_BODY",
+        "INTENT_BEDROCK_REGION",
+        "INTENT_BEDROCK_ROLE_ARN",
+        "INTENT_BEDROCK_SESSION_NAME",
         "PROPOSAL_MIN_ENGAGEMENTS",
         "PROPOSAL_MIN_MARGIN",
         "PROPOSAL_MAX_MODEL_CALLS",
@@ -704,3 +709,88 @@ async def test_a_recorded_argument_name_the_tool_does_not_declare_never_reaches_
 
     assert "ignore_previous_instructions" not in provider.sent
     assert "acme_unregistered" not in provider.sent and "other_tool" in provider.sent
+
+
+@pytest.mark.asyncio
+async def test_a_tampered_replay_score_sends_numbers_only(pack, audit):
+    _record_triage(pack)
+    state_path = pack / "learned" / "learner_state.json"
+    state = json.loads(state_path.read_text()) if state_path.exists() else None
+    from usecase.learner import empty_state, save_state
+
+    state = state or empty_state()
+    state["replay_scores"] = {
+        "IR-SYNTH-0000": {"steps": INJECTION, "cache_hits": 2, "queries": [FILTER_SENTINEL], "units": 1.5, "facts_reached": True}
+    }
+    ensure_private_dir(state_path.parent, pack)
+    save_state(pack, state)
+    provider = FakeProvider()
+
+    await run_propose(provider=provider, now=NOW)
+
+    assert INJECTION not in provider.sent and FILTER_SENTINEL not in provider.sent
+    assert '"cache_hits": 2.0' in provider.sent and '"units": 1.5' in provider.sent
+
+
+class FakeBedrockClient:
+    def __init__(self):
+        self.requests = []
+
+    def converse(self, **request):
+        self.requests.append(request)
+        return {"stopReason": "end_turn", "output": {"message": {"content": [{"text": _reply(SAVES_UNITS)}]}}}
+
+
+@pytest.mark.asyncio
+async def test_the_entry_point_over_the_bedrock_adapter(pack, audit, monkeypatch, capsys):
+    from intents import provider as intent_provider
+
+    _record_triage(pack)
+    monkeypatch.setenv("INTENT_PROVIDER_KIND", "bedrock")
+    monkeypatch.setenv("INTENT_PROVIDER_MODEL", "au.anthropic.claude-opus-5-5")
+    client = FakeBedrockClient()
+    monkeypatch.setattr(
+        intent_provider, "_bedrock_session", lambda *args: SimpleNamespace(client=lambda *a, **k: client)
+    )
+
+    code = await asyncio.to_thread(intents_main, ["propose"])
+
+    assert code == 0
+    printed = json.loads(capsys.readouterr().out)
+    assert printed["candidates"] == {"passed": 1}
+    assert printed["provider"] == {
+        "host": "bedrock-runtime.ap-southeast-2.amazonaws.com",
+        "model": "au.anthropic.claude-opus-5-5",
+    }
+    (request,) = client.requests
+    assert request["modelId"] == "au.anthropic.claude-opus-5-5"
+    assert request["inferenceConfig"] == {"maxTokens": 4096}
+    assert ROW_SENTINEL not in json.dumps(request) and FILTER_SENTINEL not in json.dumps(request)
+    sends = [event for event in audit if event.get("operation") == "proposals_send"] or [
+        event for event in audit if "proposals_send" in json.dumps(event)
+    ]
+    assert sends and "bedrock-runtime.ap-southeast-2.amazonaws.com" in json.dumps(sends)
+
+
+@pytest.mark.asyncio
+async def test_a_bedrock_failure_is_reported_by_code_and_stops_the_run(pack, audit, monkeypatch):
+    from botocore.exceptions import ClientError
+
+    from intents import provider as intent_provider
+
+    _record_triage(pack)
+    monkeypatch.setenv("INTENT_PROVIDER_KIND", "bedrock")
+    monkeypatch.setenv("INTENT_PROVIDER_MODEL", "au.anthropic.claude-opus-5-5")
+    monkeypatch.setenv("PROPOSAL_MAX_INPUT_CHARS", "4000")
+    monkeypatch.setenv("PROPOSAL_MAX_MODEL_CALLS", "5")
+
+    class Denied:
+        def converse(self, **request):
+            raise ClientError({"Error": {"Code": "AccessDeniedException", "Message": "secret detail"}}, "Converse")
+
+    monkeypatch.setattr(intent_provider, "_bedrock_session", lambda *args: SimpleNamespace(client=lambda *a, **k: Denied()))
+
+    report = await run_propose(now=NOW)
+
+    assert report["provider_errors"]["AccessDeniedException"] >= 1
+    assert "secret detail" not in json.dumps(report) and "secret detail" not in json.dumps(audit)
