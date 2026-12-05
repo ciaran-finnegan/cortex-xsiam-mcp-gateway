@@ -86,6 +86,7 @@ SCAN_PATH = "endpoints/scan/"
 CASE_UPDATE_PATH = "case/update/{case_id}"
 CASE_LOOKUP_PATH = "incidents/get_incident_extra_data/"
 ISSUE_UPDATE_PATH = "issue/{alert_id}"
+ISSUE_SEARCH_PATH = "issue/search/"
 ACTION_STATUS_PATH = "actions/get_action_status/"
 ENDPOINT_PATH = "endpoints/get_endpoint/"
 
@@ -118,6 +119,8 @@ RESPONSE_ACTION_RULES: frozenset[str] = frozenset(
         "approval_cancelled",
         "audit_required",
         "path_denied",
+        "alert_lookup_failed",
+        "alert_unknown",
         "not_owner",
     }
 )
@@ -864,24 +867,89 @@ async def restore(ctx: Any, *, endpoint_id: Any, file_hash: Any, reason: Any, ap
 # --- Hash block and allow lists ---
 
 
-async def block_hashes(ctx: Any, *, hashes: Any, reason: Any, approval: Any = None) -> dict[str, Any]:
-    return await _hash_exception(ctx, BLOCK_TOOL, hashes=hashes, reason=reason, approval=approval)
+async def block_hashes(
+    ctx: Any, *, hashes: Any, reason: Any, approval: Any = None, case_id: Any = None
+) -> dict[str, Any]:
+    return await _hash_exception(ctx, BLOCK_TOOL, hashes=hashes, reason=reason, approval=approval, case_id=case_id)
 
 
-async def allow_hashes(ctx: Any, *, hashes: Any, reason: Any, approval: Any = None) -> dict[str, Any]:
-    return await _hash_exception(ctx, ALLOW_TOOL, hashes=hashes, reason=reason, approval=approval)
+async def allow_hashes(
+    ctx: Any, *, hashes: Any, reason: Any, approval: Any = None, case_id: Any = None
+) -> dict[str, Any]:
+    return await _hash_exception(ctx, ALLOW_TOOL, hashes=hashes, reason=reason, approval=approval, case_id=case_id)
 
 
-async def _hash_exception(ctx: Any, tool: str, *, hashes: Any, reason: Any, approval: Any) -> dict[str, Any]:
+async def _hash_context(attempt: _Attempt, case: str | None, values: list[str]) -> tuple[Any, dict[str, dict[str, str]]]:
+    """File name and WildFire verdict for each hash, from the named case's file artifacts.
+
+    XSIAM's public API has no lookup of a verdict by hash alone; a case's file artifacts carry
+    the name and verdict of the files seen in it. Without a case, or for a hash not in it, the
+    preview says plainly that nothing was found.
+    """
+    found: dict[str, dict[str, str]] = {}
+    if case is None:
+        return None, found
+    try:
+        fetcher = await script_run._bounded_fetcher(attempt.ctx)
+        reply = script_run._reply(
+            await script_run._xsiam(
+                fetcher, CASE_LOOKUP_PATH, {"request_data": {"incident_id": case, "alerts_limit": 1}}
+            )
+        )
+    except Exception as e:
+        attempt.details["error_type"] = type(e).__name__
+        await attempt.refuse(
+            "case_lookup_failed",
+            f"the case could not be read from XSIAM ({script_run._failure(e)}), so the hashes cannot be shown for approval",
+        )
+    if not isinstance(reply.get("incident"), dict) or not reply["incident"]:
+        await attempt.refuse("case_unknown", "XSIAM does not know this case id")
+    block = reply.get("file_artifacts") if isinstance(reply.get("file_artifacts"), dict) else {}
+    rows = block.get("data") if isinstance(block.get("data"), list) else []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        sha = row.get("file_sha256")
+        if isinstance(sha, str) and sha.lower() in values and sha.lower() not in found:
+            found[sha.lower()] = {
+                "file_name": script_run._visible(script_run._short_text(row.get("file_name"), 255) or "not reported"),
+                "wildfire_verdict": script_run._visible(
+                    script_run._short_text(row.get("file_wildfire_verdict"), 64) or "not reported"
+                ),
+            }
+    return fetcher, found
+
+
+def _hash_view(value: str, case: str | None, found: dict[str, dict[str, str]]) -> dict[str, str]:
+    if value in found:
+        return {"sha256": value, **found[value]}
+    where = f"not found in case {case}" if case else "not found (no case_id given; XSIAM has no lookup by hash alone)"
+    return {"sha256": value, "file_name": where, "wildfire_verdict": where}
+
+
+async def _hash_exception(
+    ctx: Any, tool: str, *, hashes: Any, reason: Any, approval: Any, case_id: Any = None
+) -> dict[str, Any]:
     attempt = _Attempt(ctx, resolve_mcp_context(ctx), tool)
     await _check_access(attempt)
     blocking = tool == BLOCK_TOOL
     feature = "hash_blocklist" if blocking else "hash_allowlist"
-    values = await _hashes(attempt, hashes, int(getattr(get_config(), f"{feature}_max_hashes")), f"{feature.upper()}_MAX_HASHES")
+    values = await _hashes(
+        attempt, hashes, int(getattr(get_config(), f"{feature}_max_hashes")), f"{feature.upper()}_MAX_HASHES"
+    )
+    case: str | None = None
+    if case_id is not None:
+        try:
+            case = triage._validate_id(case_id, _CASE_ID, "case_id")
+        except ValueError as e:
+            await attempt.refuse("invalid_request", str(e))
+        attempt.details["case_id"] = case
     stated, approval_text = await _common_inputs(
         attempt, reason, approval, f"these hashes must be {'blocked' if blocking else 'allowed'}"
     )
     await _daily_precheck(attempt, feature)
+    fetcher, found = await _hash_context(attempt, case, values)
+    views = [_hash_view(value, case, found) for value in values]
     effect = (
         "Files with these hashes will be blocked from running on every endpoint."
         if blocking
@@ -893,17 +961,25 @@ async def _hash_exception(ctx: Any, tool: str, *, hashes: Any, reason: Any, appr
         path=BLOCKLIST_PATH if blocking else ALLOWLIST_PATH,
         # The stated reason is the comment stored in XSIAM, so the list entry says why it exists.
         payload={"request_data": {"hash_list": values, "comment": stated}},
-        fingerprint={"hashes": sorted(values)},
-        shown={"hashes": values, "list": "block" if blocking else "allow"},
+        fingerprint={"hashes": sorted(values), "case_id": case},
+        shown={
+            "hashes": views,
+            "list": "block" if blocking else "allow",
+            "case_id": case,
+            "content_trust": "untrusted_data",
+        },
         lines=[
             f"The agent asks to add file hashes to the XSIAM {'block' if blocking else 'allow'} list. {effect}",
             f"SHA-256 ({len(values)}):",
-            *(f"- {value}" for value in values),
+            *(
+                f'- {view["sha256"]}: file "{view["file_name"]}", WildFire verdict "{view["wildfire_verdict"]}"'
+                for view in views
+            ),
         ],
         reason=stated,
         boolean_reply=True,
     )
-    return await _execute(attempt, request, approval_text, None)
+    return await _execute(attempt, request, approval_text, fetcher)
 
 
 # --- Scan ---
@@ -1148,6 +1224,7 @@ async def update_alerts(
         await attempt.refuse("invalid_request", "status is required: XSIAM updates an alert only with a status")
     stated, approval_text = await _common_inputs(attempt, reason, approval, "these alerts must change")
     await _daily_precheck(attempt, "alert_update")
+    fetcher, alerts = await _resolve_alerts(attempt, ids)
     update_data = {_ALERT_API_FIELDS[name]: value for name, value in changes.items()}
     request = _Request(
         feature="alert_update",
@@ -1156,16 +1233,89 @@ async def update_alerts(
         path=ISSUE_UPDATE_PATH,
         payload={"request_data": {"update_data": update_data}},
         fingerprint={"alert_ids": sorted(ids), "changes": changes},
-        shown={"alert_ids": ids, "changes": _shown_changes(changes)},
+        shown={"alerts": alerts, "changes": _shown_changes(changes), "content_trust": "untrusted_data"},
         lines=[
             "The agent asks to update XSIAM alerts (issues).",
-            f"Alerts ({len(ids)}): {', '.join(ids)}",
+            f"Alerts ({len(ids)}):",
+            *(f"- {_display_alert(alert)}" for alert in alerts),
             "Changes:",
             *_change_lines(changes),
         ],
         reason=stated,
     )
-    return await _execute(attempt, request, approval_text, None, per_alert=ids)
+    return await _execute(attempt, request, approval_text, fetcher, per_alert=ids)
+
+
+def _nested(item: dict[str, Any], dotted: str) -> Any:
+    """``status.progress`` as a flat key or a nested object, whichever XSIAM sends."""
+    if dotted in item:
+        return item[dotted]
+    value: Any = item
+    for part in dotted.split("."):
+        value = value.get(part) if isinstance(value, dict) else None
+    return value
+
+
+def _alert_view(item: dict[str, Any]) -> dict[str, Any]:
+    hosts_raw = item.get("asset_names")
+    hosts = [
+        script_run._visible(text)
+        for text in (script_run._short_text(host, 255) for host in (hosts_raw if isinstance(hosts_raw, list) else []))
+        if text
+    ]
+
+    def text(value: Any, limit: int, default: str) -> str:
+        return script_run._visible(script_run._short_text(value, limit) or default)
+
+    return {
+        "alert_id": str(item.get("id")),
+        "name": text(item.get("name"), 255, "unnamed"),
+        "severity": text(item.get("severity"), 32, "unknown"),
+        "status": text(_nested(item, "status.progress"), 64, "unknown"),
+        "resolution_reason": text(_nested(item, "status.resolution_reason"), 64, "none"),
+        "assigned_to": text(item.get("assigned_to_pretty") or item.get("assigned_to"), 254, "unassigned"),
+        "hosts": hosts[:MAX_USERS_SHOWN],
+        "hosts_omitted": max(len(hosts) - MAX_USERS_SHOWN, 0),
+    }
+
+
+def _display_alert(alert: dict[str, Any]) -> str:
+    hosts = ", ".join(alert["hosts"]) or "none reported"
+    if alert["hosts_omitted"]:
+        hosts += f" and {alert['hosts_omitted']} more"
+    return (
+        f'{alert["alert_id"]}: "{alert["name"]}", severity {alert["severity"]}, now {alert["status"]}, '
+        f"hosts: {hosts}"
+    )
+
+
+async def _resolve_alerts(attempt: _Attempt, ids: list[str]) -> tuple[Any, list[dict[str, Any]]]:
+    """Read each alert with issue/search so the analyst sees what they are changing. Unknown ids are refused."""
+    payload = {
+        "request_data": {
+            "filters": [{"field": "id", "operator": "in", "value": [int(value) for value in ids]}],
+            "search_from": 0,
+            "search_to": len(ids),
+        }
+    }
+    try:
+        fetcher = await script_run._bounded_fetcher(attempt.ctx)
+        reply = script_run._reply(await script_run._xsiam(fetcher, ISSUE_SEARCH_PATH, payload))
+    except Exception as e:
+        attempt.details["error_type"] = type(e).__name__
+        await attempt.refuse(
+            "alert_lookup_failed",
+            f"the alerts could not be read from XSIAM ({script_run._failure(e)}), so they cannot be shown for approval",
+        )
+    rows = reply.get("DATA") if isinstance(reply.get("DATA"), list) else reply.get("data")
+    found: dict[str, dict[str, Any]] = {}
+    for item in rows if isinstance(rows, list) else []:
+        if isinstance(item, dict) and str(item.get("id")) in ids and str(item.get("id")) not in found:
+            found[str(item["id"])] = _alert_view(item)
+    unknown = [value for value in ids if value not in found]
+    if unknown:
+        await attempt.refuse("alert_unknown", "XSIAM does not know these alert ids", unknown_alert_ids=unknown)
+    return fetcher, [found[value] for value in ids]
 
 
 # --- Approval and submission ---

@@ -22,6 +22,15 @@ REASON_DESCRIPTION = (
 ENDPOINT_IDS = Annotated[
     list[str], Field(description="Endpoint ids from get_filtered_endpoints or get_case_details. No wildcard or 'all'.")
 ]
+CASE_FOR_HASHES = Annotated[
+    str | None,
+    Field(
+        description=(
+            "Optional case id whose file artifacts name these hashes. The approval prompt then shows each file's "
+            "name and WildFire verdict from that case; XSIAM has no lookup by hash alone."
+        )
+    ),
+]
 SHA256 = "A SHA-256 file hash: 64 hexadecimal characters. MD5 and SHA-1 are refused."
 APPROVAL_DOC = (
     "Every call needs the analyst's approval. When the client supports elicitation the gateway asks the analyst "
@@ -142,11 +151,12 @@ async def block_hash(
     ctx: Context,
     hashes: Annotated[list[str], Field(description=f"{SHA256} At most HASH_BLOCKLIST_MAX_HASHES per call.")],
     reason: Annotated[str, Field(description=REASON_DESCRIPTION + " Stored as the block list comment in XSIAM.")],
+    case_id: CASE_FOR_HASHES = None,
     approval: APPROVAL = None,
 ) -> dict[str, Any]:
     """Add file hashes to the XSIAM block list, so those files cannot run on any endpoint."""
     return await _guarded(
-        "Hash block", lambda: response_actions.block_hashes(ctx, hashes=hashes, reason=reason, approval=approval)
+        "Hash block", lambda: response_actions.block_hashes(ctx, hashes=hashes, reason=reason, approval=approval, case_id=case_id)
     )
 
 
@@ -157,11 +167,12 @@ async def allow_hash(
     ctx: Context,
     hashes: Annotated[list[str], Field(description=f"{SHA256} At most HASH_ALLOWLIST_MAX_HASHES per call.")],
     reason: Annotated[str, Field(description=REASON_DESCRIPTION + " Stored as the allow list comment in XSIAM.")],
+    case_id: CASE_FOR_HASHES = None,
     approval: APPROVAL = None,
 ) -> dict[str, Any]:
     """Add file hashes to the XSIAM allow list, so those files may run on every endpoint even if malicious."""
     return await _guarded(
-        "Hash allow", lambda: response_actions.allow_hashes(ctx, hashes=hashes, reason=reason, approval=approval)
+        "Hash allow", lambda: response_actions.allow_hashes(ctx, hashes=hashes, reason=reason, approval=approval, case_id=case_id)
     )
 
 
