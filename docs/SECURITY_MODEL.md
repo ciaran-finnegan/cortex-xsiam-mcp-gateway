@@ -335,6 +335,48 @@ Known limits:
 - full requested paths are audited, as the issue asked. They can include user
   names, unlike script runs, which audit parameter names and hashes only.
 
+## Response actions
+
+Off by default. `isolate_endpoint`, `unisolate_endpoint`, `quarantine_file`,
+`restore_file`, `block_hash`, `allow_hash`, `scan_endpoint`, `update_case` and
+`update_alert` change state in the tenant: they can cut a production host off
+the network, move or block files on every endpoint, or close cases. They follow
+the endpoint script and file retrieval design and reuse its approval store,
+elicitation and display code (`src/usecase/response_actions.py`). Settings are
+in [Configuration](CONFIGURATION.md#response-actions).
+
+| Rule | Control |
+| --- | --- |
+| Off by default | Six features, each with its own `<FEATURE>_ENABLED`. With a switch off its tools are not registered, not listed and refused on call; startup validates the deny list and allowlists of every feature that is on. |
+| Explicit grant | A group in the feature's `<FEATURE>_GROUPS` as well as the `TOOL_ACCESS_POLICY` grant. `*` is not enough, and there is no wildcard group. Checked by the tool policy middleware and again inside each tool. |
+| Engagement mode | Only `incident_response` and `threat_hunt`, fixed in code like script runs. A mode policy can hide any of them further through `heavy_tools_hidden`; it can never expose them elsewhere. |
+| Credential | The XSIAM key comes from the credential broker profile for the caller's groups, as for endpoint scripts. Give responder groups a separate write-capable key so query-only groups keep a read-only one. |
+| Per-call caps | Endpoints per call (`ENDPOINT_ISOLATION_MAX_ENDPOINTS`, default 1; quarantine and scan default 10), hashes (`HASH_EXCEPTIONS_MAX_HASHES`), alerts (`ALERT_UPDATE_MAX_ALERTS`), one case. No tool sends XSIAM's "all endpoints" form: scans name endpoints, and restore always names one endpoint. |
+| Daily caps | `<FEATURE>_DAILY_MAX_ACTIONS` per principal per UTC day, in memory. |
+| Validation | Endpoint ids are tokens, hashes must be SHA-256 (MD5 and SHA-1 refused), quarantine paths follow the file retrieval path rules and the endpoint's platform, case and alert ids are whole numbers, assignees are plain email addresses. Case and alert updates accept only allow-listed fields and values; severity, notes, teams and custom fields are never sent. |
+| Isolation preview | Before approval the gateway reads each endpoint and shows name, platform, last-seen time, users and isolation state. It refuses an endpoint already in the requested state, one with a change pending, and one whose state it does not recognise. `ENDPOINT_ISOLATION_DENIED_ENDPOINT_NAMES` refuses isolation of matching names (for example domain controllers) and of nameless endpoints while the list is set; release is never blocked by it. |
+| Human approval | Every call, by elicitation or a typed approval on an identical repeat call within 15 minutes, for the same principal, once. The request hash includes the tool name, the targets, the changes and the reason, so an approval for one action can never be used for another. Every value shown is written on one line with hidden characters escaped. The [limits of approval without elicitation](#approval-without-elicitation) apply unchanged. |
+| Untrusted data | Endpoint names, users and case names come from the tenant. They are flattened and escaped in the prompt, returned with `content_trust: untrusted_data`, and never logged. A reason or comment containing instructions is sent to XSIAM as text and changes nothing about what the gateway does. |
+| Audit | A `cortex_xsiam_mcp.response_action` event for every refusal, an `approved` event immediately before the XSIAM call (if it cannot be emitted the call is not made) and a `submitted` event after it with the outcome. Events carry ids, hashes, allow-listed values and the stated reason; never approval text, comment text, endpoint names or users, or XSIAM reply bodies. See [Audit Logging](AUDIT_LOGGING.md#response-action-events). |
+| Outcomes | An XSIAM rejection reports nothing changed. A call whose answer is lost is reported as `unknown` and still counts against the daily cap. Hash list changes count as applied only on an explicit `true`. |
+| Status | `get_endpoint_action_status` reports only actions this process started for the same principal, and only for the endpoints of that action. Status values outside XSIAM's documented set are shown as `unknown`. |
+
+Known limits:
+
+- the reason text is audited, unlike script runs and file retrieval, which audit
+  its SHA-256 only. It is the analyst-facing justification and may contain
+  whatever the agent wrote;
+- action records and daily counts are in memory, so a restart clears them and N
+  gateway processes allow up to N times each daily cap;
+- the XSIAM reference does not list `is_isolated` values. The gateway recognises
+  `isolated`, `unisolated` and pending forms (with or without an `AGENT_`
+  prefix) and refuses anything else; check a live `get_endpoint` reply on a
+  new tenant;
+- `update_alert` sends one request per alert. A failure part way leaves earlier
+  alerts changed; the result and audit event say which;
+- `allow_hash` can let malware run everywhere. Enable `HASH_EXCEPTIONS` only for
+  groups that would make that change in the console.
+
 ## Credential Policy
 
 The credential broker does not dynamically provision per-user API keys. It

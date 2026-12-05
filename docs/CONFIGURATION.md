@@ -726,6 +726,161 @@ them; the action remains in the XSIAM Action Center. At most 1000 actions are
 held; only those whose files were saved are retired to make room, and when every
 held action is still waiting, new retrievals are refused (`action_capacity`).
 
+## Response actions
+
+Off by default. Six features add tools that change state in the tenant. Each
+has its own master switch and group list; when a switch is off its tools are
+not registered, not listed, and refused on call. See
+[Security Model](SECURITY_MODEL.md#response-actions).
+
+| Feature | Tools | XSIAM call |
+| --- | --- | --- |
+| `ENDPOINT_ISOLATION` | `isolate_endpoint`, `unisolate_endpoint` | `endpoints/isolate`, `endpoints/unisolate` |
+| `FILE_QUARANTINE` | `quarantine_file`, `restore_file` | `endpoints/quarantine`, `endpoints/restore` |
+| `HASH_EXCEPTIONS` | `block_hash`, `allow_hash` | `hash_exceptions/blocklist`, `hash_exceptions/allowlist` |
+| `ENDPOINT_SCAN` | `scan_endpoint` | `endpoints/scan` |
+| `CASE_UPDATE` | `update_case` | `case/update/{case_id}` |
+| `ALERT_UPDATE` | `update_alert` | `issue/{alert_id}`, one request per alert |
+
+`get_endpoint_action_status` (`actions/get_action_status`) is registered while
+`ENDPOINT_ISOLATION`, `FILE_QUARANTINE` or `ENDPOINT_SCAN` is on, for members
+of the groups of a feature that is on. It reports only actions this gateway
+process started for the same principal; records are in memory, so after a
+restart use the XSIAM Action Center.
+
+XSIAM prerequisites: the API key needs the response-action, case and issue
+permissions of the features you turn on, and must be able to read endpoints and
+cases for the approval preview. Give the responder groups a separate key
+through the [credential broker](#xsiam-credential-broker), as for endpoint
+scripts, so query-only groups keep a read-only key. The tools use whichever
+profile the broker selects for the caller's groups; they never fall back to
+the default key unless no broker is configured.
+
+Every call needs all of these:
+
+1. The feature's `<FEATURE>_ENABLED=true`.
+2. `TOOL_ACCESS_POLICY` grants the tool, and the principal is in a group named
+   in `<FEATURE>_GROUPS`. A `*` grant alone is not enough.
+3. The engagement mode is `incident_response` or `threat_hunt`, and the mode
+   policy (`heavy_tools_hidden`) does not hide the tool.
+4. Arguments within the per-call cap and allowlists below, and a `reason`.
+5. The analyst's approval, for every call: elicitation where the client
+   supports it, otherwise a typed `approval` on an identical repeat call within
+   15 minutes. Same store, window and settings
+   (`SCRIPT_RUN_ELICITATION_ENABLED`, `SCRIPT_RUN_ELICITATION_TIMEOUT_SECONDS`)
+   as endpoint scripts.
+6. Room under the feature's `<FEATURE>_DAILY_MAX_ACTIONS` (per principal per UTC
+   day, in memory, counted when a call is submitted).
+
+`SCRIPT_RUN_API_TIMEOUT_SECONDS` is the deadline for each XSIAM call. A call
+that may have reached XSIAM but whose answer is lost is reported with
+`executed: "unknown"`; check XSIAM before trying again.
+
+Example for a `Security` group with every feature on:
+
+```bash
+TOOL_ACCESS_POLICY='{"Security": ["*"]}'
+ENDPOINT_ISOLATION_ENABLED=true
+ENDPOINT_ISOLATION_GROUPS=Security
+ENDPOINT_ISOLATION_DENIED_ENDPOINT_NAMES='["dc*", "*-dc-*"]'
+FILE_QUARANTINE_ENABLED=true
+FILE_QUARANTINE_GROUPS=Security
+HASH_EXCEPTIONS_ENABLED=true
+HASH_EXCEPTIONS_GROUPS=Security
+ENDPOINT_SCAN_ENABLED=true
+ENDPOINT_SCAN_GROUPS=Security
+CASE_UPDATE_ENABLED=true
+CASE_UPDATE_GROUPS=Security
+ALERT_UPDATE_ENABLED=true
+ALERT_UPDATE_GROUPS=Security
+```
+
+### Endpoint isolation
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `ENDPOINT_ISOLATION_ENABLED` | `false` | Master switch for `isolate_endpoint` and `unisolate_endpoint`. |
+| `ENDPOINT_ISOLATION_GROUPS` | empty | Comma-separated groups allowed, in addition to `TOOL_ACCESS_POLICY`. Empty grants nobody. |
+| `ENDPOINT_ISOLATION_MAX_ENDPOINTS` | `1` | Endpoints per call; valid range 1-10. |
+| `ENDPOINT_ISOLATION_DAILY_MAX_ACTIONS` | `5` | Calls one principal may make per UTC day, isolation and release together. `0` blocks both. |
+| `ENDPOINT_ISOLATION_DENIED_ENDPOINT_NAMES` | `[]` | JSON list of glob patterns matched case-insensitively against the endpoint name XSIAM reports, for example `["dc*", "*-dc-*"]` for domain controllers. A match, or an endpoint with no name while the list is not empty, refuses isolation. Release is not blocked, so a denied endpoint can always be brought back. An invalid value refuses every isolation and fails startup. |
+
+Before approval the gateway reads each endpoint and shows its name, platform,
+last-seen time, users (at most five) and isolation state. It refuses an
+endpoint already in the requested state (`already_in_state`), one with an
+isolation change pending (`isolation_pending`), and one whose `is_isolated`
+value it does not recognise (`isolation_state_unknown`).
+
+### File quarantine and restore
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `FILE_QUARANTINE_ENABLED` | `false` | Master switch for `quarantine_file` and `restore_file`. |
+| `FILE_QUARANTINE_GROUPS` | empty | Comma-separated groups allowed. Empty grants nobody. |
+| `FILE_QUARANTINE_MAX_ENDPOINTS` | `10` | Endpoints per `quarantine_file` call; valid range 1-100. `restore_file` always names exactly one endpoint, never the "every endpoint" form. |
+| `FILE_QUARANTINE_DAILY_MAX_ACTIONS` | `10` | Calls per principal per UTC day. |
+
+`file_hash` must be SHA-256. `file_path` follows the file retrieval path rules
+(exact, canonical, absolute) and must match each endpoint's platform.
+
+### Hash block and allow lists
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `HASH_EXCEPTIONS_ENABLED` | `false` | Master switch for `block_hash` and `allow_hash`. |
+| `HASH_EXCEPTIONS_GROUPS` | empty | Comma-separated groups allowed. Empty grants nobody. |
+| `HASH_EXCEPTIONS_MAX_HASHES` | `10` | SHA-256 hashes per call after de-duplication; valid range 1-100. |
+| `HASH_EXCEPTIONS_DAILY_MAX_ACTIONS` | `10` | Calls per principal per UTC day. |
+
+The reason is stored as the list entry's comment in XSIAM. Only an explicit
+`true` from XSIAM counts as applied.
+
+### Endpoint scan
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `ENDPOINT_SCAN_ENABLED` | `false` | Master switch for `scan_endpoint`. |
+| `ENDPOINT_SCAN_GROUPS` | empty | Comma-separated groups allowed. Empty grants nobody. |
+| `ENDPOINT_SCAN_MAX_ENDPOINTS` | `10` | Endpoints per call; valid range 1-100. The gateway always sends a named endpoint list, never `"all"`. |
+| `ENDPOINT_SCAN_DAILY_MAX_ACTIONS` | `10` | Calls per principal per UTC day. |
+
+### Case updates
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `CASE_UPDATE_ENABLED` | `false` | Master switch for `update_case`. |
+| `CASE_UPDATE_GROUPS` | empty | Comma-separated groups allowed. Empty grants nobody. |
+| `CASE_UPDATE_ALLOWED_FIELDS` | all | Comma-separated subset of `status`, `resolve_reason`, `comment`, `assignee`. Any other name is refused at startup. |
+| `CASE_UPDATE_ALLOWED_STATUSES` | `New,In Progress,Resolved` | Statuses accepted. You may narrow the list or add a tenant's custom status (letters, digits, space, `_`, `.`, `-`, at most 64 characters). |
+| `CASE_UPDATE_ALLOWED_RESOLVE_REASONS` | XSIAM's six | `Resolved - Known Issue`, `Resolved - Duplicate Case`, `Resolved - False Positive`, `Resolved - Other`, `Resolved - True Positive`, `Resolved - Security Testing`. Narrow or add as for statuses. |
+| `CASE_UPDATE_DAILY_MAX_ACTIONS` | `50` | Calls per principal per UTC day. |
+
+One case per call. `status` maps to `status_progress`, `resolve_reason` to
+`resolve_reason`, `comment` to `resolve_comment` and `assignee` (an email
+address) to `assigned_user`. `Resolved` needs a `resolve_reason`; a reason or
+comment without `Resolved` is refused. Severity, notes, team and custom fields
+are never sent. The approval prompt shows the case's current name, status,
+severity and assignee, read with `incidents/get_incident_extra_data`.
+
+### Alert updates
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `ALERT_UPDATE_ENABLED` | `false` | Master switch for `update_alert`. |
+| `ALERT_UPDATE_GROUPS` | empty | Comma-separated groups allowed. Empty grants nobody. |
+| `ALERT_UPDATE_ALLOWED_FIELDS` | all | Comma-separated subset of `status`, `resolve_reason`, `comment`. |
+| `ALERT_UPDATE_ALLOWED_STATUSES` | `New,In Progress,Resolved` | As for cases. |
+| `ALERT_UPDATE_ALLOWED_RESOLVE_REASONS` | XSIAM's ten | `Resolved - Threat Handled`, `Known Issue`, `Duplicate Issue`, `False Positive`, `Other`, `True Positive`, `Security Testing`, `Risk Accepted`, `Fixed`, `Dismissed` (each prefixed `Resolved - `). |
+| `ALERT_UPDATE_MAX_ALERTS` | `10` | Alerts per call; valid range 1-100. |
+| `ALERT_UPDATE_DAILY_MAX_ACTIONS` | `50` | Calls per principal per UTC day. |
+
+XSIAM's issue update API takes one alert per request and has no assignee
+field, so `update_alert` sets status, resolution reason
+(`status_resolution_reason`) and comment (`status_resolution_comment`) only.
+The gateway sends one request per alert in order and stops at the first
+failure; each alert is reported as `updated`, `rejected`, `unknown` or
+`not_sent`.
+
 ## XSIAM Credential Broker
 
 The gateway does not dynamically create per-user XSIAM API keys. Instead, set

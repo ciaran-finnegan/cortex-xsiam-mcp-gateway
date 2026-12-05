@@ -39,7 +39,11 @@ from intents.provider import LabelProvider, ProviderError, build_provider
 from intents.settings import IntentSettings, IntentSettingsError, load_settings
 from usecase import learned_store
 from usecase.audit import create_learning_audit_event, emit_audit_event
-from usecase.engagement import FILE_RETRIEVAL_TOOL_NAMES, SCRIPT_RUN_TOOL_NAMES
+from usecase.engagement import (
+    FILE_RETRIEVAL_TOOL_NAMES,
+    RESPONSE_ACTION_TOOL_NAMES,
+    SCRIPT_RUN_TOOL_NAMES,
+)
 from usecase.learned_store import (
     IDENTIFIER_RE,
     TOKEN_RE,
@@ -77,7 +81,15 @@ HELPER_TOOLS = (
 )
 # Never proposed, whatever the policy says: raw XQL, endpoint actions, mode changes and the learning override.
 EXCLUDED_TOOLS = frozenset(
-    {"execute_xql_query", "validate_xql", "set_engagement", "revert_learned", *SCRIPT_RUN_TOOL_NAMES, *FILE_RETRIEVAL_TOOL_NAMES}
+    {
+        "execute_xql_query",
+        "validate_xql",
+        "set_engagement",
+        "revert_learned",
+        *SCRIPT_RUN_TOOL_NAMES,
+        *FILE_RETRIEVAL_TOOL_NAMES,
+        *RESPONSE_ACTION_TOOL_NAMES,
+    }
 )
 MISS_RULE = "counts_against"
 ARGUMENT_MATCH = "exact_names"

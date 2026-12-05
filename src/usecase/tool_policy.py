@@ -5,6 +5,7 @@ from config.config import get_config
 from entities.MCPContext import MCPContext
 from usecase.engagement import (
     FILE_RETRIEVAL_TOOL_NAMES,
+    RESPONSE_ACTION_TOOL_NAMES,
     SCRIPT_RUN_TOOL_NAMES,
     hidden_tools_for_mode,
 )
@@ -13,6 +14,21 @@ from usecase.log_policy import ToolAuthorizationError
 ALL_TOOLS = "*"
 # Tools that also need membership of SCRIPT_RUN_GROUPS. A "*" grant is not enough for these.
 SCRIPT_RUN_GRANT_TOOLS: tuple[str, ...] = ("run_endpoint_script", "get_endpoint_script_run")
+
+# Response action features. Each has its own <FEATURE>_ENABLED switch and <FEATURE>_GROUPS list,
+# named after the key in upper case. A "*" tool grant is not enough for any of these tools.
+RESPONSE_ACTION_FEATURES: dict[str, tuple[str, ...]] = {
+    "endpoint_isolation": ("isolate_endpoint", "unisolate_endpoint"),
+    "file_quarantine": ("quarantine_file", "restore_file"),
+    "hash_exceptions": ("block_hash", "allow_hash"),
+    "endpoint_scan": ("scan_endpoint",),
+    "case_update": ("update_case",),
+    "alert_update": ("update_alert",),
+}
+# get_endpoint_action_status follows the actions that return an XSIAM action id. It is available
+# while at least one of these features is on, to members of that feature's groups.
+ACTION_STATUS_TOOL = "get_endpoint_action_status"
+ACTION_STATUS_FEATURES: tuple[str, ...] = ("endpoint_isolation", "file_quarantine", "endpoint_scan")
 
 
 @dataclass(frozen=True)
@@ -93,6 +109,8 @@ def script_run_refusal(context: MCPContext, tool_name: str) -> tuple[str, str] |
     """
     if tool_name in FILE_RETRIEVAL_TOOL_NAMES:
         return file_retrieval_refusal(context, tool_name)
+    if tool_name in RESPONSE_ACTION_TOOL_NAMES:
+        return response_action_refusal(context, tool_name)
     if tool_name not in SCRIPT_RUN_TOOL_NAMES:
         return None
     if not get_config().script_run_enabled:
@@ -121,6 +139,51 @@ def file_retrieval_refusal(context: MCPContext, tool_name: str) -> tuple[str, st
     granted = get_file_retrieval_groups()
     if not any(group in granted for group in context.groups):
         return "group_required", "principal is not in a group listed in FILE_RETRIEVAL_GROUPS"
+    return None
+
+
+def feature_for_tool(tool_name: str) -> str | None:
+    for feature, tools in RESPONSE_ACTION_FEATURES.items():
+        if tool_name in tools:
+            return feature
+    return None
+
+
+def feature_enabled(feature: str) -> bool:
+    return bool(getattr(get_config(), f"{feature}_enabled"))
+
+
+def feature_groups(feature: str) -> tuple[str, ...]:
+    raw = str(getattr(get_config(), f"{feature}_groups"))
+    return tuple(group.strip() for group in raw.split(",") if group.strip())
+
+
+def action_status_enabled() -> bool:
+    return any(feature_enabled(feature) for feature in ACTION_STATUS_FEATURES)
+
+
+def response_action_refusal(context: MCPContext, tool_name: str) -> tuple[str, str] | None:
+    """Return (rule, reason) when a response action feature gate refuses a tool, else None.
+
+    Like the script-run gate it only narrows: the principal must also be in a group named in
+    the feature's <FEATURE>_GROUPS, and there is no wildcard group.
+    """
+    if tool_name == ACTION_STATUS_TOOL:
+        enabled = [feature for feature in ACTION_STATUS_FEATURES if feature_enabled(feature)]
+        if not enabled:
+            names = ", ".join(f"{feature.upper()}_ENABLED" for feature in ACTION_STATUS_FEATURES)
+            return "disabled", f"no endpoint action feature is enabled ({names} are all false)"
+        if not any(group in feature_groups(feature) for feature in enabled for group in context.groups):
+            names = ", ".join(f"{feature.upper()}_GROUPS" for feature in enabled)
+            return "group_required", f"principal is not in a group listed in {names}"
+        return None
+    feature = feature_for_tool(tool_name)
+    if feature is None:
+        return None
+    if not feature_enabled(feature):
+        return "disabled", f"{tool_name} is disabled ({feature.upper()}_ENABLED=false)"
+    if not any(group in feature_groups(feature) for group in context.groups):
+        return "group_required", f"principal is not in a group listed in {feature.upper()}_GROUPS"
     return None
 
 

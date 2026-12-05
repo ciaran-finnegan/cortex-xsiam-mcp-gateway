@@ -4,6 +4,23 @@ This project follows a lightweight changelog format until stable releases begin.
 
 ## Unreleased
 
+- Response action tools, each feature off by default behind its own switch and
+  group list: `isolate_endpoint` and `unisolate_endpoint`
+  (`ENDPOINT_ISOLATION_*`), `quarantine_file` and `restore_file`
+  (`FILE_QUARANTINE_*`), `block_hash` and `allow_hash` (`HASH_EXCEPTIONS_*`),
+  `scan_endpoint` (`ENDPOINT_SCAN_*`), `update_case` (`CASE_UPDATE_*`) and
+  `update_alert` (`ALERT_UPDATE_*`), plus `get_endpoint_action_status` to follow
+  the actions that return an action id. Every call needs a `*`-proof group
+  grant, `incident_response` or `threat_hunt` mode, a reason and the analyst's
+  approval (elicitation, or a typed approval on an identical repeat within 15
+  minutes), within per-call and daily caps. Isolation shows each endpoint's
+  name, platform, last-seen time, users and isolation state before approval,
+  refuses one already in the requested state or with a change pending, and
+  honours an operator deny list of endpoint names. Hashes must be SHA-256;
+  case and alert updates accept only allow-listed fields and values. Each
+  write emits a `cortex_xsiam_mcp.response_action` audit event before and
+  after the XSIAM call. The PAPI client now reads a 204 reply as `{}`.
+
 - `python -m intents propose`, phase 1 of the AI learner (#99): an operator-run
   command that reads engagement manifests, mined step pairs, replay scores and the
   intent pilot's session signals from the tenant pack, asks the configured provider

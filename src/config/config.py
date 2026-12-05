@@ -333,6 +333,48 @@ class Settings(BaseSettings):
     file_retrieval_denied_paths: str = Field("[]", validation_alias="FILE_RETRIEVAL_DENIED_PATHS")
     file_retrieval_daily_max_actions: int = Field(10, ge=0, validation_alias="FILE_RETRIEVAL_DAILY_MAX_ACTIONS")
 
+    # --- Response Action Settings (usecase.response_actions) ---
+    # Each feature is off by default; when off its tools are not registered, not listed and refused.
+    endpoint_isolation_enabled: bool = Field(False, validation_alias="ENDPOINT_ISOLATION_ENABLED")
+    endpoint_isolation_groups: str = Field("", validation_alias="ENDPOINT_ISOLATION_GROUPS")
+    endpoint_isolation_max_endpoints: int = Field(1, ge=1, le=10, validation_alias="ENDPOINT_ISOLATION_MAX_ENDPOINTS")
+    endpoint_isolation_daily_max_actions: int = Field(
+        5, ge=0, validation_alias="ENDPOINT_ISOLATION_DAILY_MAX_ACTIONS"
+    )
+    endpoint_isolation_denied_endpoint_names: str = Field(
+        "[]", validation_alias="ENDPOINT_ISOLATION_DENIED_ENDPOINT_NAMES"
+    )
+
+    file_quarantine_enabled: bool = Field(False, validation_alias="FILE_QUARANTINE_ENABLED")
+    file_quarantine_groups: str = Field("", validation_alias="FILE_QUARANTINE_GROUPS")
+    file_quarantine_max_endpoints: int = Field(10, ge=1, le=100, validation_alias="FILE_QUARANTINE_MAX_ENDPOINTS")
+    file_quarantine_daily_max_actions: int = Field(10, ge=0, validation_alias="FILE_QUARANTINE_DAILY_MAX_ACTIONS")
+
+    hash_exceptions_enabled: bool = Field(False, validation_alias="HASH_EXCEPTIONS_ENABLED")
+    hash_exceptions_groups: str = Field("", validation_alias="HASH_EXCEPTIONS_GROUPS")
+    hash_exceptions_max_hashes: int = Field(10, ge=1, le=100, validation_alias="HASH_EXCEPTIONS_MAX_HASHES")
+    hash_exceptions_daily_max_actions: int = Field(10, ge=0, validation_alias="HASH_EXCEPTIONS_DAILY_MAX_ACTIONS")
+
+    endpoint_scan_enabled: bool = Field(False, validation_alias="ENDPOINT_SCAN_ENABLED")
+    endpoint_scan_groups: str = Field("", validation_alias="ENDPOINT_SCAN_GROUPS")
+    endpoint_scan_max_endpoints: int = Field(10, ge=1, le=100, validation_alias="ENDPOINT_SCAN_MAX_ENDPOINTS")
+    endpoint_scan_daily_max_actions: int = Field(10, ge=0, validation_alias="ENDPOINT_SCAN_DAILY_MAX_ACTIONS")
+
+    case_update_enabled: bool = Field(False, validation_alias="CASE_UPDATE_ENABLED")
+    case_update_groups: str = Field("", validation_alias="CASE_UPDATE_GROUPS")
+    case_update_allowed_fields: str = Field("", validation_alias="CASE_UPDATE_ALLOWED_FIELDS")
+    case_update_allowed_statuses: str = Field("", validation_alias="CASE_UPDATE_ALLOWED_STATUSES")
+    case_update_allowed_resolve_reasons: str = Field("", validation_alias="CASE_UPDATE_ALLOWED_RESOLVE_REASONS")
+    case_update_daily_max_actions: int = Field(50, ge=0, validation_alias="CASE_UPDATE_DAILY_MAX_ACTIONS")
+
+    alert_update_enabled: bool = Field(False, validation_alias="ALERT_UPDATE_ENABLED")
+    alert_update_groups: str = Field("", validation_alias="ALERT_UPDATE_GROUPS")
+    alert_update_allowed_fields: str = Field("", validation_alias="ALERT_UPDATE_ALLOWED_FIELDS")
+    alert_update_allowed_statuses: str = Field("", validation_alias="ALERT_UPDATE_ALLOWED_STATUSES")
+    alert_update_allowed_resolve_reasons: str = Field("", validation_alias="ALERT_UPDATE_ALLOWED_RESOLVE_REASONS")
+    alert_update_max_alerts: int = Field(10, ge=1, le=100, validation_alias="ALERT_UPDATE_MAX_ALERTS")
+    alert_update_daily_max_actions: int = Field(50, ge=0, validation_alias="ALERT_UPDATE_DAILY_MAX_ACTIONS")
+
     # --- Tenant Pack and Learning Settings ---
     tenant_pack_dir: str = Field("", validation_alias="TENANT_PACK_DIR")
     learning_enabled: bool = Field(True, validation_alias="LEARNING_ENABLED")
