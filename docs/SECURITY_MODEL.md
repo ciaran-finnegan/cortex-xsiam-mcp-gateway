@@ -83,7 +83,7 @@ sequenceDiagram
 | Tool policy | Decide which tools can be invoked. |
 | Dataset policy | Decide which XSIAM datasets can be queried. |
 | Credential policy | Select a pre-provisioned least-privilege XSIAM API credential. |
-| Output controls | Suppress unrequested fields and enforce row, field, cell, and byte budgets. Field-level role policy is a future layer. |
+| Output controls | Suppress unrequested fields, enforce row, field, cell, and byte budgets, and redact named fields per dataset and group (`OUTPUT_REDACTION_POLICY`). |
 | Audit | Record every tool invocation and policy outcome. |
 
 ## Dataset Policy
@@ -146,8 +146,53 @@ in the audit event. See [Investigation Helpers](INVESTIGATION_HELPERS.md).
 
 Continuation uses an encrypted keyset cursor instead of an offset. The cursor
 contains no plaintext plan, is time-limited, and is bound to principal, tenant,
-auth source, groups, and dataset-policy hash. Dataset authorization is checked
+auth source, groups, and a hash of the dataset policy and any output
+redaction policy. Dataset authorization is checked
 again on every continuation call.
+
+## Output Redaction
+
+`OUTPUT_REDACTION_POLICY` lets an operator name fields, per dataset, whose
+values a group must not see through the gateway. It is off unless configured
+([Configuration](CONFIGURATION.md#output-redaction)).
+
+Blanking a column on the way out is not enough: an agent that cannot see a
+value can still learn it by filtering on it, sorting by it, grouping on it,
+measuring it, or renaming it in raw XQL. So for a principal subject to a rule:
+
+- typed plans may project a redacted field, which comes back as
+  `"[REDACTED]"`, but may not filter, sort, group, measure, bin or seek on it.
+  The value is replaced before the response budget is applied, so its length
+  does not show in the byte count or in which rows fit;
+- raw XQL and the `validate_xql` probe are refused on any dataset with a rule
+  for the caller, and on any query whose datasets cannot all be named;
+- server-built joins (`coverage_gap`) and the case and issue API tools are
+  refused, because their output cannot be traced to one field;
+- raw-record fields (`_raw_log` and similar) are redacted on any dataset with a
+  rule for the caller;
+- continuation cursors bind the redaction policy, and a continued plan is
+  checked again.
+
+What it does not protect against:
+
+- exempt groups see everything their dataset policy allows, and a member of an
+  exempt group is exempt from that rule whatever other groups they hold;
+- anyone with XSIAM console access, a direct XSIAM API key, or the gateway's
+  own XSIAM credentials reads the data without passing through the gateway;
+- field names and the number of matching rows remain visible; only values are
+  redacted;
+- a field that is not named in a rule but carries a redacted value in its text
+  (a message, a description, a JSON blob other than the raw-record fields) is
+  not redacted. Name such fields too, or deny the dataset;
+- the gateway knows no XDM or other alias for a field beyond letter case,
+  dotted sub-fields and the string-cast fields, which keep their name. A
+  dataset that exposes the same value under another name needs that name in
+  the rule;
+- values an exempt principal records with `record_fact` stay in that
+  principal's own engagement log, which other principals cannot read;
+- endpoint script output, retrieved files, and the OpenAPI asset and
+  vulnerability tools are not dataset rows and are not covered; control them
+  with `TOOL_ACCESS_POLICY`.
 
 ## Audit Logging
 
@@ -344,8 +389,8 @@ execution fails closed.
 
 ## Known Gaps
 
-- Field-level role-based redaction is not implemented; output projection and
-  size minimization are implemented.
+- Field-level output redaction covers values returned through the gateway
+  only; see [Output Redaction](#output-redaction) for what it does not cover.
 - Large result streaming is not implemented.
 - Live enterprise validation is still required for each tenant-specific Entra,
   gateway, dataset, tool, credential, and audit-export configuration.

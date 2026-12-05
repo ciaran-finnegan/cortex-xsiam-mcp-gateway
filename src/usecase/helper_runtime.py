@@ -44,6 +44,14 @@ from usecase.log_policy import (
     authorize_dataset,
     ensure_dataset_authorized,
 )
+from usecase.output_redaction import (
+    REDACTION_MARKER,
+    RedactionRefusal,
+    enforce_plan,
+    ensure_generated_query_unredacted,
+    output_stats,
+    redact_rows,
+)
 from usecase.xql_builder import SAFE_IDENTIFIER_RE
 from usecase.xql_discovery import (
     build_field_discovery_xql,
@@ -92,9 +100,18 @@ class HelperRun:
     approval: str | None = None
     queries: list[dict[str, Any]] = field(default_factory=list)
     spent: int = 0
+    # Dataset to the field names redacted in rows this helper returned (output redaction policy).
+    redacted: dict[str, set[str]] = field(default_factory=dict)
 
     def provenance(self) -> dict[str, Any]:
-        return {"queries": list(self.queries), "content_trust": "untrusted_data"}
+        provenance: dict[str, Any] = {"queries": list(self.queries), "content_trust": "untrusted_data"}
+        if self.redacted:
+            provenance["redaction"] = {
+                "marker": REDACTION_MARKER,
+                "fields_by_dataset": {dataset: sorted(names) for dataset, names in sorted(self.redacted.items())},
+                "note": "Values of these fields are redacted for you by gateway policy.",
+            }
+        return provenance
 
     def _spend(self) -> None:
         # Reserve the slot before awaiting so concurrent helper tasks cannot overshoot the budget.
@@ -120,6 +137,14 @@ class HelperUpstreamError(Exception):
 def upstream_error_response(error: HelperUpstreamError, run: HelperRun | None = None) -> dict[str, Any]:
     """Return the upstream failure in the same shape query_dataset uses, with the queries already run."""
     response: dict[str, Any] = {"success": False, "error": UPSTREAM_SERVER_ERROR, **error.details}
+    if run is not None:
+        response["provenance"] = run.provenance()
+    return response
+
+
+def redaction_refusal_response(refusal: RedactionRefusal, run: HelperRun | None = None) -> dict[str, Any]:
+    """Return an output redaction refusal as the helper's result, with the queries already run."""
+    response = refusal.payload
     if run is not None:
         response["provenance"] = run.provenance()
     return response
@@ -287,6 +312,8 @@ async def run_generated_xql(
         raise ValueError("Generated XQL must declare the datasets it reads")
     for dataset in datasets:
         ensure_dataset_authorized(run.principal, dataset)
+    # Joined and derived columns cannot be traced to one field, so redaction refuses these outright.
+    ensure_generated_query_unredacted(run.principal, datasets)
     run._spend()
     safe_limit = min(max(int(limit), 1), get_config().dataset_query_max_rows)
     record: dict[str, Any] = {"dataset": "+".join(datasets), "purpose": purpose, "query_sha256": query_hash(xql)}
@@ -316,6 +343,7 @@ async def run_plan(
     ensure_dataset_authorized(run.principal, plan.dataset)
     if plan.timeframe is None:
         raise ValueError(f"The {run.tool or 'helper'} plan for {plan.dataset} has no timeframe")
+    redaction = enforce_plan(run.principal, plan)
     run._spend()
     compiled = build_dataset_xql(plan)
     record: dict[str, Any] = {"dataset": plan.dataset, "purpose": purpose, "query_sha256": query_hash(compiled.xql)}
@@ -325,11 +353,16 @@ async def run_plan(
         run.queries.append(record)
         return []
     raw_rows = extract_xql_rows(response)
+    # Redacted before the response budget, so a redacted value's length cannot change what is returned.
     rows, _budget = bound_result_rows(
-        raw_rows[: compiled.page_limit],
+        redact_rows(raw_rows[: compiled.page_limit], redaction),
         hidden_fields=compiled.hidden_fields,
         allowed_fields=_output_fields(plan),
     )
+    stats = output_stats(rows, redaction)
+    if redaction is not None:
+        run.redacted.setdefault(plan.dataset, set()).update(stats.fields)
+        record["redacted_fields"] = sorted(stats.fields)
     if meta is not None:
         meta["has_more"] = len(raw_rows) >= compiled.page_limit or len(rows) < min(len(raw_rows), compiled.page_limit)
     record["returned"] = len(rows)

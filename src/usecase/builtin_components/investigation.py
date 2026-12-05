@@ -22,6 +22,7 @@ from usecase.helper_runtime import (
     HelperRun,
     HelperUpstreamError,
     discovered_field_names,
+    redaction_refusal_response,
     refusal_response,
     run_plan,
     select_datasets,
@@ -31,6 +32,7 @@ from usecase.helper_runtime import (
 )
 from usecase.identity import resolve_mcp_context
 from usecase.log_policy import DatasetAuthorizationError
+from usecase.output_redaction import RedactionRefusal
 
 logger = logging.getLogger(__name__)
 
@@ -82,6 +84,8 @@ async def resolve_entity(
         return response
     except CostGuardRefusal as e:
         return refusal_response(e, run)
+    except RedactionRefusal as e:
+        return redaction_refusal_response(e, run)
     except HelperUpstreamError as e:
         return upstream_error_response(e, run)
     except (ValueError, DatasetAuthorizationError) as e:
@@ -328,6 +332,8 @@ async def _answer_traffic(
         return response
     except CostGuardRefusal as e:
         return refusal_response(e, run)
+    except RedactionRefusal as e:
+        return redaction_refusal_response(e, run)
     except HelperUpstreamError as e:
         return upstream_error_response(e, run)
     except (ValueError, DatasetAuthorizationError) as e:

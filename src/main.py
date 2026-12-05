@@ -34,6 +34,7 @@ from usecase import cost_guard
 from usecase.dataset_catalogue import get_catalogue
 from usecase.identity import load_api_key_registry
 from usecase.module_util import discover_and_register_modules
+from usecase.output_redaction import validate_output_redaction_policy
 
 logger = logging.getLogger("Cortex MCP")
 
@@ -141,6 +142,8 @@ async def initialize_mcp_server(api_key: str, api_key_id: str, papi_url: str) ->
     # Fail closed at startup when an operator-supplied catalogue overlay is unreadable or invalid.
     # Module discovery tolerates per-module errors, so this check must happen here.
     get_catalogue()
+    # Fail closed at startup on a malformed output redaction policy.
+    validate_output_redaction_policy()
 
     # Create MCP server instance with authentication
     mcp = create_mcp_server(api_key, api_key_id)
