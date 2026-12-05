@@ -113,6 +113,7 @@ RESPONSE_ACTION_RULES: frozenset[str] = frozenset(
         "value_not_allowed",
         "approval_required",
         "approval_declined",
+        "approval_cancelled",
         "not_owner",
     }
 )
@@ -1302,15 +1303,24 @@ async def _require_approval(
             script_run._consume_pending(owner, request_sha256)
             attempt.details["approval_method"] = "elicitation"
             return
+        script_run._consume_pending(owner, request_sha256)
         if outcome == "declined":
-            script_run._consume_pending(owner, request_sha256)
             await attempt.refuse(
                 "approval_declined",
                 f"the analyst declined this {request.label}",
                 **shown,
                 approval={"accepted": False, "instruction": "The analyst declined. Do not retry this request."},
             )
-        prompt = f", and the approval prompt was {outcome}"
+        # Only an accepted prompt approves when the client can ask; no fallback to a typed approval.
+        await attempt.refuse(
+            "approval_cancelled",
+            f"the approval prompt was {outcome}, and only the analyst's answer to it can approve this {request.label}",
+            **shown,
+            approval={
+                "accepted": False,
+                "instruction": "Ask the analyst whether to try again; a new call shows them a new prompt.",
+            },
+        )
     if approval_text is not None and script_run._consume_pending(owner, request_sha256):
         attempt.details["approval_method"] = "approval_argument"
         attempt.details["approval_sha256"] = hashlib.sha256(approval_text.encode()).hexdigest()

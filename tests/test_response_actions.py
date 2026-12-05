@@ -10,7 +10,11 @@ from types import SimpleNamespace
 import httpx
 import pytest
 from fastmcp import FastMCP
-from fastmcp.server.elicitation import AcceptedElicitation, DeclinedElicitation
+from fastmcp.server.elicitation import (
+    AcceptedElicitation,
+    CancelledElicitation,
+    DeclinedElicitation,
+)
 
 from config.config import Settings, get_config
 from entities.exceptions import PAPIClientRequestError
@@ -476,6 +480,35 @@ async def test_declined_elicitation_is_final(fetcher):
     assert result["rule"] == "approval_declined"
     assert fetcher.writes() == []
 
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["cancel", "timeout", "error"])
+async def test_only_an_accepted_prompt_approves_when_the_client_can_ask(monkeypatch, fetcher, audit_events, outcome):
+    import asyncio
+
+
+    monkeypatch.setattr(get_config(), "script_run_elicitation_timeout_seconds", 1)
+
+    async def answer(message, response_type):
+        if outcome == "cancel":
+            return CancelledElicitation()
+        if outcome == "timeout":
+            await asyncio.sleep(30)
+        raise RuntimeError("client failed")
+
+    ctx = _ctx(elicit=answer)
+    # Shown once without elicitation, so a pending approval exists, then repeated by an eliciting client.
+    assert (await _isolate())["rule"] == "approval_required"
+    first = await _isolate(ctx)
+    typed = await _isolate(ctx, approval="approved")
+
+    assert first["rule"] == "approval_cancelled" and typed["rule"] == "approval_cancelled"
+    assert first["approval"]["accepted"] is False
+    assert fetcher.writes() == []
+    # The pending approval was withdrawn, so it cannot be used afterwards either.
+    assert (await _isolate(approval="approved"))["rule"] == "approval_required"
+    assert fetcher.writes() == []
 
 # --- Caps ---
 
