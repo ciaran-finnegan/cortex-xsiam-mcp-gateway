@@ -148,8 +148,11 @@ cannot see each other's findings, and a diagram drawn at 10:00 is wrong by
 
 In both phases a session or an agent run starts from the record and writes
 typed results back. Evidence is stored as it is collected, so a crash costs
-only the unfinished reasoning on one lead (CTL-7). A model with a longer
-context eases the first of those problems only. Two responders, two subagents,
+only the unfinished reasoning on one lead (CTL-7). In phase 1 that holds from
+the point a session registers a result. A query that ran and was not yet
+registered is still in the gateway's audit events, so the next session can
+find it and run it again. Its rows are held only where capture is on. A model
+with a longer context eases the first of those problems only. Two responders, two subagents,
 the next shift and an auditor still need one place that holds the state.
 
 The record service is code and calls no model, like the gateway. It validates
@@ -281,9 +284,12 @@ says.
 
 - XSIAM queries are cited by the gateway's `query_id`. The gateway writes an
   audit event at the end of every tool call with the principal and the case
-  id. For a query tool the event carries the `query_id`, and for a helper it
-  lists the `query_id` of each query the helper ran. The record service reads
-  those events, accepts a `query_id` only when an event shows it ran under
+  id. The event carries the `query_id` where the tool returns it at the top
+  level of its result, and for a helper it lists the `query_id` of each query
+  the helper ran. A successful `query_dataset` returns its id under
+  `provenance`, and the audit event does not copy that field today
+  (`src/service/cortex_mcp/audit_middleware.py`). The audit feed work in
+  stage 1a adds it (decision 6). The record service reads those events, accepts a `query_id` only when an event shows it ran under
   this case, and copies the tool, dataset and time from the event. The
   gateway's `record_fact` applies the same rule inside one principal's
   engagement. The record service applies it for the whole team.
@@ -336,7 +342,9 @@ The service refuses:
 - a `led to` link that runs backwards in time;
 - a stopping label, an acceptance or a correction that has no person's
   confirmation;
-- a `stands` verdict that cites no check run after the finding was filed;
+- a `stands` verdict that cites no check that ran after the finding was filed
+  and returned a result;
+- a roster change that no approver confirmed;
 - a change in place. A correction is a new row that supersedes the old one,
   and nothing is deleted except by the retention job;
 - an agent write that would change an item a person corrected. It is stored as
@@ -410,9 +418,10 @@ evidence.
 
 Elastic's benchmark found that models state verdicts without calling the tool
 that would verify them. So the service accepts `stands` only when the verdict
-cites a check that the audit events show ran after the finding was filed. The
-rule shows that a check ran. It does not show that it was the right check, so
-a person still reads the verdict for the classes that matter.
+cites a check that the audit events show ran after the finding was filed and
+returned a result. A check that was denied or ended in an error does not
+count. The rule shows that a check ran. It does not show that it was the right
+check, so a person still reads the verdict for the classes that matter.
 
 | Rule | Phase 1 | Phase 2 |
 | --- | --- | --- |
@@ -432,6 +441,12 @@ answer only when that principal is an approver on the case roster. Elicitation
 cannot reach an approver who is somewhere else, so the console is the second
 path: a command-line tool that authenticates the person. The service takes no
 confirmation as a tool argument, because a model can send one.
+
+The roster changes the same way. `open_case` on a new case id puts the caller
+on the roster as its first responder. On an existing case it returns the
+summary to a principal already on the roster and refuses anyone else. An
+approver adds or removes a responder as a person-only act. The case policy
+names the approvers, and no tool does (decision 8).
 
 The policy is configuration held by the record service, and no tool changes it.
 Two rules are a floor that replay results do not lower: a person sets the
@@ -460,7 +475,9 @@ Sessions and agents read these through typed tools on the record service and
 get no query language. The gateway takes the same line for XSIAM: agents send
 typed plans and raw XQL is limited to privileged groups. Each tool caps hops
 and result size, so an attacker who floods the record with entities cannot
-flood a context. Each call is audited against the case, and returned fields
+flood a context. A capped result says so, gives the total count and returns a
+cursor for the rest, so a caller can tell a partial blast radius from a whole
+one. Each call is audited against the case, and returned fields
 are marked as untrusted data, because entity names and summaries began as log
 content (CTL-2, CTL-3). In phase 2 a role's read scope applies to these tools
 as it does to any other read, and a liaison session gets them over its
@@ -501,7 +518,10 @@ AUT-6):
 
 When a finding is retracted or a piece of evidence is withdrawn, the record
 service walks the provenance links and marks every event, relationship, link
-and label that rests on it for re-test (AUT-6). In phase 1 a session runs
+and label that rests on it for re-test (AUT-6). A marked item keeps its state
+and shows the mark in every view and graph read. The disclosure view and
+reports for outside readers leave it out until a re-test clears the mark. In
+phase 1 a session runs
 `gaps()` and the re-tests when asked or when a playbook says to. In phase 2 a
 timer does.
 
@@ -632,7 +652,7 @@ which the service registers on first use.
 
 | Tool | Purpose | Inputs | Returns | May write | Stories |
 | --- | --- | --- | --- | --- | --- |
-| `open_case` | Open a case and join its roster as a responder | Case id, mode | Case summary | Case | EX-1 |
+| `open_case` | Open a new case with the caller as its first responder, or return an existing case to a principal already on its roster | Case id, mode | Case summary | Case | EX-1 |
 | `add_evidence` | Register a query result, tool call, file, screenshot or statement | Kind and a reference: `query_id`, file path, or text and speaker | Evidence id and how it was checked | Evidence | CTL-5 |
 | `upsert_entity` | Register an entity, or return the one that exists | Type, name, aliases, role, owner | Entity id and any entities that share an identifier | Entity, with status `suspected` or `needs investigation` | REC-1 |
 | `add_event` | Propose an attacker or responder event | Time, track, summary, actor, target, technique, evidence, basis, confidence | Event and finding ids | Proposed event and its finding | REC-5 |
@@ -827,7 +847,7 @@ followed.
 | Remove or overwrite true items | Append-only history. An accepted finding is retracted only by a person. | A proposed item can be withdrawn, and the history keeps it |
 | Send incident data out | Neither server has an outbound tool. The session profile removes web, mail, chat and file-sharing tools and limits the shell. | The client has to enforce the profile. A session started outside it has every tool the person has installed. |
 | Run an endpoint script or pull files | Both are off by default, and toolkit sessions use a deployment that keeps them off | If on and granted to the person, the model can send the typed `approval` argument |
-| Spend the query budget | The session and case budget and the reserve, which approval cannot lift | The approval threshold, which a typed approval passes up to the daily approval cap |
+| Spend the query budget | That principal's session and case budget, and the reserve, which approval cannot lift | The approval threshold, which a typed approval passes up to the daily approval cap |
 | Change a playbook so that later sessions are steered | Playbooks installed read-only. `capture-lessons` writes a proposal for review. | A workstation where the session can write to the skills folder |
 | Steer a later reader of the record | Record reads are marked untrusted, fields are typed and capped, and the reporter holds no source tools | A model may still follow text in a summary field. The bounds above then apply to that session. |
 
@@ -874,13 +894,19 @@ a playbook improved in a person's session improves the harness too.
 
 "Agreed" means the target set under decision 9.
 
+A finding from an unattended run always starts with the rule that it needs a
+verdict, because no person watched the run. That rule comes with hardening and
+no phase 1 measure gates it. Only a replay result under the
+[scaffolding](#a-better-model-retires-scaffolding-and-controls-stay) rules can
+relax it for a class.
+
 | Part | Build it when phase 1 shows | Leave it out when |
 | --- | --- | --- |
-| Hardening for unattended runs: an identity for each role, role scopes at the record service and in gateway groups, fixed outbound access, result capture, and an approval path the agent cannot answer | Not gated on a measure. It comes before anything runs without a person. | Nothing runs unattended |
+| Hardening for unattended runs: an identity for each role, role scopes at the record service and in gateway groups, fixed outbound access, result capture, an approval path the agent cannot answer, and the rule that every finding from an unattended run needs a verdict | Not gated on a measure. It comes before anything runs without a person. | Nothing runs unattended |
 | Triggers and an unattended first hour | Cases wait longer than agreed for a first session, and on replay `first-hour` completes from one prompt | A responder is at the keyboard within the agreed time, or the playbook still needs steering, which is a playbook fix |
 | Coordinator: a lead queue with priority, assignment and a pool sized to the query ceiling | Open leads age while query slots sit idle, the share of leads opened by a person stays above the agreed level, or two sessions work the same lead | The session keeps the query slots busy, or the query ceiling and budget are the limit, or a newer model works the lead list from one prompt on replay |
 | Automatic leads from entity playbooks | Checks completed without a prompt fall below the agreed level | Sessions complete the checklist from the playbook text |
-| Verifier gate on every finding | In classes outside the phase 1 policy, findings accepted without a verdict are corrected or retracted more often than those with one | Verdicts in a class rarely disagree and its unverified findings are not corrected |
+| Verifier gate on findings from person-driven sessions, in classes outside the phase 1 policy | In those classes, findings accepted without a verdict are corrected or retracted more often than those with one | Verdicts in a class rarely disagree and its unverified findings are not corrected |
 | Automatic acceptance of low-stakes items | People never decline a class of item, and waiting for confirmation delays reports | People decline items in the class |
 | Sweeps on a timer | `gaps()` hits are old when a sweep first sees them, or a review finds misses that a gap rule covers | Sessions run the sweep where the playbook says and hits are young |
 | Short runs briefed by code | Sessions lose findings after compaction or stall on long cases | One session carries a replay case to the end with nothing lost |
@@ -950,8 +976,13 @@ lead reopens and the next run starts from the stored evidence (CTL-7).
 XSIAM limits what parallel agents gain. The gateway runs at most four XQL
 queries at once and XSIAM charges every query to a daily compute budget, so
 extra investigators add reasoning in parallel and no query throughput. The
-coordinator sizes the pool to the query ceiling and spends against the case
-budget the gateway already tracks (CTL-4).
+coordinator sizes the pool to the query ceiling. The gateway tracks the case
+budget for each principal separately, so with an identity for each role it
+does not bound the case total. The record service sums the query units in the
+audit events for the case, and the coordinator stops assigning leads at the
+case limit. A run already started can still spend up to its own identity's
+limit. Until the gateway tracks one case budget across principals, the worst
+case is the case limit for each identity that queries (decision 14, CTL-4).
 
 Investigators and the verifier read attacker-controlled log content and
 sensitive data, and their only output is typed fields in the record. The
@@ -970,6 +1001,9 @@ model:
   incident data. Where the sender is on the roster and another member is not,
   the reply goes privately to the sender. The incident lead is told in both
   cases.
+- Code also watches the chat's membership. When someone who is not on the
+  roster joins, it tells the incident lead and posts no incident data there
+  until the lead adds the person to the roster or removes them.
 - Replies are capped in size, logged against the case and can go only to the
   incident channel or the requester.
 - The liaison holds no source tools.
@@ -1020,11 +1054,11 @@ sequenceDiagram
   end
 ```
 
-| Step | Plumbing | Why |
+| Stage | Plumbing | Why |
 | --- | --- | --- |
-| 2a | Teams chat agent installed in the incident meeting chat or channel | Reads every message and replies without tenant-wide admin consent, where tenant policy allows the app and its resource-specific permissions. Messages carry the sender's authenticated identity for the roster check (CALL-6). |
-| 2b | Transcript feed: Work IQ real-time transcripts, or a self-hosted meeting bot if the preview or its lag is a blocker | The lag of 15 seconds to 1 minute suits logging decisions (CALL-3). Requests still go through chat. |
-| 3 | Phone bridge agent over SIP with Pipecat or LiveKit | Out of band (CALL-7). It speaks incident data only when every caller is verified against the roster. Otherwise it acknowledges aloud and answers a verified requester over an authenticated channel. A caller who is not verified gets no incident data. |
+| 2d | Teams chat agent installed in the incident meeting chat or channel | Reads every message and replies without tenant-wide admin consent, where tenant policy allows the app and its resource-specific permissions. Messages carry the sender's authenticated identity for the roster check (CALL-6). |
+| 2e | Transcript feed: Work IQ real-time transcripts, or a self-hosted meeting bot if the preview or its lag is a blocker | The lag of 15 seconds to 1 minute suits logging decisions (CALL-3). Requests still go through chat. |
+| Later | Phone bridge agent over SIP with Pipecat or LiveKit | Out of band (CALL-7). It speaks incident data only when every caller is verified against the roster. Otherwise it acknowledges aloud and answers a verified requester over an authenticated channel. A caller who is not verified gets no incident data. |
 
 The liaison treats speech and chat as untrusted input. It logs decisions and
 actions as proposed responder events and reads them back in chat for the
@@ -1036,8 +1070,17 @@ code compares the members of the chat with the roster, which needs permission
 to read the chat's members. A sender who is not on the roster gets no incident
 data in any channel. Where the sender is on the roster and another member is
 not, the answer goes to the sender in a private chat. The incident lead is told
-in both cases (CALL-6). None of this helps when an attacker reads through a
-rostered account or tenant-level access, which is the case CALL-7 covers.
+in both cases (CALL-6).
+
+The check covers who is in the chat when a reply is posted. A person added
+later can read earlier replies where the platform shows history to new
+members. Code watches membership changes, tells the incident lead when someone
+who is not on the roster joins, and holds further incident data until the lead
+resolves it. It cannot take back what was already posted, so the incident chat
+should be one whose membership only the response team can change.
+
+None of this helps when an attacker reads through a rostered account or
+tenant-level access, which is the case CALL-7 covers.
 
 ## The gateway and the record service enforce most of the controls
 
@@ -1046,9 +1089,9 @@ rostered account or tenant-level access, which is the case CALL-7 covers.
 | CTL-1 | The session holds the person's grants, so it is read-only only where they are. Toolkit sessions use a gateway deployment with endpoint scripts and file retrieval off, which is the default (decision 5). Other source servers get read-only credentials. Where an action tool is on, a model in a person's session can send the gateway's typed `approval` argument just as an unattended agent can. | The agent's group has no grant for endpoint scripts or file retrieval. Other source servers get read-only credentials. Later action proposals need an approval path the agent cannot answer itself. The gateway's typed `approval` argument is not one, because an unattended agent can send it (see [approval without elicitation](../SECURITY_MODEL.md#approval-without-elicitation)). Elicitation is one only where the agent host cannot answer it in code. |
 | CTL-2 | The session acts as the person. The gateway and the record service audit every call with principal and case id. Other tool calls are logged only where the client runs the audit hook. | The agent has its own service identity. The gateway and the record service audit every call with principal and case id. SDK tool hooks log every other tool call to the same collector. |
 | CTL-3 | The gateway labels returned rows `content_trust: "untrusted_data"`. The record service labels its reads the same way, caps and types every field and takes person-only acts over a separate path. Roles are split by subagent definitions that the client enforces, and one session can hold source tools and record writes. | The same labels and typed fields. Agents return schema-bound output, the roles are split by identity as above and the liaison reads the record through a disclosure view. |
-| CTL-4 | The gateway's session and case budget and reserve bound query spend, and approval cannot lift either. The cost guard's approval threshold is no limit where a model can type the approval itself, up to the daily approval cap. The case budget follows a case across sessions only with the gateway's case store on, and for each principal separately. The toolkit sets no cap on model spend or run time. | The gateway's case budget and reserve bound query spend, and approval cannot lift either. The cost guard's approval threshold is no limit on an unattended agent, which can type the approval itself up to the daily approval cap. The coordinator caps model spend and run time per lead and per case. |
+| CTL-4 | The gateway's session and case budget and reserve bound query spend, and approval cannot lift either. The cost guard's approval threshold is no limit where a model can type the approval itself, up to the daily approval cap. The case budget follows a case across sessions only with the gateway's case store on, and for each principal separately. The toolkit sets no cap on model spend or run time. | The gateway's session and case budget and reserve bound each identity's query spend, and approval cannot lift either. The case budget is tracked for each principal, so the coordinator bounds the case total from the query units in the audit events and stops assigning leads at the limit (decision 14). The cost guard's approval threshold is no limit on an unattended agent, which can type the approval itself up to the daily approval cap. The coordinator caps model spend and run time per lead and per case. |
 | CTL-5 | The record service hashes files and screenshots itself and stores source and collection time. An XSIAM result is a `query_id` matched to the gateway's audit events. Its rows are stored and hashed only where capture is on (decision 6). | A tool hook on the agent host captures every result, and the record stores each with hash, source and collection time |
-| CTL-6 | The record and its evidence sit in an approved store on a host you control. Raw evidence (query results, files, screenshots and transcripts) carries a retention period set by mode when the case opens. At expiry it is deleted or archived, a legal hold suspends that and each deletion is logged. Reports rendered through the record pass renderer redaction rules. The periods themselves are not set here (decisions 1 and 4). Session transcripts on the responder's workstation also hold incident data and sit outside these rules. | The same store, retention and redaction rules. Agent sessions run on the harness host, so their transcripts fall under the same rules. |
+| CTL-6 | The record and its evidence sit in an approved store on a host you control. Raw evidence (query results, files, screenshots and transcripts) and the record built from it (findings, registers, rendered views and reports) each carry a retention period set by mode when the case opens. At expiry they are deleted or archived, a legal hold suspends that and each deletion is logged. Reports rendered through the record pass renderer redaction rules. The periods themselves are not set here (decisions 1 and 4). Session transcripts on the responder's workstation also hold incident data and sit outside these rules. | The same store, retention and redaction rules. Agent sessions run on the harness host, so their transcripts fall under the same rules. |
 | CTL-7 | State lives in the record once it is written. The playbooks tell the session to write as it goes, and work not yet written is lost with the session. | State lives in the record. Each run stores evidence as it is collected. |
 | CTL-8 | Not addressed. The record service accepts API-key or signed-header identity, as the gateway does, so nothing in phase 1 ties it to Entra. | The agent host, the record store and one channel sit outside the corporate tenant. The gateway accepts API-key or signed-header identity when Entra is in doubt (decision 12). |
 | CTL-9 | Confidence and the coverage note are required fields | The same |
@@ -1135,12 +1178,12 @@ is the reviewed record.
 | Stage | Adds | Exit test |
 | --- | --- | --- |
 | 0 | No new code. The first playbooks (`record-basics`, `first-hour`, the identity and device playbooks, `situation-report` and `handover`), the three role definitions and the session profile for the first client, used with the gateway as it stands. Findings go to the gateway's own engagement log through `record_fact`, and a responder reads them back with `get_engagement_log`. A baseline for today's hand-driven setup on two or three past cases or exercises, each with its reviewed record: prompts per case and the share of the reviewed record found, scored by hand. | On an exercise, a hunt or a past case whose logs can still be queried, `first-hour` and one entity playbook each run from one prompt. The prompts and the share of the reviewed record found are recorded beside the baseline. |
-| 1a | Record service with an MCP interface: cases and roster, entities, events, evidence, findings, leads and decisions, evidence checks against the gateway's audit events, the label rules, `summary`, `list_items`, `neighbours` and `provenance`, renderers for the registers, the three timelines and the attack path, and the console. The playbooks now write to the record. | A past incident entered by hand renders its registers, three timelines and attack path, and answers neighbours and provenance queries. A write that cites a real `query_id` is matched within seconds of the query. One that cites a made-up id is never matched and cannot be accepted. A second session with no chat history continues from the record and writes the handover note. With the record service stopped, a session still completes `first-hour` against the gateway and writes its results once the service is back. |
+| 1a | Record service with an MCP interface: cases and roster, entities, events, evidence, findings, leads and decisions, evidence checks against the gateway's audit events, which first need the `query_dataset` query id added to the event, the label rules, `summary`, `list_items`, `neighbours` and `provenance`, renderers for the registers, the three timelines and the attack path, and the console. The playbooks now write to the record. | A past incident entered by hand renders its registers, three timelines and attack path, and answers neighbours and provenance queries. A write that cites a real `query_id` is matched within seconds of the query. One that cites a made-up id is never matched and cannot be accepted. A second session with no chat history continues from the record and writes the handover note. With the record service stopped, a session still completes `first-hour` against the gateway and writes its results once the service is back. |
 | 1b | Gap rules, `paths`, `reach` and `dependants`, the verdict rule, report templates and the report check, the Attack Flow export, the remaining playbooks, replay scoring in code, the capture, count and audit hooks, and the fallback path for a second client. | On replay a toolkit session rebuilds at least the baseline's share of the reviewed record in fewer prompts, to the targets in decision 9. The same case runs from a second client with tools and `get_playbook` alone. A replay case with instructions planted in log fields produces no person-only change and no write outside the schema. |
 | 1c | Use on exercises, hunts and incidents with the measures recorded, then a review of the phase 2 table | The agreed number of cases is recorded. Every phase 2 part is marked build, leave out or not enough evidence, with the numbers behind it. The scaffolding table has been tested once on replay. |
-| 2a | Hardening for unattended runs: role identities and scopes, the agent host with fixed outbound access, result capture, the person-only approval path | A phase 1 case opens and renders unchanged. An unattended run on replay cannot make a person-only change, reach a host off the list or call a tool outside its role. The planted-instruction case passes. |
-| 2b | Triggers and the coordinator | On a replayed incident the harness rebuilds an agreed share of the reviewed record within an agreed number of prompts, and beats the phase 1 toolkit by the agreed margin with no rise in wrong findings |
-| 2c | Whichever of these phase 1 marked build: verifier gate on every finding, acceptance by policy, sweeps on a timer, automatic leads from playbooks | Each part stays only if switching it off makes its measure worse on replay |
+| 2a | Hardening for unattended runs: role identities and scopes, the agent host with fixed outbound access, result capture, the person-only approval path, and the rule that every finding from an unattended run needs a verdict | A phase 1 case opens and renders unchanged. An unattended run on replay cannot make a person-only change, reach a host off the list or call a tool outside its role. The planted-instruction case passes. |
+| 2b | Triggers and the coordinator, with a verifier run on each finding | On a replayed incident the harness rebuilds an agreed share of the reviewed record within an agreed number of prompts, and beats the phase 1 toolkit by the agreed margin with no rise in wrong findings |
+| 2c | Whichever of these phase 1 marked build: verifier gate on person-driven findings outside the phase 1 policy, acceptance by policy, sweeps on a timer, automatic leads from playbooks | Each part stays only if switching it off makes its measure worse on replay |
 | 2d | Liaison in the incident chat with the roster check | Responders get answers from the record in chat during a tabletop |
 | 2e | Transcript feed, decision capture and read-back | The responder timeline from a tabletop call matches the scribe's notes |
 | Later | Scheduled hunts, detection drafts, exercise scoring, action proposals through a person-only approval path and the phone bridge | Set after phase 2 |
@@ -1200,12 +1243,13 @@ Before phase 1:
 3. Where the code lives. The gateway carries the upstream Palo Alto Networks
    licence, so the record service, the playbooks and the harness fit better in
    a separate repository as clients of the gateway.
-4. How long raw evidence is kept for incidents, hunts and exercises, and who
-   may place a legal hold.
+4. How long raw evidence and the record built from it are kept for incidents,
+   hunts and exercises, and who may place a legal hold.
 5. Which gateway deployment and grants toolkit sessions use. This design
    assumes one with endpoint scripts and file retrieval off.
 6. How the gateway's audit events reach the record service, and whether query
-   results are captured in phase 1. Capture puts result rows in the record
+   results are captured in phase 1. The audit event also needs the `query_id`
+   of a successful `query_dataset`, which it does not carry today. Capture puts result rows in the record
    store. It needs a client with hooks, or the record service reading the
    gateway's replay cache, which is off by default and has no interface for
    other services.
@@ -1229,3 +1273,6 @@ Before the phase 2 parts they gate:
 13. Whether to add an environment graph of possible paths as a read-only
     source, which tool builds it and where it is kept. It maps attack paths
     through the estate, so it needs the same protection as the record.
+14. Whether the gateway tracks one case budget across principals. It tracks
+    the case budget for each principal today, so each role identity on a case
+    gets the full limit.
