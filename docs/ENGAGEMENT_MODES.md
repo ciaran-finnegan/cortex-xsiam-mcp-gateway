@@ -152,14 +152,18 @@ when a case is set. Each entry holds:
 | `window` | The XSIAM timeframe sent with the query |
 | `rows`, `number_of_results` | Rows returned and XSIAM's reported total |
 | `query_cost_units` | Sum of XSIAM `query_cost`; tenant keys are discarded |
-| `remaining_quota`, `remaining_quota_delta` | XSIAM `remaining_quota` and the drop since this session's previous query |
-| `units` | `query_cost_units` when present, else `remaining_quota_delta` |
+| `remaining_quota`, `remaining_quota_delta` | XSIAM `remaining_quota` and the drop since this session's previous query (kept for reference; not what `units` uses) |
+| `units`, `units_source`, `units_estimated` | `query_cost_units` when present, else the cost guard's measured quota delta (`quota.actual_units`), else the estimate, flagged |
 | `duration_ms`, `status`, `error_type` | Executor timing and outcome |
 | `query_sha256` | Hash of the XQL; query text is never stored |
 
-The quota delta is approximate: other consumers of the tenant quota, and
-concurrent queries in the same session, fall into it. Prefer `query_cost` when
-XSIAM returns it.
+The quota delta is approximate: other consumers of the tenant quota fall into
+it. The cost guard measures it from this process's last reading, or from a
+later one that another gateway process left on the same case, so that
+processes sharing a case do not each book the other's spend
+([Measured cost](CONFIGURATION.md#measured-cost)). The case file keeps that
+reading under `quota_readings`: the lowest `remaining_quota` of the UTC day for
+each tenant. Prefer `query_cost` when XSIAM returns it.
 
 Recording is telemetry only. It never blocks, retries, or alters a query, and a
 recording failure is logged and ignored.
@@ -183,15 +187,19 @@ gateway processes sharing the store serialise case updates with a lock file
 (`<case>.lock`) so no spend is lost.
 
 Every query that reached XSIAM records spend: `query_cost` when XSIAM reports
-it, else the measured drop in remaining quota, else (first query of a process,
-a timeout or a failure with no reply) the estimate's high, flagged
+it, else the measured drop in remaining quota, else (no earlier reading to
+measure from, a timeout or a failure with no reply) the estimate's high, flagged
 `units_estimated`. If the session record or the case file cannot be read
 (corrupt, oversized, a symbolic link, owned by another principal, or the state
 store is down), queries are refused with rule `budget_unknown` until the
 record is repaired; the budget is never silently switched off. A `budget`
-refusal carries `budget_units`, `spent_units`, `inflight_units` and
-`budget_basis` (`budget_unknown` carries `budget_units` and `budget_basis`), and
-both are audited like the other cost guard rules.
+refusal says which ledger the budget was counted on ("recorded on this case
+across sessions", with the case id, or "recorded on this session") and gives
+the recorded units and the units held by queries still running separately. It
+carries `budget_units`, `recorded_units`, `inflight_units`, `spent_units` (their
+sum), `session_spent_units`, `case_spent_units` and `budget_basis`
+(`budget_unknown` carries `budget_units` and `budget_basis`), and both are
+audited like the other cost guard rules.
 
 A new `case_id` starts with no case spend. The session's own spend still
 counts across case switches within the session, so switching case ids does not
