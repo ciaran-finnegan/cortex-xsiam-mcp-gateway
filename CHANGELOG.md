@@ -4,6 +4,17 @@ This project follows a lightweight changelog format until stable releases begin.
 
 ## Unreleased
 
+- The intent pilot can call Anthropic Claude on Amazon Bedrock:
+  `INTENT_PROVIDER_KIND=bedrock` uses the Converse API in `INTENT_BEDROCK_REGION`
+  (default `ap-southeast-2`) with credentials from the default chain, optionally
+  through `INTENT_BEDROCK_ROLE_ARN`, assumed on the first call and refreshed before
+  it expires. No static key is configured. Only Anthropic Claude model and
+  inference profile ids are accepted (for example `au.anthropic.claude-opus-5-5`);
+  `max_tokens` (default 4096) and sampling come from `INTENT_PROVIDER_EXTRA_BODY`.
+  Errors are reported by AWS error code, and audit events carry the Bedrock host,
+  model and prompt hash as before. `chat_completions` stays the default, so
+  existing settings are unchanged. Adds the `boto3` dependency. `docs/LEARNING.md`
+  describes a nightly ECS scheduled task.
 - `query_dataset` aggregates that group by a field which may hold an array
   (`alerts.host_name` and `alerts.user_name`, plus fields discovery recorded as
   arrays), or count, count_distinct, min or max it, now add
