@@ -85,6 +85,8 @@ erDiagram
   ENTITY ||--o{ LABEL_CHANGE : "status history"
   ENTITY ||--o{ RELATIONSHIP : "source or target"
   EVENT }o--o{ ENTITY : "actor or target"
+  EVENT ||--o{ EVENT_LINK : "cause or effect"
+  FINDING |o--o{ EVENT_LINK : "accepted as"
   DECISION }o--o{ ENTITY : concerns
 
   INCIDENT {
@@ -135,6 +137,10 @@ erDiagram
     string source "finding, call or person"
     string state "proposed or confirmed"
   }
+  EVENT_LINK {
+    string type "led to"
+    string basis "observed or inferred"
+  }
   LABEL_CHANGE {
     string from_status
     string to_status
@@ -157,8 +163,11 @@ erDiagram
   straight from the call: it cites the transcript or chat line as evidence,
   starts as proposed and is confirmed by the incident lead at read-back
   (CALL-3). Decisions are captured the same way and record their source.
-- A person can write an event, relationship or label change directly with a
-  reason, so the link to a finding is optional (REC-10).
+- A `led to` link joins an attacker event to the next step it made possible.
+  It is an inference, so it is filed as a finding and checked like any other.
+  The record service refuses a link that runs backwards in time.
+- A person can write an event, relationship, link or label change directly
+  with a reason, so the link to a finding is optional (REC-10).
 - Credentials and data stores are entity types, so the credentials and data
   registers (REC-3, REC-4) are filtered views with extra fields for rotation
   state, volume and classification.
@@ -167,14 +176,66 @@ erDiagram
   `record_fact` already refuses a fact whose query the engagement did not run,
   and the record service applies the same rule to every finding.
 - `mode` keeps exercises apart from incidents (EX-1).
-- Exports are a STIX 2.1 bundle and an Attack Flow file.
+- Exports are a STIX 2.1 bundle and an Attack Flow file. The Attack Flow file
+  is built from the `led to` links.
+
+## The record is a graph, read through typed tools
+
+The schema above is a graph stored in tables. Four graphs overlap in it, and
+an edge holds only for its time window.
+
+| Graph | Nodes and edges | Answers |
+| --- | --- | --- |
+| Entity | Entities joined by relationships | Where the attacker has been and what each identity or credential touched |
+| Provenance | Evidence, findings and verdicts, and the events, relationships, links and labels accepted from them | Why the record says something, and what falls if a piece of evidence is withdrawn |
+| Cause | Attacker events joined by `led to` links | The attack path in order |
+| Work | Leads, and the findings and new leads they produce | What has been asked, by whom and what is still open |
+
+Agents read these through typed tools on the record service and get no query
+language. The gateway takes the same line for XSIAM: agents send typed plans
+and raw XQL is limited to privileged groups. Each tool caps hops and result
+size, so an attacker who floods the record with entities cannot flood an
+agent's context. Each call is audited against the case, and returned fields
+are marked as untrusted data, because entity names and summaries began as log
+content (CTL-2, CTL-3). A role's read scope applies to these tools as it does
+to any other read, and a liaison session gets them over its disclosure view
+only.
+
+| Tool | Returns | Used for | Stories |
+| --- | --- | --- | --- |
+| `neighbours(entity, hops, window)` | Entities, relationships and events within a set number of hops in a time window | The brief for an investigator, which holds the part of the record around its lead in place of the whole record | INV-3, CTL-7, CALL-2 |
+| `paths(from, to, window)` | Paths between two entities in which each hop starts no earlier than the one before | Lateral movement questions and the attack path view | INV-5, REC-7 |
+| `reach(entity, after)` | Everything touched from an entity or credential after a given time | The blast radius of an exposed credential or data store | REC-3, REC-4 |
+| `provenance(item)` | The findings, verdicts and evidence under an event, relationship, link or label | The basis of an answer | INV-1, REC-8 |
+| `dependants(item)` | Every finding, event, relationship, link and label that rests on a piece of evidence or a finding | Re-testing after a retraction or a new indicator | AUT-6 |
+| `gaps()` | Hits against the [sweep rules](#a-finding-is-checked-before-people-see-it) | Leads for what was missed | AUT-5 |
+
+Relationships and `led to` links enter the graph only from an accepted finding
+or a person. No model builds the graph from free text. Vector search is not
+the retrieval path, because incident questions name an exact entity and time.
+
+The record stays in one relational store. Its nodes are entities, events,
+findings and evidence items, with no node per log row, so one incident is
+expected to stay in the thousands of nodes (assumption). At that size
+recursive queries or an in-memory graph per case answer these tools without a
+graph database. Tables give constraints, append-only history and corrections
+that persist (REC-10). A second store would have to be secured and kept in
+step with the first.
+
+A graph engine is worth its cost in two cases, and neither is in phase 1. One
+is linking entities and technique chains across incidents, hunts and
+exercises. The other is an environment graph of possible paths: who can reach
+what in Entra, Active Directory and AWS, which BloodHound and Cartography
+build. Set against the path the attacker took, it shows the likely next steps
+(INV-5). It is also a map of attack paths through the estate, so it needs the
+same protection as the record (decision 8).
 
 ## Five roles, each with the least it needs
 
 | Role | Starts when | Reads | May write | Tools |
 | --- | --- | --- | --- | --- |
 | Coordinator | A trigger fires, a finding lands or a timer ticks | Record summary | Leads and their priority | Record only |
-| Investigator | A lead is assigned | One lead and the slice of the record it concerns | Proposed findings, evidence, new entities, the labels `suspected` and `needs investigation` | Gateway, other read-only source servers, file reader, record |
+| Investigator | A lead is assigned | One lead and the part of the record around its entities, from `neighbours` | Proposed findings, evidence, new entities, the labels `suspected` and `needs investigation` | Gateway, other read-only source servers, file reader, record |
 | Verifier | A finding is proposed | The claim and its cited evidence, without the investigator's reasoning | Verdicts | Same read-only sources, record |
 | Liaison | A call or channel opens | Transcript, chat, the record's disclosure view | Leads, proposed responder events and decisions, chat replies | Record, chat post |
 | Reporter | A report is requested or scheduled | Record | Narrative text in report slots | Record only |
@@ -244,7 +305,18 @@ timer and opens a lead for each hit (AUT-5, AUT-6):
 - an expected log source that no query has touched, from the gateway's
   `dataset_health(check_expected=true)`;
 - an accepted finding that predates the newest indicator and has not been
-  re-tested.
+  re-tested;
+- a `compromised` entity with no accepted inbound relationship or event that
+  shows how the attacker reached it;
+- an attacker event that no earlier event leads to, other than initial access;
+- a `compromised` credential with no lead that covers its use after the time
+  of exposure;
+- two entities that share an identifier, such as an address, host name or
+  account id, and are neither merged nor linked.
+
+When a finding is retracted or a piece of evidence is withdrawn, the record
+service walks the provenance links and marks every event, relationship, link
+and label that rests on it for re-test (AUT-6).
 
 A lead closes as answered or dead end only with a coverage note: the datasets,
 windows and entities searched (HUNT-2, CTL-9, INV-6).
@@ -266,7 +338,7 @@ replayed incidents (EX-3).
 | "Start on this case" | A trigger starts the first-hour plan: scope, log health, entity resolution, first timeline | AUT-1 |
 | "What about this host or account" | Each new entity opens the standard leads for its type from an entity playbook | AUT-2, AUT-3 |
 | "Check again" | The verifier before reporting and the sweeps on a timer | AUT-4, AUT-5 |
-| "There is a new indicator, redo it" | A record change re-opens the findings that depend on it | AUT-6 |
+| "There is a new indicator, redo it" | A record change re-opens the findings that depend on it, found by walking the provenance links | AUT-6 |
 | "Run these in parallel" | The coordinator runs one investigator per lead | INV-3 |
 | "Update the timeline and the diagram" | Renderers run on every record change | REC-6, REC-7 |
 | "Write the situation report" | The reporter fills the template from the record | REP-1 |
@@ -360,10 +432,10 @@ flowchart LR
 | --- | --- | --- |
 | Entity, credential and data registers | Entities and label history | REC-1 to REC-4 |
 | Attacker, responder and combined timelines | Events by track | REC-5, REC-6 |
-| Attack path, lateral movement and entity relationship diagrams | Relationships and events | REC-7 |
+| Attack path, lateral movement and entity relationship diagrams | Relationships, events and `led to` links | REC-7 |
 | Decision and action log | Decisions | REC-9 |
 | Situation report, handover note, review in three versions | Templates filled from the record, with reporter narrative in marked slots | REP-1 to REP-4 |
-| ATT&CK layer and Attack Flow file | Event techniques | INV-5 |
+| ATT&CK layer and Attack Flow file | Event techniques and `led to` links | INV-5 |
 | Exercise scorecard | Red team log matched to events, with time to detect | EX-2 |
 
 The reporter writes prose only. A check rejects a narrative statement that
@@ -386,11 +458,11 @@ evidence, or names an entity, time or technique the record does not hold
 | CTL-9 | Confidence and the coverage note are required fields | New |
 
 One published test of planted log text reports 96% success against undefended
-summarisation and 38% with constrained output. Filters lower the rate. The permission split limits what a successful
-injection can do. Through an investigator it can write a wrong finding, which
-the verifier and a person still review. Through the liaison it can post a wrong
-answer or one that shares too much, bounded by the disclosure view and the
-roster check.
+summarisation and 38% with constrained output. Filters lower the rate. The
+permission split limits what a successful injection can do. Through an
+investigator it can write a wrong finding, which the verifier and a person
+still review. Through the liaison it can post a wrong answer or one that
+shares too much, bounded by the disclosure view and the roster check.
 
 ## Reuse and build
 
@@ -402,6 +474,8 @@ roster check.
 | Record model | DFIR-IRIS (assets, IOCs, linked timeline) and the STIX incident extension (Event and Task) | Build a small service, borrow the model, export STIX |
 | Draft findings that need approval, with hashed evidence | Valhuntir | Copy the pattern |
 | Attack path format | Attack Flow and Mermaid | Reuse the formats, build the renderers |
+| Graph reads over the record | Recursive queries in the record store, or an in-memory graph per case | Build as typed tools, with no graph database in phase 1 |
+| Environment graph of possible paths | BloodHound Community Edition or Cartography | Decide after phase 2 (decision 8) |
 | Entity playbooks | Past incidents, with community skills and Vigil workflows as source material | Write |
 | Other sources | CloudTrail, Okta, MISP and VirusTotal MCP servers | Add one at a time, only for state XSIAM does not hold |
 | Chat on the incident channel | Teams SDK agent | Reuse |
@@ -412,7 +486,7 @@ roster check.
 
 | Phase | Adds | Exit test |
 | --- | --- | --- |
-| 1a | Record service with an MCP interface, renderers, and a replay set from two or three past incidents or exercises | A past incident entered by hand renders its registers, three timelines and attack path |
+| 1a | Record service with an MCP interface and typed graph reads, renderers, and a replay set from two or three past incidents or exercises | A past incident entered by hand renders its registers, three timelines and attack path, and answers path, reach and provenance queries |
 | 1b | Coordinator, investigators, verifier, entity playbooks, first-hour plan and sweeps | On a replayed incident the agent rebuilds an agreed share of the reviewed record within an agreed number of prompts |
 | 2a | Liaison in the incident chat with the roster check | Responders get answers from the record in chat during a tabletop |
 | 2b | Transcript feed, decision capture and read-back | The responder timeline from a tabletop call matches the scribe's notes |
@@ -440,3 +514,6 @@ to the record through MCP from the first day.
    repository as clients of the gateway.
 7. How long raw evidence is kept for incidents, hunts and exercises, and who
    may place a legal hold.
+8. Whether to add an environment graph of possible paths as a read-only
+   source, which tool builds it and where it is kept. It maps attack paths
+   through the estate, so it needs the same protection as the record.

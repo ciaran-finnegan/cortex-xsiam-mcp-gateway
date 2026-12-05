@@ -148,6 +148,17 @@ and another audit trail to collect.
 | TheHive | Archived on 26 October 2026. Version 5 is commercial. | | No longer open source |
 | Catalyst | Archived on 18 July 2026 | | |
 
+## Environment graph tools map possible paths, and none holds an incident
+
+These tools graph what an identity or asset could reach. The incident record
+graphs what the attacker did. The design keeps the two apart and treats an
+environment graph as an optional read-only source.
+
+| Tool | Does | State |
+| --- | --- | --- |
+| [BloodHound Community Edition](https://specterops.io/bloodhound-community-edition/) (not opened) | Attack paths through Active Directory and Entra ID. OpenGraph, added in v8.0 in July 2025, extends the graph to other systems such as GitHub, Snowflake and Microsoft SQL Server. | Open source from SpecterOps. Licence and database were not checked. |
+| [Cartography](https://github.com/cartography-cncf/cartography) (not opened) | Loads infrastructure assets and their relationships into a Neo4j graph from AWS, GCP, Azure, Kubernetes, GitHub, Okta, Entra ID, CrowdStrike and other platforms | CNCF sandbox project since 23 August 2024. Licence was not checked. |
+
 ## Standards cover export, and the STIX incident extension has both timelines
 
 | Standard | Use here | State |
