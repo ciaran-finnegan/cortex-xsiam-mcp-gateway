@@ -4,6 +4,14 @@ This project follows a lightweight changelog format until stable releases begin.
 
 ## Unreleased
 
+- Added documentation only: [Deployment Examples](docs/DEPLOYMENT_EXAMPLES.md)
+  with untested Docker Compose, Kubernetes and AWS ECS on Fargate examples under
+  `docs/examples/deploy/`, an [Upgrading](docs/UPGRADING.md) guide with the
+  behaviour changes since `v0.2.0-alpha.1`,
+  [Reference Architectures](docs/REFERENCE_ARCHITECTURES.md) for direct Entra,
+  an AI gateway and static API keys, and a
+  [Security Review Checklist](docs/SECURITY_REVIEW_CHECKLIST.md). No code or
+  workflow changed.
 - `query_dataset` aggregates that group by a field which may hold an array
   (`alerts.host_name` and `alerts.user_name`, plus fields discovery recorded as
   arrays), or count, count_distinct, min or max it, now add

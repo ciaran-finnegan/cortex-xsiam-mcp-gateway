@@ -76,7 +76,9 @@
       process; the others call `get_datasets` on every request.
 - [ ] Add streaming XQL result retrieval.
 - [ ] Add policy tests for common enterprise roles.
-- [ ] Add deployment examples for container platforms.
+- [x] Add deployment examples for container platforms: Docker Compose,
+      Kubernetes and AWS ECS on Fargate, untested examples to adapt
+      ([Deployment Examples](DEPLOYMENT_EXAMPLES.md)).
 - [ ] Add XSIAM parser/dashboard content for MCP audit events.
 - [ ] Add distributed query rate limiting and gateway replay/cursor state for
       horizontally scaled deployments.
@@ -85,7 +87,9 @@
 
 - [ ] Publish signed releases.
 - [x] Add semantic versioning guidance.
-- [ ] Add upgrade/migration documentation.
-- [ ] Add reference architectures for direct Entra deployments and optional
-      Portkey/LiteLLM gateway deployments.
-- [ ] Add security review checklist.
+- [x] Add upgrade/migration documentation ([Upgrading](UPGRADING.md)).
+- [x] Add reference architectures for direct Entra deployments and optional
+      Portkey/LiteLLM gateway deployments, and a static API key test group
+      ([Reference Architectures](REFERENCE_ARCHITECTURES.md)).
+- [x] Add security review checklist
+      ([Security Review Checklist](SECURITY_REVIEW_CHECKLIST.md)).
