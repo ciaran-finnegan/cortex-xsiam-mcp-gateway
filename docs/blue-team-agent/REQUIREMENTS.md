@@ -88,7 +88,7 @@ chat and on the call. Phase 3 adds scheduled hunting and proposals for action.
 | CALL-3 | Incident lead | Decisions, actions and owners captured from the call into the responder timeline and read back for confirmation | The responder timeline is kept without a scribe | 2 |
 | CALL-4 | Incident lead | A short situation update at an agreed interval and on any material change | Late joiners catch up without stopping the call | 2 |
 | CALL-5 | Incident lead | The agent to stay silent unless addressed, except for agreed classes of urgent finding | It adds no noise | 2 |
-| CALL-6 | Incident lead | The agent to answer only verified responders on the incident roster, only where everyone who can see or hear the reply is on it, and to stop and tell the incident lead when someone who is not on it joins | An attacker who joins the call learns nothing from it | 2 |
+| CALL-6 | Incident lead | The agent to answer only verified responders on the incident roster, only where everyone who can see or hear the reply is on it, including people who join later, and to stop and tell the incident lead when someone who is not on it joins | An attacker who joins the call learns nothing from it | 2 |
 | CALL-7 | Incident lead | The agent reachable over an out-of-band channel when the collaboration tenant may be compromised | The response does not depend on a platform the attacker may be reading | 2 |
 
 ### Reports

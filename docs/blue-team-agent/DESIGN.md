@@ -1076,8 +1076,12 @@ The check covers who is in the chat when a reply is posted. A person added
 later can read earlier replies where the platform shows history to new
 members. Code watches membership changes, tells the incident lead when someone
 who is not on the roster joins, and holds further incident data until the lead
-resolves it. It cannot take back what was already posted, so the incident chat
-should be one whose membership only the response team can change.
+resolves it. That detects the problem and does not prevent it, because it
+cannot take back what was already posted. So stage 2d needs one preventive
+control, chosen and tested first (decision 11): admission to the incident chat
+goes through the roster, or the platform is set so that later joiners see no
+history. Until one is in place the liaison answers a rostered sender privately
+and posts no incident data in a shared chat.
 
 None of this helps when an attacker reads through a rostered account or
 tenant-level access, which is the case CALL-7 covers.
@@ -1184,7 +1188,7 @@ is the reviewed record.
 | 2a | Hardening for unattended runs: role identities and scopes, the agent host with fixed outbound access, result capture, the person-only approval path, and the rule that every finding from an unattended run needs a verdict | A phase 1 case opens and renders unchanged. An unattended run on replay cannot make a person-only change, reach a host off the list or call a tool outside its role. The planted-instruction case passes. |
 | 2b | Triggers and the coordinator, with a verifier run on each finding | On a replayed incident the harness rebuilds an agreed share of the reviewed record within an agreed number of prompts, and beats the phase 1 toolkit by the agreed margin with no rise in wrong findings |
 | 2c | Whichever of these phase 1 marked build: verifier gate on person-driven findings outside the phase 1 policy, acceptance by policy, sweeps on a timer, automatic leads from playbooks | Each part stays only if switching it off makes its measure worse on replay |
-| 2d | Liaison in the incident chat with the roster check | Responders get answers from the record in chat during a tabletop |
+| 2d | Liaison in the incident chat with the roster check and a preventive control on chat history | Responders get answers from the record in chat during a tabletop |
 | 2e | Transcript feed, decision capture and read-back | The responder timeline from a tabletop call matches the scribe's notes |
 | Later | Scheduled hunts, detection drafts, exercise scoring, action proposals through a person-only approval path and the phone bridge | Set after phase 2 |
 
@@ -1268,7 +1272,8 @@ Before the phase 2 parts they gate:
     one the agent cannot answer: elicitation that fails closed without a
     person's response on a host where no code can answer it, or a separate
     approval broker.
-11. Which platform the calls run on and which channel is the fallback.
+11. Which platform the calls run on, which channel is the fallback, and which
+    control keeps chat history from people who join later.
 12. Whether the agent's identity must work when Entra is the victim.
 13. Whether to add an environment graph of possible paths as a read-only
     source, which tool builds it and where it is kept. It maps attack paths
