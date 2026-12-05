@@ -335,6 +335,9 @@ class Settings(BaseSettings):
 
     # --- Response Action Settings (usecase.response_actions) ---
     # Each feature is off by default; when off its tools are not registered, not listed and refused.
+    # profile_name of the XSIAM_CREDENTIAL_PROFILES entry every response action uses. Required when any
+    # response action feature is on; the read-only default key is never used for these tools.
+    response_action_credential_profile: str = Field("", validation_alias="RESPONSE_ACTION_CREDENTIAL_PROFILE")
     # Endpoint names on this list are refused by isolate_endpoint, quarantine_file and restore_file.
     response_action_denied_endpoint_names: str = Field(
         "[]", validation_alias="RESPONSE_ACTION_DENIED_ENDPOINT_NAMES"

@@ -184,7 +184,22 @@ def settings(monkeypatch):
     config = get_config()
     monkeypatch.setattr(config, "identity_auth_mode", "none")
     monkeypatch.setattr(config, "engagement_mode_policy", "")
-    monkeypatch.setattr(config, "xsiam_credential_broker_enabled", False)
+    monkeypatch.setattr(config, "xsiam_credential_broker_enabled", True)
+    monkeypatch.setattr(
+        config,
+        "xsiam_credential_profiles",
+        json.dumps(
+            {
+                "Security": {"api_key_env": "RO_KEY", "api_key_id_env": "RO_KEY_ID", "profile_name": "read-only"},
+                "Responders": {"api_key_env": "RA_KEY", "api_key_id_env": "RA_KEY_ID", "profile_name": "responder"},
+            }
+        ),
+    )
+    monkeypatch.setenv("RO_KEY", "synthetic-read-only-key")
+    monkeypatch.setenv("RO_KEY_ID", "11")
+    monkeypatch.setenv("RA_KEY", API_KEY)
+    monkeypatch.setenv("RA_KEY_ID", "12")
+    monkeypatch.setattr(config, "response_action_credential_profile", "responder")
     monkeypatch.setattr(
         config, "tool_access_policy", json.dumps({"Security": ["*"], "Tier1": ["get_cases"], "Everyone": ["*"]})
     )
@@ -210,9 +225,14 @@ def fetcher(monkeypatch, log):
     fake = ActionFetcher(log)
 
     async def fake_get_fetcher(ctx):
+        raise AssertionError("response actions must use the named credential profile")
+
+    async def fake_profile_fetcher(ctx, profile_name):
+        assert profile_name == "responder"
         return fake
 
     monkeypatch.setattr(script_run, "get_fetcher", fake_get_fetcher)
+    monkeypatch.setattr(response_actions, "get_fetcher_for_profile", fake_profile_fetcher)
     return fake
 
 
@@ -361,6 +381,54 @@ def test_audit_settings_do_not_matter_when_every_feature_is_off(monkeypatch):
         monkeypatch.setattr(get_config(), f"{feature}_enabled", False)
 
     response_actions.validate_response_action_settings()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("setting", "value", "match"),
+    [
+        ("response_action_credential_profile", "", "RESPONSE_ACTION_CREDENTIAL_PROFILE"),
+        ("response_action_credential_profile", "no-such-profile", "No XSIAM credential profile is named"),
+        ("xsiam_credential_broker_enabled", False, "broker is disabled"),
+    ],
+)
+async def test_actions_need_a_named_write_profile(monkeypatch, fetcher, setting, value, match):
+    monkeypatch.setattr(get_config(), setting, value)
+
+    with pytest.raises(response_actions.ResponseActionSettingsError, match=match):
+        response_actions.validate_response_action_settings()
+    result = await tools.scan_endpoint(_ctx(), endpoint_ids=[ENDPOINT], reason=REASON)
+    assert result["rule"] == "credential_unavailable"
+    assert fetcher.requests == []
+
+
+@pytest.mark.asyncio
+async def test_an_incomplete_write_profile_is_refused(monkeypatch, fetcher):
+    monkeypatch.delenv("RA_KEY_ID")
+
+    with pytest.raises(response_actions.ResponseActionSettingsError, match="not fully configured"):
+        response_actions.validate_response_action_settings()
+    assert (await _isolate())["rule"] == "credential_unavailable"
+
+
+@pytest.mark.asyncio
+async def test_profile_fetcher_uses_the_named_profile_not_the_callers_groups(monkeypatch):
+    from usecase import fetcher as fetcher_module
+
+    monkeypatch.setattr(get_config(), "papi_url_env_key", "https://api-acme.xdr.example.test")
+    state = {}
+
+    async def set_state(key, value, serializable=True):
+        state[key] = value
+
+    ctx = _ctx(groups=("Security",))
+    ctx.set_state = set_state
+
+    built = await fetcher_module.get_fetcher_for_profile(ctx, "responder")
+
+    # The caller's own group maps to the read-only profile; the write profile is used regardless.
+    assert built.api_key == API_KEY and built.api_key_id == "12"
+    assert state["xsiam_credential_profile"] == {"profile_name": "responder", "matched_group": "Responders"}
 
 # --- Groups, tool policy and engagement mode ---
 

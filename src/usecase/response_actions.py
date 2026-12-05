@@ -34,6 +34,7 @@ https://cortex-docs.paloaltonetworks.com/xsiam-api/cases-apis/cases and
 https://cortex-docs.paloaltonetworks.com/xsiam-api/issues-apis/issues.
 """
 
+import asyncio
 import fnmatch
 import hashlib
 import json
@@ -53,7 +54,9 @@ from usecase.audit import (
     emit_audit_event,
     stable_hash,
 )
+from usecase.credential_broker import CredentialBrokerError, select_named_profile
 from usecase.engagement import SCRIPT_RUN_MODES, hidden_tools_for_mode, owner_key
+from usecase.fetcher import get_fetcher_for_profile
 from usecase.identity import resolve_mcp_context
 from usecase.tool_policy import (
     ACTION_STATUS_TOOL,
@@ -118,6 +121,7 @@ RESPONSE_ACTION_RULES: frozenset[str] = frozenset(
         "approval_declined",
         "approval_cancelled",
         "audit_required",
+        "credential_unavailable",
         "path_denied",
         "alert_lookup_failed",
         "alert_unknown",
@@ -310,11 +314,32 @@ def audit_refusal() -> str | None:
     return None
 
 
+def credential_refusal() -> str | None:
+    """Why the write credential profile cannot be used, or None. Never falls back to the default key."""
+    name = get_config().response_action_credential_profile.strip()
+    if not name:
+        return (
+            "response actions need RESPONSE_ACTION_CREDENTIAL_PROFILE, the name of a write-capable profile in "
+            "XSIAM_CREDENTIAL_PROFILES"
+        )
+    try:
+        select_named_profile(name)
+    except (CredentialBrokerError, ValueError) as e:
+        return f"RESPONSE_ACTION_CREDENTIAL_PROFILE cannot be used: {e}"
+    return None
+
+
+async def _fetcher(ctx: Any) -> Any:
+    """A fetcher on the response action credential profile, under this feature's deadline."""
+    name = get_config().response_action_credential_profile.strip()
+    return await asyncio.wait_for(get_fetcher_for_profile(ctx, name), timeout=script_run._api_timeout())
+
+
 def validate_response_action_settings() -> None:
     """Fail fast at startup on unsafe audit settings or an invalid deny list or allowlist of a feature that is on."""
     config = get_config()
     if any_feature_enabled():
-        problem = audit_refusal()
+        problem = audit_refusal() or credential_refusal()
         if problem is not None:
             raise ResponseActionSettingsError(problem)
     if config.endpoint_isolation_enabled or config.file_quarantine_enabled or config.file_restore_enabled:
@@ -458,6 +483,9 @@ async def _check_access(attempt: _Attempt) -> None:
     audit_problem = audit_refusal()
     if audit_problem is not None:
         await attempt.refuse("audit_required", audit_problem)
+    credential_problem = credential_refusal()
+    if credential_problem is not None:
+        await attempt.refuse("credential_unavailable", credential_problem)
     if principal.mode not in SCRIPT_RUN_MODES or tool in hidden_tools_for_mode(principal.mode):
         await attempt.refuse(
             "mode",
@@ -645,7 +673,7 @@ def _display_endpoint(endpoint: dict[str, Any], *, full: bool = False) -> str:
 
 async def _resolve_endpoints(attempt: _Attempt, ids: list[str]) -> tuple[Any, list[dict[str, Any]]]:
     try:
-        fetcher = await script_run._bounded_fetcher(attempt.ctx)
+        fetcher = await _fetcher(attempt.ctx)
         found = await _fetch_endpoint_details(fetcher, ids)
     except Exception as e:
         attempt.details["error_type"] = type(e).__name__
@@ -890,7 +918,7 @@ async def _hash_context(attempt: _Attempt, case: str | None, values: list[str]) 
     if case is None:
         return None, found
     try:
-        fetcher = await script_run._bounded_fetcher(attempt.ctx)
+        fetcher = await _fetcher(attempt.ctx)
         reply = script_run._reply(
             await script_run._xsiam(
                 fetcher, CASE_LOOKUP_PATH, {"request_data": {"incident_id": case, "alerts_limit": 1}}
@@ -1136,7 +1164,7 @@ async def update_case(
     stated, approval_text = await _common_inputs(attempt, reason, approval, "this case must change")
     await _daily_precheck(attempt, "case_update")
     try:
-        fetcher = await script_run._bounded_fetcher(attempt.ctx)
+        fetcher = await _fetcher(attempt.ctx)
         reply = script_run._reply(
             await script_run._xsiam(
                 fetcher, CASE_LOOKUP_PATH, {"request_data": {"incident_id": case, "alerts_limit": 1}}
@@ -1299,7 +1327,7 @@ async def _resolve_alerts(attempt: _Attempt, ids: list[str]) -> tuple[Any, list[
         }
     }
     try:
-        fetcher = await script_run._bounded_fetcher(attempt.ctx)
+        fetcher = await _fetcher(attempt.ctx)
         reply = script_run._reply(await script_run._xsiam(fetcher, ISSUE_SEARCH_PATH, payload))
     except Exception as e:
         attempt.details["error_type"] = type(e).__name__
@@ -1355,7 +1383,7 @@ async def _execute(
         _release(*day_key)
         raise
     if fetcher is None:
-        fetcher = await script_run._bounded_fetcher(attempt.ctx)
+        fetcher = await _fetcher(attempt.ctx)
     if per_alert is not None:
         return await _submit_alerts(attempt, request, fetcher, per_alert)
 
@@ -1581,7 +1609,7 @@ async def action_status(ctx: Any, *, action_id: Any) -> dict[str, Any]:
         )
     attempt.details.update({"action_tool": record.tool, "endpoint_ids": record.endpoint_ids})
     try:
-        fetcher = await script_run._bounded_fetcher(attempt.ctx)
+        fetcher = await _fetcher(attempt.ctx)
         reply = script_run._reply(
             await script_run._xsiam(fetcher, ACTION_STATUS_PATH, {"request_data": {"group_action_id": action}})
         )
