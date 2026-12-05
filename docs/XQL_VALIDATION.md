@@ -124,8 +124,9 @@ identifier check, so the generated XQL stays injection-safe.
 
 The caller's query never runs unless `probe` is true.
 
-- Dataset existence uses the `get_datasets` API, which spends no query quota, cached
-  for an hour per tenant and credential profile.
+- Dataset existence uses the `get_datasets` API, which spends no query quota, through
+  the shared tenant dataset list cache (`DATASET_LIST_CACHE_TTL_SECONDS`, default five
+  minutes, keyed by credential profile and key fingerprint).
 - Field discovery runs `dataset = <name> | limit 25` over the last day and, only when
   that day returns no rows, once more over the last seven days, at most once per
   tenant, credential profile and dataset per hour. Failures and empty samples are

@@ -71,9 +71,10 @@
 - [ ] Add field-level output redaction.
 - [x] Add curated dataset catalogue configuration for production tenants: a
       built-in catalogue plus an operator overlay, validated at startup.
-- [ ] Cache the tenant dataset list for `list_log_datasets`, `find_datasets`,
-      and the investigation helpers. Only `validate_xql` caches it today, per
-      process; the others call `get_datasets` on every request.
+- [x] Cache the tenant dataset list for `list_log_datasets`, `find_datasets`,
+      `validate_xql` and the investigation helpers: one short-lived cache per
+      process, keyed by credential profile and key fingerprint
+      (`DATASET_LIST_CACHE_TTL_SECONDS`).
 - [ ] Add streaming XQL result retrieval.
 - [ ] Add policy tests for common enterprise roles.
 - [ ] Add deployment examples for container platforms.
