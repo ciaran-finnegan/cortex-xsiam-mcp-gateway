@@ -4,6 +4,33 @@ This project follows a lightweight changelog format until stable releases begin.
 
 ## Unreleased
 
+- Five cost guard fixes found in a full day of use through several stdio gateways on one case:
+  - A query's `actual_units`, when taken from the drop in the tenant's
+    remaining quota, is now measured from this process's last reading or, when
+    lower, from the lowest reading any gateway process left on the same case
+    that day (`quota_readings` in the case file). Gateway processes sharing a
+    case no longer each book the other's spend: the case had recorded 22.8
+    units against about 10 really used. `quota.actual_units_baseline`
+    (`process` or `case`) and `quota.actual_units_overlap` say how the figure
+    was derived, and both reach the audit summary. A reply the guard could not
+    measure is recorded at its estimate, not from the session's older reading.
+    Overlapping replies handled out of order in one process no longer move the
+    quota reading back up, which charged the next query for the same units.
+  - Raw-record fields are recognised by name on every dataset (`raw_log`,
+    `_raw_log`, `_raw_json` and similar, not only `_raw_log`), and on a medium
+    or heavy dataset the raw-text penalty grows with the window. A 30-day regex
+    on `raw_log` in `cloud_audit_logs` is now heavy (2 to 9 units, approval
+    needed) instead of medium (up to 2.5); it measured 7.1.
+  - `auth_logs` is heavy, like `xdr_data`: pinned in the default
+    `COST_GUARD_DATASET_TIERS` and `very_high` in the catalogue. An
+    operator-set tier map is not changed by the new default.
+  - A `budget` refusal says which ledger the budget is counted on ("recorded
+    on this case across sessions" or "recorded on this session") and gives
+    recorded and in-flight units separately (`recorded_units`,
+    `inflight_units`). Rule values are unchanged.
+  - `dataset_health(check_expected=true)` returns `status: "not_configured"`
+    with how to configure the list when the mode has no expected sources,
+    instead of an empty report.
 - `query_dataset` aggregates that group by a field which may hold an array
   (`alerts.host_name` and `alerts.user_name`, plus fields discovery recorded as
   arrays), or count, count_distinct, min or max it, now add

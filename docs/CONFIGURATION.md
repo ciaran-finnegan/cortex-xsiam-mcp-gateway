@@ -61,7 +61,7 @@ this repository.
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `DATASET_CATALOGUE_OVERLAY_PATH` | empty | Path to an operator-authored overlay JSON file. Overlay entries win over built-in entries. An unreadable, oversized, or invalid overlay stops the server at startup. |
-| `DATASET_HEALTH_EXPECTED_SOURCES` | `{}` | JSON object from engagement mode to expected log sources (dataset names or `domain:<catalogue domain>`), checked by `dataset_health(check_expected=true)`. Not writable through any tool. A malformed value is refused at call time. See [Investigation Helpers](INVESTIGATION_HELPERS.md). |
+| `DATASET_HEALTH_EXPECTED_SOURCES` | `{}` | JSON object from engagement mode to expected log sources (dataset names or `domain:<catalogue domain>`), checked by `dataset_health(check_expected=true)`. Not writable through any tool. A malformed value is refused at call time. A mode with no list returns `status: "not_configured"`, not an empty healthy report. See [Investigation Helpers](INVESTIGATION_HELPERS.md). |
 
 See [Dataset Catalogue](DATASET_CATALOGUE.md) for the file format and security
 properties.
@@ -272,7 +272,7 @@ from a score:
 | Heavy dataset with a positive `=`, or an `in` list of at most two values, on a field in `COST_GUARD_PARTITION_FIELDS` | up to 2 window points removed |
 | Heavy dataset with neither filter, over more than a day | +1 |
 | `contains`, `~=`, `regextract`, `regexcapture` on that same un-narrowed scan | +1 |
-| `_raw_log` or `to_json_string(` | +2 |
+| A raw-record field (`_raw_log`, `raw_log`, `_raw_json`, `raw_json`, and `_raw_` / `raw_` followed by `xml`, `data`, `event`, `message`, `msg`, `text` or `payload`) or `to_json_string(` | +2, and on a medium or heavy dataset +1 more for each window point after the first |
 | `join`, `union`, `dedup` / `search` / `call` | +1 each / +2 / +3 |
 
 Scores up to 2 are light, up to 4 medium, up to 6 heavy, and above that
@@ -281,6 +281,17 @@ early-exit sample: it scores its tier and window points minus two and takes no
 selectivity, text-scan, or stage penalties, so a bounded sample of a heavy
 dataset over a day or less is light and the same sample over 90 days is heavy.
 Field discovery and `validate_xql` field checks are such samples.
+
+A raw-record field holds each event's whole text, so reading one, in a filter,
+a regex or the output, scans every byte in the window and no index helps. It is
+recognised by name on any dataset; the name must stand alone, so
+`raw_log_count` is some other field. On a light dataset the penalty is flat. On
+a medium or heavy one it grows with the window, counted after any host or
+partition narrowing: +2 up to 7 days, +3 up to 30 days, +4 up to 90 days and +5
+beyond. A 30-day regex on `raw_log` in `cloud_audit_logs` (medium) therefore
+scores 6, heavy at 2 to 9 units, and needs approval in every mode; it measured
+7.1 units when the earlier flat rule, which also knew only `_raw_log`, had
+rated it medium at up to 2.5.
 Comments and string literals are removed before parsing, so neither can hide or
 fake a stage. A host or partition filter counts only in a filter stage without
 `or`, never under `not`, and only when it compares the field with literals: a
@@ -300,6 +311,13 @@ The dataset tier is the first of: an exact dataset name in
 is installed (`very_high` is heavy, `high` medium, `medium` and `low` light); a
 glob in `COST_GUARD_DATASET_TIERS`; `COST_GUARD_DEFAULT_TIER`. Pin a dataset by
 exact name when its recorded `actual_units` disagree with its catalogue volume.
+`auth_logs` is built from endpoint telemetry and carries its volumes, so it is
+heavy like `xdr_data`, the `xdr_*` datasets and the `*_story` datasets: the
+default tier map pins it and the catalogue lists it as `very_high`, which keeps
+it heavy under an operator's own tier map that does not name it. It used to
+take medium from a catalogue volume of `high`, which rated a 7-day aggregate
+with a `contains` filter and no host filter light (up to 0.5 units); the same
+query is now extreme, and without the `contains` it is heavy.
 
 The points and the default bands were fitted to 880 queries with recorded
 compute units, taken from eight days of one tenant's `xql_query_center_history`.
@@ -343,7 +361,8 @@ the estimate's high bound. With no tenant pack
 gateway warns at start-up and `set_engagement` says so once per session
 (`cost_estimates_notice`). `actual_units_approximate` is true in a result's
 `quota` block when `actual_units` comes from the drop in remaining quota, which
-other gateway processes on the same tenant also move. An entry built only from the
+other gateway processes on the same tenant also move
+(see [Measured cost](#measured-cost)). An entry built only from the
 [history backfill](LEARNING.md#history-backfill) can raise the estimate but not
 lower it. The class, and so the long-running-slot rule, stays the seed class. The estimate's `factors` then carry
 `units_source: "learned"`, the entry id, `learned_scope` (`query_shape` or
@@ -392,7 +411,8 @@ and clients with elicitation never rely on it unless the prompt is cancelled.
 
 A refusal returns `success: false`, `error: "cost_guard"`, a `message` beginning
 "Query not allowed by the cost guard", the `rule` (`approval_required`,
-`approval_declined`, `approval_cap`, `reserve`, or `long_running_slots`), the
+`approval_declined`, `approval_cap`, `reserve`, `long_running_slots`, `budget`
+or `budget_unknown`), the
 `estimate`, `remaining_units`, `reserve_units`, `approval_threshold_units`,
 `mode`, and deterministic `alternatives`, each with its own estimate: the last
 7 days and 24 hours of the window, a host filter when the engagement lists
@@ -404,10 +424,110 @@ check, and dataset policy do not apply. This repository does not define the
 console's own authorization, audit, or cost controls; confirm them separately
 before relying on that alternative.
 
+The mode's `session_budget_units` is enforced with rule `budget`
+([Engagement Modes](ENGAGEMENT_MODES.md#cost-guard-hooks)). Despite the name,
+the budget is not always per MCP session: it is checked against the larger of
+the session's recorded spend and, with `ENGAGEMENT_STORE_DIR` set, the spend
+recorded on the case by every session and gateway process the same principal
+worked it from. Case files are per principal, so two analysts who use one case
+id each have their own case spend and their own budget; nothing here is a
+limit across analysts. The refusal says which ledger applied and gives the
+recorded units and the units held by queries still running separately:
+
+```text
+Query not allowed by the cost guard (budget): the incident_response mode's
+session budget is 25 units; it is counted per case, not per MCP session: 22.8
+units are recorded on this case across sessions (case HUNT-1) and 0.5 more are
+held by queries still running; even the low estimate of 2 units would exceed
+it. ...
+```
+
+The held units are the estimates of this principal's queries still running in
+this gateway process. Queries running in another gateway process are not seen
+until their spend is recorded on the case.
+
+Without a case, or when this session alone has spent more than the case shows,
+the same message reads "22.8 units are recorded on this session". The payload
+carries `budget_units`, `recorded_units`, `inflight_units` (the held estimates),
+`spent_units` (their sum), `session_spent_units`, `case_spent_units` and
+`budget_basis` (`case` or `session`). A new MCP session on the same case
+therefore starts with the case's spend, not with zero; a new `case_id` starts
+from the session's own spend.
+
+### Measured cost
+
+`actual_units` is XSIAM's `query_cost` when the reply carries one. Most tenants
+report only `remaining_quota`, a tenant-wide figure, so the guard then takes
+the drop since an earlier reading (`actual_units_source:
+"remaining_quota_delta"`, `actual_units_approximate: true`). Which earlier
+reading it uses decides whether a unit is counted once:
+
+1. **This process's last reading.** Every reply moves it, except the late
+   overlapping reply described below, so two queries that overlap in one
+   process are each measured from the reading before their own reply and share
+   the drop between them. Their sum is what the tenant spent;
+   the split between them is not exact, and `actual_units_overlap: true` marks
+   both. If the process handles two overlapping replies in the opposite order
+   to the one XSIAM produced them in, the newer reply's drop already holds the
+   older query's units: the older reply is recorded at 0 and does not move the
+   reading back up. Before this, it did move the reading up, and the next query
+   was charged for the same units again.
+2. **The lowest reading on the case today, when that is lower.** With
+   `ENGAGEMENT_STORE_DIR` set, every recorded query also leaves the tenant's
+   `remaining_quota` on the case file (`quota_readings`, the lowest of the UTC
+   day per tenant). A process's own reading goes stale while other gateway
+   processes on the case spend; measured from it, their spend would be booked
+   a second time. `actual_units_baseline` is `case` when this reading was used
+   and `process` otherwise. A process with no reading of its own, such as a
+   new stdio gateway on a tenant whose `get_quota` reply has no
+   `remaining_quota`, uses the case's reading only while it is at most
+   `COST_GUARD_QUOTA_STALE_SECONDS` old. A reply priced by its own
+   `query_cost` leaves no reading on the case, because it booked only its own
+   cost and not the rest of the drop. A peer that measures by quota delta at
+   the same moment then books the whole drop, its own units and that reply's,
+   so the case records too much, never too little. A higher reading replaces
+   the stored one once that is more than 60 seconds old, which covers the daily
+   reset and a quota top-up, and a reply logged before 00:00 UTC is never
+   written as the new day's reading.
+
+When neither reading is at or above the reply's figure the query has no
+measured cost and is recorded at its estimate's high bound, flagged
+`units_estimated`; the session's own older reading is not used in its place.
+The one exception is the late overlapping reply in rule 1, which is recorded
+at 0 because a newer reply already carried its units.
+
+Before this rule two stdio gateways alternating 1-unit queries on one case
+each recorded 2 units per query after their first, because each measured from
+its own last reply. Over one day of use a case recorded 22.8 units while the
+tenant had spent about 10, and the 25-unit budget refused further queries.
+
+What the rule cannot see: spend by other API clients (playbooks, SOC tooling),
+and by gateway processes working a different case or none, between the two
+readings still lands in the figure. Lower `COST_GUARD_QUOTA_STALE_SECONDS` to
+shorten that interval where `get_quota` reports the remaining quota, or give
+the processes one case. Two more limits, both of which record too much rather
+than too little:
+
+- The case reading is read when a reply is measured and written a few
+  milliseconds later with the query's log entry. Two processes that measure
+  inside that gap both start from the same reading, and the units between
+  their replies are recorded twice.
+- A reply from one process that is handled after a newer reply from another
+  process has been recorded finds the case reading below its own figure,
+  ignores it, and measures from its own process's last reading.
+
+The reserve does not use recorded spend at all. It is checked against this
+process's latest reading of XSIAM's remaining quota, less its own debits and
+in-flight estimates. That reading can be up to
+`COST_GUARD_QUOTA_STALE_SECONDS` old, so the reserve can lag spend by other
+processes and API clients by that long.
+
 Every result carries `quota`: `estimate_units`, `estimate_class`,
 `estimate_band`, `actual_units` (from `query_cost`, else the drop in
-`remaining_quota`), `actual_units_source`, `debited_units` (the estimate held
-against a timed-out query), `session_spent_units`, `cached`, `approved`,
+`remaining_quota`), `actual_units_source`, `actual_units_approximate`,
+`actual_units_baseline` and `actual_units_overlap` (both `null` unless the
+figure is a quota delta; see [Measured cost](#measured-cost)), `debited_units`
+(the estimate held against a timed-out query), `session_spent_units`, `cached`, `approved`,
 `approval_method`, and this gateway process's view of the quota position:
 `remaining_units` today (the last XSIAM reading less this process's own debits),
 `remaining_source` (`get_quota` or `query_result`), `remaining_age_seconds` (age
@@ -432,7 +552,7 @@ block, and `get_engagement` reads `get_quota` when the figure is stale.
 | --- | --- | --- |
 | `COST_GUARD_ENABLED` | `true` | Apply the cache and the refusal rules. The timeframe requirement and timeout ceiling apply either way. |
 | `COST_GUARD_UNIT_BANDS` | `{"light":[0.001,0.5],"medium":[0.05,2.5],"heavy":[2,9],"extreme":[5,32]}` | Unit band per class. Decisions use the high bound. |
-| `COST_GUARD_DATASET_TIERS` | `{"xdr_data":"heavy","xdr_*":"heavy","*_story":"heavy","amazon_aws_raw":"heavy","msft_azure_raw":"heavy","google_gcp_*":"heavy","panw_ngfw_traffic_raw":"medium","panw_ngfw_url_raw":"medium","msft_azure_flowlogs_raw":"medium","xql_query_center_history":"light"}` | Dataset name or `*` glob to `light`, `medium`, or `heavy`. Exact names win over globs. |
+| `COST_GUARD_DATASET_TIERS` | `{"xdr_data":"heavy","xdr_*":"heavy","*_story":"heavy","auth_logs":"heavy","amazon_aws_raw":"heavy","msft_azure_raw":"heavy","google_gcp_*":"heavy","panw_ngfw_traffic_raw":"medium","panw_ngfw_url_raw":"medium","msft_azure_flowlogs_raw":"medium","xql_query_center_history":"light"}` | Dataset name or `*` glob to `light`, `medium`, or `heavy`. Exact names win over globs. |
 | `COST_GUARD_DEFAULT_TIER` | `medium` | Tier for datasets the catalogue and tier map do not list. |
 | `COST_GUARD_SELECTIVE_FIELDS` | `agent_hostname,agent_id,endpoint_id,endpoint_name,host_name,hostname` | Fields whose positive equality scopes a heavy dataset to hosts. |
 | `COST_GUARD_PARTITION_FIELDS` | `event_type` | Fields whose positive equality, or `in` list of at most two values, narrows a heavy dataset to a slice of its rows. Empty disables the credit. |
@@ -458,7 +578,9 @@ every credential profile shares them. Cache entries, approval totals, quota
 readings, reservations, and slot timings live in the gateway process. Each
 replica keeps its own, so N replicas allow up to N times the approval cap and
 can each admit queries against the same reserve; size the cap and reserve with
-the replica count in mind.
+the replica count in mind. The one figure processes share is the quota reading
+kept on a case file, which is used only to measure a query's cost, never for
+the reserve.
 
 ## Endpoint script execution
 

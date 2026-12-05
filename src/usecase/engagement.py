@@ -61,6 +61,10 @@ MAX_CASE_QUERIES = 1000
 MAX_CASE_FACTS = 500
 MAX_CASE_FILE_BYTES = 2 * 1024 * 1024
 MAX_LOG_QUERIES_RETURNED = 100
+MAX_QUOTA_KEY_CHARS = 64
+# A higher quota reading this soon after a lower one is a reply handled out of order. Later than
+# this, the quota itself rose (the daily reset caught around midnight UTC, or a top-up).
+QUOTA_READING_REORDER_SECONDS = 60
 
 _STATE_KEY_PREFIX = "cortex_engagement"
 _CASE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
@@ -464,9 +468,91 @@ def _case_spend_units(case: dict[str, Any]) -> float:
     return _running_spend(case, "Case file")["units"]
 
 
-def _record_case_query(case: dict[str, Any], entry: dict[str, Any]) -> None:
+def _record_case_query(case: dict[str, Any], entry: dict[str, Any], quota_key: str | None = None) -> None:
     _add_spend(case, entry, "Case file")
     _append_capped(case, "queries", entry, MAX_CASE_QUERIES)
+    if entry.get("units_source") != "query_cost":
+        # A reply priced by its own query_cost booked that cost only. Units XSIAM had already
+        # charged to other running queries sit below its reading too, and a process measuring
+        # from that reading would never record them.
+        _note_quota_reading(case, entry.get("remaining_quota"), quota_key, observed_at=entry.get("recorded_at"))
+
+
+def _note_quota_reading(case: dict[str, Any], remaining: Any, quota_key: str | None, observed_at: Any = None) -> None:
+    """Keep the lowest remaining-quota reading of the UTC day, per tenant, on the case.
+
+    Every gateway process working the case measures its next query from this reading when it is
+    lower than its own, so spend by one process is not booked again by another. The quota only
+    falls within a day, so the lowest reading is the latest and a reply recorded out of order
+    cannot raise it. A higher reading does replace a stored one older than
+    QUOTA_READING_REORDER_SECONDS: by then the quota itself has risen, and the stale figure,
+    below every new reply, would leave the case without a usable reading.
+
+    ``observed_at`` is when the reply was logged. A reply observed on an earlier UTC day than
+    the one it is written on is not recorded: stamped with the write-time date, yesterday's
+    nearly spent quota would pass for today's.
+    """
+    reading = _finite_units(remaining)
+    if reading is None or not isinstance(quota_key, str) or not 0 < len(quota_key) <= MAX_QUOTA_KEY_CHARS:
+        return
+    today = _utc_day_iso()
+    observed = _aware_utc(observed_at) or datetime.now(UTC)
+    if observed.date().isoformat() != today:
+        return
+    stored = case.get("quota_readings")
+    readings = {
+        key: value
+        for key, value in (stored.items() if isinstance(stored, dict) else ())
+        if isinstance(value, dict) and value.get("utc_day") == today and _finite_units(value.get("remaining")) is not None
+    }
+    current = readings.get(quota_key)
+    if current is None or reading <= current["remaining"] or _reading_age_seconds(current) > QUOTA_READING_REORDER_SECONDS:
+        readings[quota_key] = {"remaining": reading, "utc_day": today, "recorded_at": observed.isoformat()}
+    case["quota_readings"] = readings
+
+
+def _aware_utc(value: Any) -> datetime | None:
+    """Parse an ISO timestamp that carries a zone, in UTC; None for anything else."""
+    try:
+        parsed = datetime.fromisoformat(str(value))
+    except (TypeError, ValueError):
+        return None
+    return parsed.astimezone(UTC) if parsed.tzinfo is not None else None
+
+
+def case_quota_reading(case: dict[str, Any] | None, quota_key: str) -> dict[str, float] | None:
+    """Today's lowest reading of a tenant's remaining quota on a case, with its age in seconds, or None."""
+    readings = (case or {}).get("quota_readings")
+    reading = readings.get(quota_key) if isinstance(readings, dict) else None
+    if not isinstance(reading, dict) or reading.get("utc_day") != _utc_day_iso():
+        return None
+    remaining = _finite_units(reading.get("remaining"))
+    age = _reading_age_seconds(reading)
+    if remaining is None or not math.isfinite(age):
+        return None
+    return {"remaining": remaining, "age_seconds": age}
+
+
+def _reading_age_seconds(reading: dict[str, Any]) -> float:
+    """Seconds since a stored quota reading was recorded; infinite when its timestamp is unreadable."""
+    try:
+        recorded_at = datetime.fromisoformat(str(reading.get("recorded_at")))
+        return max((datetime.now(UTC) - recorded_at).total_seconds(), 0.0)
+    except (TypeError, ValueError):
+        return math.inf
+
+
+async def get_case_quota_reading(ctx: Any, principal: MCPContext, quota_key: str) -> dict[str, float] | None:
+    """Hook for the cost guard: the case's reading of a tenant's remaining quota, or None without one.
+
+    Reads the case the current tool call records its queries on, and only the caller's own case
+    file. Raises EngagementStoreError when that file is unreadable.
+    """
+    store = get_engagement_store()
+    scope = _active_scope.get()
+    if store is None or scope is None or not scope.case_id:
+        return None
+    return case_quota_reading(store.read(principal, scope.case_id), quota_key)
 
 
 async def get_case_spend(ctx: Any, principal: MCPContext) -> dict[str, Any] | None:
@@ -533,14 +619,20 @@ async def record_query_telemetry(
     duration_ms: float,
     error: Exception | None = None,
     estimated_units: float | None = None,
+    quota_key: str | None = None,
 ) -> None:
     """Append one executed XQL query to the session and case logs. Never raises.
 
     The units recorded against the session and case budgets are, in order: XSIAM's
     ``query_cost``; the cost guard's measured remaining-quota delta (``quota.actual_units``,
-    which spans sessions in this process); this session's own remaining-quota delta; the units
-    the guard debited for a timed-out query; and finally ``estimated_units`` (the estimate's
-    high). The last two set ``units_estimated``. A query that ran never records zero by default.
+    measured from this process's last reading or a later one on the case); the units the guard
+    debited for a timed-out query; and finally ``estimated_units`` (the estimate's high). The
+    last two set ``units_estimated``. This session's own remaining-quota delta is used only for
+    a reply the guard never saw: when the guard reports no figure, an older session reading must
+    not stand in for it. A query that ran never records zero by default.
+
+    ``quota_key`` names the tenant whose ``remaining_quota`` the reply carries; with it, the
+    reading is kept on the case for the other gateway processes working that case.
     """
     if ctx is None or not hasattr(ctx, "set_state"):
         return
@@ -565,7 +657,7 @@ async def record_query_telemetry(
             await _save_session_record(ctx, owner, record)
         store = get_engagement_store()
         if store is not None and scope.case_id:
-            store.update(principal, scope.case_id, lambda case: _record_case_query(case, entry))
+            store.update(principal, scope.case_id, lambda case: _record_case_query(case, entry, quota_key))
     except EngagementError:
         # No MCP session to record into, for example a direct call outside a request.
         return
@@ -584,7 +676,9 @@ def _settle_units(entry: dict[str, Any], response: dict[str, Any], estimated_uni
     if measured is not None:
         entry["units"], entry["units_source"] = measured, quota.get("actual_units_source") or "remaining_quota_delta"
         return
-    if entry.get("remaining_quota_delta") is not None:
+    if entry.get("remaining_quota_delta") is not None and "actual_units" not in quota:
+        # Only for a reply the cost guard never measured. The guard reads fresher figures than this
+        # session's last reading; the drop since that reading can hold every other query on the tenant.
         entry["units"], entry["units_source"] = entry["remaining_quota_delta"], "remaining_quota_delta"
         return
     estimate = _finite_units(quota.get("debited_units"))
@@ -1062,3 +1156,7 @@ def _append_capped(case: dict[str, Any], key: str, item: dict[str, Any], limit: 
 
 def _now_iso() -> str:
     return datetime.now(UTC).isoformat()
+
+
+def _utc_day_iso() -> str:
+    return datetime.now(UTC).date().isoformat()
