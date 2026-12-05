@@ -19,7 +19,9 @@ store, elicitation and display rules:
 
 Isolation additionally shows each endpoint's name, platform, last-seen time, users and
 isolation state before approval, refuses an endpoint already in (or moving to) the requested
-state, and refuses names on the operator's ``ENDPOINT_ISOLATION_DENIED_ENDPOINT_NAMES`` list.
+state. Isolation, quarantine and restore refuse endpoint names on the operator's
+``RESPONSE_ACTION_DENIED_ENDPOINT_NAMES`` list, and quarantine refuses paths on the file
+retrieval deny list.
 
 Actions that return an XSIAM action id are remembered in this process for
 ``get_endpoint_action_status``, which reports status only to the principal that started the
@@ -115,6 +117,7 @@ RESPONSE_ACTION_RULES: frozenset[str] = frozenset(
         "approval_declined",
         "approval_cancelled",
         "audit_required",
+        "path_denied",
         "not_owner",
     }
 )
@@ -209,15 +212,15 @@ class ResponseActionSettingsError(ValueError):
 
 
 def denied_endpoint_patterns() -> tuple[str, ...]:
-    """ENDPOINT_ISOLATION_DENIED_ENDPOINT_NAMES: a JSON list of glob patterns, matched case-insensitively."""
-    raw = get_config().endpoint_isolation_denied_endpoint_names.strip() or "[]"
+    """RESPONSE_ACTION_DENIED_ENDPOINT_NAMES: a JSON list of glob patterns, matched case-insensitively."""
+    raw = get_config().response_action_denied_endpoint_names.strip() or "[]"
     try:
         parsed = json.loads(raw)
     except json.JSONDecodeError as e:
-        raise ResponseActionSettingsError(f"Invalid ENDPOINT_ISOLATION_DENIED_ENDPOINT_NAMES JSON: {e}") from e
+        raise ResponseActionSettingsError(f"Invalid RESPONSE_ACTION_DENIED_ENDPOINT_NAMES JSON: {e}") from e
     if not isinstance(parsed, list) or not all(isinstance(item, str) and item.strip() for item in parsed):
         raise ResponseActionSettingsError(
-            "ENDPOINT_ISOLATION_DENIED_ENDPOINT_NAMES must be a JSON list of non-empty glob patterns"
+            "RESPONSE_ACTION_DENIED_ENDPOINT_NAMES must be a JSON list of non-empty glob patterns"
         )
     return tuple(item.strip().lower() for item in parsed)
 
@@ -311,8 +314,13 @@ def validate_response_action_settings() -> None:
         problem = audit_refusal()
         if problem is not None:
             raise ResponseActionSettingsError(problem)
-    if config.endpoint_isolation_enabled:
+    if config.endpoint_isolation_enabled or config.file_quarantine_enabled or config.file_restore_enabled:
         denied_endpoint_patterns()
+    if config.file_quarantine_enabled:
+        try:
+            triage.denied_path_patterns()
+        except triage.FileRetrievalSettingsError as e:
+            raise ResponseActionSettingsError(str(e)) from e
     if config.case_update_enabled:
         case_allowed_fields()
         case_allowed_statuses()
@@ -525,7 +533,7 @@ async def _one_endpoint_id(attempt: _Attempt, endpoint_id: Any) -> str:
     return endpoint_id
 
 
-async def _hashes(attempt: _Attempt, values: Any, limit: int | None) -> list[str]:
+async def _hashes(attempt: _Attempt, values: Any, limit: int | None, setting: str = "") -> list[str]:
     single = isinstance(values, str)
     items = [values] if single else values
     if not isinstance(items, list) or not items:
@@ -541,7 +549,7 @@ async def _hashes(attempt: _Attempt, values: Any, limit: int | None) -> list[str
             unique.append(value)
     if limit is not None and len(unique) > limit:
         attempt.details["hash_count"] = len(unique)
-        await attempt.refuse("hash_cap", f"a call may name at most {limit} hashes (HASH_EXCEPTIONS_MAX_HASHES)")
+        await attempt.refuse("hash_cap", f"a call may name at most {limit} hashes ({setting})")
     attempt.details.update({"hashes": unique, "hash_count": len(unique)})
     return unique
 
@@ -652,6 +660,33 @@ def _shown_endpoints(endpoints: list[dict[str, Any]], *, full: bool = False) -> 
     return [{**endpoint, "display": _display_endpoint(endpoint, full=full)} for endpoint in endpoints]
 
 
+async def _denied_names(attempt: _Attempt) -> tuple[str, ...]:
+    try:
+        return denied_endpoint_patterns()
+    except ResponseActionSettingsError:
+        await attempt.refuse(
+            "settings_invalid", "RESPONSE_ACTION_DENIED_ENDPOINT_NAMES is invalid, so this action is refused"
+        )
+
+
+async def _refuse_denied(
+    attempt: _Attempt, endpoints: list[dict[str, Any]], denied: tuple[str, ...], *, full: bool = False
+) -> None:
+    """Refuse when an endpoint's name matches the deny list, or it has no name while the list is set."""
+    if not denied:
+        return
+    for endpoint in endpoints:
+        name = (endpoint.get("endpoint_name") or "").lower()
+        if not name or any(fnmatch.fnmatchcase(name, pattern) for pattern in denied):
+            # The audit event carries the rule and ids; the matching name is returned to the caller only.
+            await attempt.refuse(
+                "endpoint_denied",
+                "this endpoint is on the operator's deny list (RESPONSE_ACTION_DENIED_ENDPOINT_NAMES)"
+                + ("" if name else ", or XSIAM reported no name to check against it"),
+                endpoint=_shown_endpoints([endpoint], full=full)[0],
+            )
+
+
 # --- Isolation ---
 
 
@@ -667,32 +702,17 @@ async def _isolation(ctx: Any, tool: str, *, endpoint_ids: Any, reason: Any, app
     attempt = _Attempt(ctx, resolve_mcp_context(ctx), tool)
     await _check_access(attempt)
     isolating = tool == ISOLATE_TOOL
-    limit = int(get_config().endpoint_isolation_max_endpoints)
-    ids = await _endpoint_ids(attempt, endpoint_ids, limit, "ENDPOINT_ISOLATION_MAX_ENDPOINTS")
+    feature = "endpoint_isolation" if isolating else "endpoint_release"
+    limit = int(getattr(get_config(), f"{feature}_max_endpoints"))
+    ids = await _endpoint_ids(attempt, endpoint_ids, limit, f"{feature.upper()}_MAX_ENDPOINTS")
     stated, approval_text = await _common_inputs(
         attempt, reason, approval, f"{'isolating' if isolating else 'releasing'} these endpoints is needed"
     )
-    denied: tuple[str, ...] = ()
-    if isolating:
-        try:
-            denied = denied_endpoint_patterns()
-        except ResponseActionSettingsError:
-            await attempt.refuse(
-                "settings_invalid", "ENDPOINT_ISOLATION_DENIED_ENDPOINT_NAMES is invalid, so no endpoint can be isolated"
-            )
-    await _daily_precheck(attempt, "endpoint_isolation")
+    # Release is never blocked by the deny list, so a denied endpoint can always be brought back.
+    denied = await _denied_names(attempt) if isolating else ()
+    await _daily_precheck(attempt, feature)
     fetcher, endpoints = await _resolve_endpoints(attempt, ids)
-
-    for endpoint in endpoints:
-        name = (endpoint.get("endpoint_name") or "").lower()
-        if denied and (not name or any(fnmatch.fnmatchcase(name, pattern) for pattern in denied)):
-            # The audit event carries the rule and ids; the matching name is returned to the caller only.
-            await attempt.refuse(
-                "endpoint_denied",
-                "this endpoint is on the operator's isolation deny list (ENDPOINT_ISOLATION_DENIED_ENDPOINT_NAMES)"
-                + ("" if name else ", or XSIAM reported no name to check against it"),
-                endpoint=_shown_endpoints([endpoint], full=True)[0],
-            )
+    await _refuse_denied(attempt, endpoints, denied, full=True)
     for endpoint in endpoints:
         state = isolation_state(endpoint.get("is_isolated"))
         target = "isolated" if isolating else "unisolated"
@@ -718,7 +738,7 @@ async def _isolation(ctx: Any, tool: str, *, endpoint_ids: Any, reason: Any, app
     else:
         payload = {"request_data": {"filters": [{"field": "endpoint_id_list", "operator": "in", "value": ids}]}}
     request = _Request(
-        feature="endpoint_isolation",
+        feature=feature,
         label="isolation" if isolating else "release from isolation",
         path=ISOLATE_PATH if isolating else UNISOLATE_PATH,
         payload=payload,
@@ -748,14 +768,26 @@ async def quarantine(
     limit = int(get_config().file_quarantine_max_endpoints)
     ids = await _endpoint_ids(attempt, endpoint_ids, limit, "FILE_QUARANTINE_MAX_ENDPOINTS")
     try:
-        (path,) = triage.validate_paths([file_path], limit=1, denied=())
-    except (ValueError, OverflowError, PermissionError) as e:
+        denied_paths = triage.denied_path_patterns()
+    except triage.FileRetrievalSettingsError:
+        await attempt.refuse("settings_invalid", "FILE_RETRIEVAL_DENIED_PATHS is invalid, so no file can be quarantined")
+    try:
+        (path,) = triage.validate_paths([file_path], limit=1, denied=denied_paths)
+    except PermissionError:
+        # Credential stores, hives and other paths on the file retrieval deny list: quarantining them could
+        # break the endpoint. The path is not audited.
+        await attempt.refuse(
+            "path_denied", "the file path matches the deny list (built-in or FILE_RETRIEVAL_DENIED_PATHS)"
+        )
+    except (ValueError, OverflowError) as e:
         await attempt.refuse("invalid_request", f"file_path: {e}")
     attempt.details["file_path"] = path
     (sha256,) = await _hashes(attempt, file_hash, None)
     stated, approval_text = await _common_inputs(attempt, reason, approval, "this file must be quarantined")
+    denied = await _denied_names(attempt)
     await _daily_precheck(attempt, "file_quarantine")
     fetcher, endpoints = await _resolve_endpoints(attempt, ids)
+    await _refuse_denied(attempt, endpoints, denied)
     for endpoint in endpoints:
         platform = triage._PLATFORMS.get(endpoint.get("os_type") or "")
         if platform is None:
@@ -806,10 +838,12 @@ async def restore(ctx: Any, *, endpoint_id: Any, file_hash: Any, reason: Any, ap
     endpoint = await _one_endpoint_id(attempt, endpoint_id)
     (sha256,) = await _hashes(attempt, file_hash, None)
     stated, approval_text = await _common_inputs(attempt, reason, approval, "this file must be restored")
-    await _daily_precheck(attempt, "file_quarantine")
+    denied = await _denied_names(attempt)
+    await _daily_precheck(attempt, "file_restore")
     fetcher, endpoints = await _resolve_endpoints(attempt, [endpoint])
+    await _refuse_denied(attempt, endpoints, denied)
     request = _Request(
-        feature="file_quarantine",
+        feature="file_restore",
         label="restore",
         path=RESTORE_PATH,
         payload={"request_data": {"file_hash": sha256, "endpoint_id": endpoint}},
@@ -842,18 +876,19 @@ async def _hash_exception(ctx: Any, tool: str, *, hashes: Any, reason: Any, appr
     attempt = _Attempt(ctx, resolve_mcp_context(ctx), tool)
     await _check_access(attempt)
     blocking = tool == BLOCK_TOOL
-    values = await _hashes(attempt, hashes, int(get_config().hash_exceptions_max_hashes))
+    feature = "hash_blocklist" if blocking else "hash_allowlist"
+    values = await _hashes(attempt, hashes, int(getattr(get_config(), f"{feature}_max_hashes")), f"{feature.upper()}_MAX_HASHES")
     stated, approval_text = await _common_inputs(
         attempt, reason, approval, f"these hashes must be {'blocked' if blocking else 'allowed'}"
     )
-    await _daily_precheck(attempt, "hash_exceptions")
+    await _daily_precheck(attempt, feature)
     effect = (
         "Files with these hashes will be blocked from running on every endpoint."
         if blocking
         else "Files with these hashes will be allowed to run on every endpoint, even if they are malicious."
     )
     request = _Request(
-        feature="hash_exceptions",
+        feature=feature,
         label="block list change" if blocking else "allow list change",
         path=BLOCKLIST_PATH if blocking else ALLOWLIST_PATH,
         # The stated reason is the comment stored in XSIAM, so the list entry says why it exists.

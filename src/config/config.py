@@ -335,25 +335,41 @@ class Settings(BaseSettings):
 
     # --- Response Action Settings (usecase.response_actions) ---
     # Each feature is off by default; when off its tools are not registered, not listed and refused.
+    # Endpoint names on this list are refused by isolate_endpoint, quarantine_file and restore_file.
+    response_action_denied_endpoint_names: str = Field(
+        "[]", validation_alias="RESPONSE_ACTION_DENIED_ENDPOINT_NAMES"
+    )
+
     endpoint_isolation_enabled: bool = Field(False, validation_alias="ENDPOINT_ISOLATION_ENABLED")
     endpoint_isolation_groups: str = Field("", validation_alias="ENDPOINT_ISOLATION_GROUPS")
     endpoint_isolation_max_endpoints: int = Field(1, ge=1, le=10, validation_alias="ENDPOINT_ISOLATION_MAX_ENDPOINTS")
     endpoint_isolation_daily_max_actions: int = Field(
         5, ge=0, validation_alias="ENDPOINT_ISOLATION_DAILY_MAX_ACTIONS"
     )
-    endpoint_isolation_denied_endpoint_names: str = Field(
-        "[]", validation_alias="ENDPOINT_ISOLATION_DENIED_ENDPOINT_NAMES"
-    )
+
+    endpoint_release_enabled: bool = Field(False, validation_alias="ENDPOINT_RELEASE_ENABLED")
+    endpoint_release_groups: str = Field("", validation_alias="ENDPOINT_RELEASE_GROUPS")
+    endpoint_release_max_endpoints: int = Field(1, ge=1, le=10, validation_alias="ENDPOINT_RELEASE_MAX_ENDPOINTS")
+    endpoint_release_daily_max_actions: int = Field(5, ge=0, validation_alias="ENDPOINT_RELEASE_DAILY_MAX_ACTIONS")
 
     file_quarantine_enabled: bool = Field(False, validation_alias="FILE_QUARANTINE_ENABLED")
     file_quarantine_groups: str = Field("", validation_alias="FILE_QUARANTINE_GROUPS")
     file_quarantine_max_endpoints: int = Field(10, ge=1, le=100, validation_alias="FILE_QUARANTINE_MAX_ENDPOINTS")
     file_quarantine_daily_max_actions: int = Field(10, ge=0, validation_alias="FILE_QUARANTINE_DAILY_MAX_ACTIONS")
 
-    hash_exceptions_enabled: bool = Field(False, validation_alias="HASH_EXCEPTIONS_ENABLED")
-    hash_exceptions_groups: str = Field("", validation_alias="HASH_EXCEPTIONS_GROUPS")
-    hash_exceptions_max_hashes: int = Field(10, ge=1, le=100, validation_alias="HASH_EXCEPTIONS_MAX_HASHES")
-    hash_exceptions_daily_max_actions: int = Field(10, ge=0, validation_alias="HASH_EXCEPTIONS_DAILY_MAX_ACTIONS")
+    file_restore_enabled: bool = Field(False, validation_alias="FILE_RESTORE_ENABLED")
+    file_restore_groups: str = Field("", validation_alias="FILE_RESTORE_GROUPS")
+    file_restore_daily_max_actions: int = Field(10, ge=0, validation_alias="FILE_RESTORE_DAILY_MAX_ACTIONS")
+
+    hash_blocklist_enabled: bool = Field(False, validation_alias="HASH_BLOCKLIST_ENABLED")
+    hash_blocklist_groups: str = Field("", validation_alias="HASH_BLOCKLIST_GROUPS")
+    hash_blocklist_max_hashes: int = Field(10, ge=1, le=100, validation_alias="HASH_BLOCKLIST_MAX_HASHES")
+    hash_blocklist_daily_max_actions: int = Field(10, ge=0, validation_alias="HASH_BLOCKLIST_DAILY_MAX_ACTIONS")
+
+    hash_allowlist_enabled: bool = Field(False, validation_alias="HASH_ALLOWLIST_ENABLED")
+    hash_allowlist_groups: str = Field("", validation_alias="HASH_ALLOWLIST_GROUPS")
+    hash_allowlist_max_hashes: int = Field(10, ge=1, le=100, validation_alias="HASH_ALLOWLIST_MAX_HASHES")
+    hash_allowlist_daily_max_actions: int = Field(10, ge=0, validation_alias="HASH_ALLOWLIST_DAILY_MAX_ACTIONS")
 
     endpoint_scan_enabled: bool = Field(False, validation_alias="ENDPOINT_SCAN_ENABLED")
     endpoint_scan_groups: str = Field("", validation_alias="ENDPOINT_SCAN_GROUPS")

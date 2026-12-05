@@ -25,7 +25,11 @@ from usecase import response_actions, script_run
 from usecase.builtin_components import response_actions as tools
 from usecase.builtin_components.response_actions import ResponseActionsModule
 from usecase.engagement import RESPONSE_ACTION_TOOL_NAMES, hidden_tools_for_mode
-from usecase.tool_policy import RESPONSE_ACTION_FEATURES, authorize_tool
+from usecase.tool_policy import (
+    ACTION_STATUS_FEATURES,
+    RESPONSE_ACTION_FEATURES,
+    authorize_tool,
+)
 
 API_KEY = "synthetic-api-key-value"
 ENDPOINT = "wks-0001"
@@ -166,7 +170,7 @@ def settings(monkeypatch):
         monkeypatch.setattr(config, f"{feature}_enabled", True)
         monkeypatch.setattr(config, f"{feature}_groups", "Security, Tier1")
     monkeypatch.setattr(config, "endpoint_isolation_max_endpoints", 2)
-    monkeypatch.setattr(config, "endpoint_isolation_denied_endpoint_names", '["dc*"]')
+    monkeypatch.setattr(config, "response_action_denied_endpoint_names", '["dc*"]')
     script_run.reset_state()
     response_actions.reset_state()
     yield
@@ -256,7 +260,7 @@ async def test_nothing_is_registered_or_described_when_every_feature_is_off(monk
 @pytest.mark.asyncio
 async def test_each_switch_registers_only_its_own_tools(monkeypatch):
     for feature in FEATURES:
-        monkeypatch.setattr(get_config(), f"{feature}_enabled", feature == "hash_exceptions")
+        monkeypatch.setattr(get_config(), f"{feature}_enabled", feature in ("hash_blocklist", "hash_allowlist"))
     server = FastMCP()
     ResponseActionsModule(server).register_tools()
     names = {tool.name for tool in await server.list_tools(run_middleware=False)}
@@ -300,7 +304,7 @@ async def test_switched_off_tool_is_refused_and_sends_nothing(monkeypatch, fetch
 
 @pytest.mark.asyncio
 async def test_status_tool_is_refused_when_no_action_feature_is_on(monkeypatch, fetcher):
-    for feature in ("endpoint_isolation", "file_quarantine", "endpoint_scan"):
+    for feature in ACTION_STATUS_FEATURES:
         monkeypatch.setattr(get_config(), f"{feature}_enabled", False)
 
     result = await tools.get_endpoint_action_status(_ctx(), action_id=ACTION_ID)
@@ -562,7 +566,7 @@ async def test_quarantine_and_scan_endpoint_caps(monkeypatch, fetcher):
 
 @pytest.mark.asyncio
 async def test_hash_cap(monkeypatch, fetcher):
-    monkeypatch.setattr(get_config(), "hash_exceptions_max_hashes", 1)
+    monkeypatch.setattr(get_config(), "hash_blocklist_max_hashes", 1)
 
     result = await tools.block_hash(_ctx(), hashes=[SHA, SHA_2], reason=REASON)
 
@@ -597,7 +601,7 @@ async def test_daily_cap_is_per_feature_and_principal(monkeypatch, fetcher):
 
 @pytest.mark.asyncio
 async def test_zero_daily_cap_blocks_every_call(monkeypatch, fetcher):
-    monkeypatch.setattr(get_config(), "hash_exceptions_daily_max_actions", 0)
+    monkeypatch.setattr(get_config(), "hash_blocklist_daily_max_actions", 0)
 
     assert (await tools.block_hash(_ctx(), hashes=[SHA], reason=REASON))["rule"] == "daily_cap"
 
@@ -607,7 +611,7 @@ async def test_zero_daily_cap_blocks_every_call(monkeypatch, fetcher):
 async def test_concurrent_approved_calls_cannot_exceed_the_daily_cap(monkeypatch, fetcher, log):
     import asyncio
 
-    monkeypatch.setattr(get_config(), "hash_exceptions_daily_max_actions", 1)
+    monkeypatch.setattr(get_config(), "hash_blocklist_daily_max_actions", 1)
     gate = asyncio.Event()
 
     async def slow_audit(event):
@@ -633,7 +637,7 @@ async def test_concurrent_approved_calls_cannot_exceed_the_daily_cap(monkeypatch
 
 @pytest.mark.asyncio
 async def test_a_failed_pre_submission_audit_releases_the_reservation(monkeypatch, fetcher):
-    monkeypatch.setattr(get_config(), "hash_exceptions_daily_max_actions", 1)
+    monkeypatch.setattr(get_config(), "hash_blocklist_daily_max_actions", 1)
     failing = {"on": True}
 
     async def audit(event):
@@ -648,6 +652,36 @@ async def test_a_failed_pre_submission_audit_releases_the_reservation(monkeypatc
     failing["on"] = False
     assert (await _approved(tools.block_hash, ctx, hashes=[SHA], reason=REASON))["success"] is True
     assert len(fetcher.writes()) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("undo", "containment"),
+    [
+        ("endpoint_release", "isolate_endpoint"),
+        ("file_restore", "quarantine_file"),
+        ("hash_allowlist", "block_hash"),
+    ],
+)
+async def test_undo_tools_have_their_own_switch_and_groups(monkeypatch, fetcher, undo, containment):
+    undo_tool = RESPONSE_ACTION_FEATURES[undo][0]
+    monkeypatch.setattr(get_config(), f"{undo}_groups", "Responders")
+    if undo == "endpoint_release":
+        fetcher.isolation[ENDPOINT] = "AGENT_ISOLATED"
+    undo_call, undo_arguments = CALLS[undo_tool]
+    call, arguments = CALLS[containment]
+
+    # Containment still works for Security, the undo needs its own group.
+    assert (await undo_call(_ctx(), **undo_arguments))["rule"] == "group_required"
+    if undo == "endpoint_release":
+        fetcher.isolation[ENDPOINT] = "AGENT_UNISOLATED"
+    assert (await call(_ctx(), **arguments))["rule"] == "approval_required"
+
+    monkeypatch.setattr(get_config(), f"{undo}_enabled", False)
+    server = FastMCP()
+    ResponseActionsModule(server).register_tools()
+    names = {tool.name for tool in await server.list_tools(run_middleware=False)}
+    assert undo_tool not in names and containment in names
 
 # --- Isolation rules ---
 
@@ -683,7 +717,7 @@ async def test_deny_list_does_not_block_release(fetcher):
 
 @pytest.mark.asyncio
 async def test_invalid_deny_list_refuses_every_isolation_and_fails_startup(monkeypatch, fetcher):
-    monkeypatch.setattr(get_config(), "endpoint_isolation_denied_endpoint_names", "not json")
+    monkeypatch.setattr(get_config(), "response_action_denied_endpoint_names", "not json")
 
     assert (await _isolate())["rule"] == "settings_invalid"
     assert fetcher.requests == []
@@ -752,6 +786,42 @@ async def test_isolation_payload_single_and_bulk(fetcher):
     assert bulk == {
         "request_data": {"filters": [{"field": "endpoint_id_list", "operator": "in", "value": [ENDPOINT, ENDPOINT_2]}]}
     }
+
+
+@pytest.mark.asyncio
+async def test_endpoint_deny_list_applies_to_quarantine_and_restore(fetcher, audit_events):
+    quarantine = await tools.quarantine_file(
+        _ctx(), endpoint_ids=[ENDPOINT, DC], file_path="C:\\Temp\\x.exe", file_hash=SHA, reason=REASON
+    )
+    restore = await tools.restore_file(_ctx(), endpoint_id=DC, file_hash=SHA, reason=REASON)
+
+    assert quarantine["rule"] == "endpoint_denied" and restore["rule"] == "endpoint_denied"
+    assert fetcher.writes() == []
+    assert "dc01.example.test" not in json.dumps(audit_events)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "path",
+    ["C:\\Windows\\System32\\config\\SAM", "C:\\Windows\\NTDS\\ntds.dit", "C:\\Users\\u1\\.ssh\\id_rsa"],
+)
+async def test_quarantine_refuses_paths_on_the_file_deny_list(fetcher, audit_events, path):
+    result = await tools.quarantine_file(_ctx(), endpoint_ids=[ENDPOINT], file_path=path, file_hash=SHA, reason=REASON)
+
+    assert result["rule"] == "path_denied"
+    assert fetcher.requests == []
+    assert "file_path" not in audit_events[-1]["response_action"]
+
+
+@pytest.mark.asyncio
+async def test_operator_file_deny_list_also_applies_to_quarantine(monkeypatch, fetcher):
+    monkeypatch.setattr(get_config(), "file_retrieval_denied_paths", '["c:/agent/*"]')
+
+    result = await tools.quarantine_file(
+        _ctx(), endpoint_ids=[ENDPOINT], file_path="C:\\Agent\\core.exe", file_hash=SHA, reason=REASON
+    )
+
+    assert result["rule"] == "path_denied"
 
 
 # --- Quarantine, restore, hashes, scan ---

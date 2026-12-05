@@ -80,7 +80,8 @@ async def unisolate_endpoint(
     """Release endpoints from network isolation through XSIAM.
 
     Shows each endpoint's name, platform, last-seen time, users and isolation state for approval,
-    and refuses an endpoint that is not isolated or has a change pending. Returns an action_id.
+    and refuses an endpoint that is not isolated or has a change pending. At most
+    ENDPOINT_RELEASE_MAX_ENDPOINTS per call. Returns an action_id.
     """
     return await _guarded(
         "Endpoint release",
@@ -104,7 +105,8 @@ async def quarantine_file(
 ) -> dict[str, Any]:
     """Quarantine one file, by path and SHA-256, on named endpoints through XSIAM. Returns an action_id.
 
-    At most FILE_QUARANTINE_MAX_ENDPOINTS endpoints per call.
+    At most FILE_QUARANTINE_MAX_ENDPOINTS endpoints per call. Credential stores and other paths on the
+    file retrieval deny list, and endpoint names on the operator's deny list, are refused.
     """
     return await _guarded(
         "File quarantine",
@@ -138,7 +140,7 @@ restore_file.__doc__ = f"{restore_file.__doc__}\n    {APPROVAL_DOC}\n"
 
 async def block_hash(
     ctx: Context,
-    hashes: Annotated[list[str], Field(description=f"{SHA256} At most HASH_EXCEPTIONS_MAX_HASHES per call.")],
+    hashes: Annotated[list[str], Field(description=f"{SHA256} At most HASH_BLOCKLIST_MAX_HASHES per call.")],
     reason: Annotated[str, Field(description=REASON_DESCRIPTION + " Stored as the block list comment in XSIAM.")],
     approval: APPROVAL = None,
 ) -> dict[str, Any]:
@@ -153,7 +155,7 @@ block_hash.__doc__ = f"{block_hash.__doc__}\n    {APPROVAL_DOC}\n"
 
 async def allow_hash(
     ctx: Context,
-    hashes: Annotated[list[str], Field(description=f"{SHA256} At most HASH_EXCEPTIONS_MAX_HASHES per call.")],
+    hashes: Annotated[list[str], Field(description=f"{SHA256} At most HASH_ALLOWLIST_MAX_HASHES per call.")],
     reason: Annotated[str, Field(description=REASON_DESCRIPTION + " Stored as the allow list comment in XSIAM.")],
     approval: APPROVAL = None,
 ) -> dict[str, Any]:
@@ -272,9 +274,12 @@ async def get_endpoint_action_status(
 
 
 _FEATURE_TOOLS: dict[str, tuple[Callable[..., Awaitable[dict[str, Any]]], ...]] = {
-    "endpoint_isolation": (isolate_endpoint, unisolate_endpoint),
-    "file_quarantine": (quarantine_file, restore_file),
-    "hash_exceptions": (block_hash, allow_hash),
+    "endpoint_isolation": (isolate_endpoint,),
+    "endpoint_release": (unisolate_endpoint,),
+    "file_quarantine": (quarantine_file,),
+    "file_restore": (restore_file,),
+    "hash_blocklist": (block_hash,),
+    "hash_allowlist": (allow_hash,),
     "endpoint_scan": (scan_endpoint,),
     "case_update": (update_case,),
     "alert_update": (update_alert,),

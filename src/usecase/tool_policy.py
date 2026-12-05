@@ -18,9 +18,13 @@ SCRIPT_RUN_GRANT_TOOLS: tuple[str, ...] = ("run_endpoint_script", "get_endpoint_
 # Response action features. Each has its own <FEATURE>_ENABLED switch and <FEATURE>_GROUPS list,
 # named after the key in upper case. A "*" tool grant is not enough for any of these tools.
 RESPONSE_ACTION_FEATURES: dict[str, tuple[str, ...]] = {
-    "endpoint_isolation": ("isolate_endpoint", "unisolate_endpoint"),
-    "file_quarantine": ("quarantine_file", "restore_file"),
-    "hash_exceptions": ("block_hash", "allow_hash"),
+    # Containment and its undo are separate features, so an operator can grant one without the other.
+    "endpoint_isolation": ("isolate_endpoint",),
+    "endpoint_release": ("unisolate_endpoint",),
+    "file_quarantine": ("quarantine_file",),
+    "file_restore": ("restore_file",),
+    "hash_blocklist": ("block_hash",),
+    "hash_allowlist": ("allow_hash",),
     "endpoint_scan": ("scan_endpoint",),
     "case_update": ("update_case",),
     "alert_update": ("update_alert",),
@@ -28,7 +32,13 @@ RESPONSE_ACTION_FEATURES: dict[str, tuple[str, ...]] = {
 # get_endpoint_action_status follows the actions that return an XSIAM action id. It is available
 # while at least one of these features is on, to members of that feature's groups.
 ACTION_STATUS_TOOL = "get_endpoint_action_status"
-ACTION_STATUS_FEATURES: tuple[str, ...] = ("endpoint_isolation", "file_quarantine", "endpoint_scan")
+ACTION_STATUS_FEATURES: tuple[str, ...] = (
+    "endpoint_isolation",
+    "endpoint_release",
+    "file_quarantine",
+    "file_restore",
+    "endpoint_scan",
+)
 
 
 @dataclass(frozen=True)
