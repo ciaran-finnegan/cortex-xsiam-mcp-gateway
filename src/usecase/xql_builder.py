@@ -79,6 +79,12 @@ STRING_MATCH_OPERATORS = frozenset({"contains", "not_contains", "regex", "not_re
 #   field. to_string would make an array never equal a single value, a silent false absence; unconverted,
 #   a string compares exactly and an array is expected to fail loudly with a type error that classifies as
 #   type_mismatch. Use contains on these fields when unsure.
+# - Aggregates (query_dataset aggregate mode) that group by a listed field, or count, count_distinct, min
+#   or max it, add "| alter field = to_string(field)" after every filter and before comp, keeping the
+#   field's name, so the group key and output column are the same whether the field is a string or an
+#   array. Issue #95: comp ... by host_name, user_name on alerts failed while the same comp by a plain
+#   field ran. The converted form ran against a live tenant on 2026-12-05 and returned rows. sum and avg
+#   are left unconverted.
 BUILTIN_STRING_CAST_FIELDS: dict[str, frozenset[str]] = {
     "alerts": frozenset({"host_name", "user_name"}),
 }

@@ -250,6 +250,9 @@ def build_dataset_xql(
             bucket_field = validate_identifier(plan.time_bucket.field, "time bucket field")
             if bucket_field not in group_fields:
                 group_fields.insert(0, bucket_field)
+        cast_alter = _cast_alter_stage(dataset, group_fields, plan.metrics)
+        if cast_alter:
+            query_parts.append(cast_alter)
         metric_clauses = [_metric_clause(metric) for metric in plan.metrics]
         comp = "| comp " + ", ".join(metric_clauses)
         if group_fields:
@@ -327,6 +330,36 @@ def decode_query_cursor(cursor: str, principal: MCPContext) -> tuple[DatasetQuer
 
 def query_hash(xql: str) -> str:
     return hashlib.sha256(xql.encode()).hexdigest()
+
+
+# Metrics that read a field's value as text or as a distinct key. sum and avg need a number, so a
+# cast field is left unconverted there and fails loudly rather than summing serialised text.
+_CAST_METRIC_FUNCTIONS = frozenset({"count", "count_distinct", "min", "max"})
+
+
+def _cast_alter_stage(dataset: str, group_fields: list[str], metrics: list[QueryMetric]) -> str | None:
+    """An ``alter`` stage converting the string-cast fields an aggregate groups by or measures.
+
+    Placed after every filter (eq / in must still compare the unconverted field) and before comp, so
+    grouping and distinct counts work whether the field holds a string or an array of strings. The
+    field keeps its name, so the output column is unchanged. See ``BUILTIN_STRING_CAST_FIELDS``.
+    """
+    candidates = list(group_fields)
+    candidates += [metric.field for metric in metrics if metric.field and metric.function in _CAST_METRIC_FUNCTIONS]
+    if not candidates:
+        return None
+    cast_fields = string_cast_fields(dataset)
+    converted: list[str] = []
+    for name in candidates:
+        if is_string_cast_field(name, cast_fields) and name not in converted:
+            converted.append(name)
+    if not converted:
+        return None
+    assignments = []
+    for name in converted:
+        reference = field_reference(name, "group field")
+        assignments.append(f"{reference} = to_string({reference})")
+    return "| alter " + ", ".join(assignments)
 
 
 def _metric_clause(metric: QueryMetric) -> str:
