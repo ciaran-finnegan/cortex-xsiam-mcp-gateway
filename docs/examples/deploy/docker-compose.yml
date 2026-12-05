@@ -1,0 +1,114 @@
+# UNTESTED EXAMPLE. Adapt it before use; nobody has run this file.
+# Explained in docs/DEPLOYMENT_EXAMPLES.md.
+#
+# One host, one gateway container. Do not scale it: `docker compose up --scale
+# gateway=2` breaks the cost guard, the result cache and the session state,
+# which live in one process. There is no TLS here: the port is published on
+# loopback, and a TLS proxy on the host sits in front of it.
+#
+# Secrets are NOT in this file. The four variables under "Secrets passed
+# through" have no value, so Compose copies them from the environment of the
+# command that runs `docker compose up`. Start it with a secret manager filling
+# that environment, for example:
+#
+#   op run --env-file=.env.op -- docker compose up -d
+#
+# Do not run `docker compose config` in a shared terminal: it prints resolved values.
+#
+# Before the first start:
+#   docker build -t cortex-xsiam-mcp-gateway:local .
+#   export GATEWAY_UID="$(docker run --rm --entrypoint id cortex-xsiam-mcp-gateway:local -u mcpuser)"
+#   export GATEWAY_GID="$(docker run --rm --entrypoint id cortex-xsiam-mcp-gateway:local -g mcpuser)"
+
+name: cortex-xsiam-gateway
+
+services:
+  # Gives the state volume to the gateway user and closes it to everyone else.
+  # A new named volume is owned by root, and the gateway user could not write to it.
+  volume-init:
+    image: busybox:1.37 # pin by digest in real use
+    user: "0:0"
+    command:
+      - sh
+      - -c
+      - "chown ${GATEWAY_UID:?set GATEWAY_UID}:${GATEWAY_GID:?set GATEWAY_GID} /state && chmod 700 /state"
+    volumes:
+      - gateway-state:/state
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [CHOWN]
+    security_opt: ["no-new-privileges:true"]
+    restart: "no"
+
+  gateway:
+    image: cortex-xsiam-mcp-gateway:local
+    depends_on:
+      volume-init:
+        condition: service_completed_successfully
+    user: "${GATEWAY_UID:?set GATEWAY_UID}:${GATEWAY_GID:?set GATEWAY_GID}"
+    read_only: true # untested with this image; see the page before relying on it
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    stop_grace_period: 30s
+    ports:
+      - "127.0.0.1:8080:8080" # the TLS proxy on the host forwards here
+    volumes:
+      - gateway-state:/var/lib/cortex-mcp
+    environment:
+      # Transport and identity. HTTP refuses to start with identity mode "none".
+      MCP_TRANSPORT: streamable-http
+      MCP_HOST: 0.0.0.0
+      MCP_PORT: "8080"
+      MCP_PATH: /api/v1/stream/mcp
+      MCP_IDENTITY_AUTH_MODE: entra
+      ENTRA_TENANT_ID: 00000000-0000-0000-0000-000000000000
+      ENTRA_AUDIENCE: api://your-mcp-app-registration
+      # LOG_SEARCH_DEFAULT_GROUPS stays unset: default groups are not authorization.
+
+      # XSIAM tenant. The URL names your tenant, so keep the real value out of git.
+      CORTEX_MCP_PAPI_URL: https://api-your-tenant.example.test
+
+      # Policy. The built-in defaults name the groups Admin, Security, SOC, Tier1
+      # and learner. Set LOG_SEARCH_DATASET_POLICY and TOOL_ACCESS_POLICY when
+      # your tokens carry other group or app role values.
+      RAW_XQL_PRIVILEGED_GROUPS: Security,Admin
+
+      # State on the volume. The gateway creates each directory with mode 0700.
+      ENGAGEMENT_STORE_DIR: /var/lib/cortex-mcp/engagements
+      # TENANT_PACK_DIR is unset: learning needs the separate learner process.
+      # SCRIPT_RUN_ENABLED and FILE_RETRIEVAL_ENABLED stay at their default, false.
+      # To turn them on, see the page for the directories they need.
+
+      # Audit: JSON lines on stderr (the container log) and the XSIAM collector.
+      LOG_LEVEL: INFO # a level above INFO drops the local audit lines
+      AUDIT_LOG_ENABLED: "true"
+      AUDIT_LOG_XSIAM_HTTP_COLLECTOR_ENABLED: "true"
+      AUDIT_LOG_XSIAM_HTTP_COLLECTOR_URL: https://api-your-tenant.example.test/logs/v1/event
+
+      # Secrets passed through from the environment of `docker compose up`.
+      CORTEX_MCP_PAPI_AUTH_HEADER:
+      CORTEX_MCP_PAPI_AUTH_ID:
+      DATASET_QUERY_CURSOR_SECRET:
+      AUDIT_LOG_XSIAM_HTTP_COLLECTOR_API_KEY:
+    healthcheck:
+      # The image has no curl. /ping/ needs no identity and returns 200.
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/ping/', timeout=3)"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    logging:
+      driver: json-file # audit events are in this log; ship it, see the page
+      options:
+        max-size: "50m"
+        max-file: "10"
+
+volumes:
+  gateway-state:

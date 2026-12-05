@@ -26,8 +26,8 @@ Alpha, release line `v0.2.0-alpha.1` (package `0.2.0a1`). Tools and settings
 can change between releases. Use least-privilege API keys and test in a
 non-production tenant first. Validating identity, policy, the credential broker
 and audit export in such a tenant is the last open alpha item. See the
-[roadmap](docs/ROADMAP.md), [changelog](CHANGELOG.md) and
-[release process](docs/RELEASES.md).
+[roadmap](docs/ROADMAP.md), [changelog](CHANGELOG.md),
+[release process](docs/RELEASES.md) and [upgrading](docs/UPGRADING.md).
 
 ## Tools
 
@@ -307,7 +307,10 @@ to send identity headers signed with `MCP_GATEWAY_SHARED_SECRET`, and the
 server should only be reachable from it.
 
 Query concurrency, the gateway nonce cache and the `ENGAGEMENT_STORE_DIR` case
-store are per process, so they do not span replicas. See [enterprise deployment](docs/ENTERPRISE_DEPLOYMENT.md) and
+store are per process, so they do not span replicas. See [enterprise deployment](docs/ENTERPRISE_DEPLOYMENT.md),
+[reference architectures](docs/REFERENCE_ARCHITECTURES.md),
+[deployment examples](docs/DEPLOYMENT_EXAMPLES.md), the
+[security review checklist](docs/SECURITY_REVIEW_CHECKLIST.md) and
 [configuration](docs/CONFIGURATION.md).
 
 ## Docker
