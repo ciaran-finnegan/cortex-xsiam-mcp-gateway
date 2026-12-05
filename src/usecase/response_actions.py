@@ -350,9 +350,25 @@ def _daily_cap_refusal(feature: str, owner: str) -> str | None:
     return None
 
 
-def _count(feature: str, owner: str) -> None:
-    key = (feature, owner, _today())
-    _daily[key] = _daily.get(key, 0) + 1
+def reserved_key(feature: str, owner: str) -> tuple[str, str, date]:
+    return (feature, owner, _today())
+
+
+def _reserve(feature: str, owner: str) -> str | None:
+    """Check the daily cap and count this call in one synchronous step. Returns refusal text, if any."""
+    capped = _daily_cap_refusal(feature, owner)
+    if capped is None:
+        key = reserved_key(feature, owner)
+        _daily[key] = _daily.get(key, 0) + 1
+    return capped
+
+
+def _release(feature: str, owner: str, day: date) -> None:
+    key = (feature, owner, day)
+    if _daily.get(key, 0) > 1:
+        _daily[key] -= 1
+    else:
+        _daily.pop(key, None)
 
 
 def _remember(record: _ActionRecord) -> None:
@@ -1117,12 +1133,19 @@ async def _execute(
     )
     attempt.details["request_sha256"] = request_sha256
     await _require_approval(attempt, owner, request_sha256, request, approval_text)
-    capped = _daily_cap_refusal(request.feature, owner)
-    if capped is not None:
-        await attempt.refuse("daily_cap", capped)
-    # The audit event before the XSIAM call. If it cannot be emitted the call is not made.
-    await attempt.record("approved", "approved")
-    _count(request.feature, owner)
+    # Check and reserve in one step, with no await in between, so concurrent approved calls from
+    # one principal cannot all pass the check before any of them counts.
+    day_key = reserved_key(request.feature, owner)
+    reserved = _reserve(request.feature, owner)
+    if reserved is not None:
+        await attempt.refuse("daily_cap", reserved)
+    # The audit event before the XSIAM call. If it cannot be emitted the call is not made and the
+    # reservation is released.
+    try:
+        await attempt.record("approved", "approved")
+    except BaseException:
+        _release(*day_key)
+        raise
     if fetcher is None:
         fetcher = await script_run._bounded_fetcher(attempt.ctx)
     if per_alert is not None:

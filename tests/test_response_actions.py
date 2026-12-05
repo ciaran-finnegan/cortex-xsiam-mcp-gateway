@@ -544,6 +544,53 @@ async def test_zero_daily_cap_blocks_every_call(monkeypatch, fetcher):
     assert (await tools.block_hash(_ctx(), hashes=[SHA], reason=REASON))["rule"] == "daily_cap"
 
 
+
+@pytest.mark.asyncio
+async def test_concurrent_approved_calls_cannot_exceed_the_daily_cap(monkeypatch, fetcher, log):
+    import asyncio
+
+    monkeypatch.setattr(get_config(), "hash_exceptions_daily_max_actions", 1)
+    gate = asyncio.Event()
+
+    async def slow_audit(event):
+        # The pre-submission audit export yields, as an HTTP collector would.
+        if event["decision"] == "approved":
+            await gate.wait()
+
+    monkeypatch.setattr(response_actions, "emit_audit_event", slow_audit)
+    ctx = _ctx()
+    for value in (SHA, SHA_2):
+        assert (await tools.block_hash(ctx, hashes=[value], reason=REASON))["rule"] == "approval_required"
+
+    first = asyncio.create_task(tools.block_hash(ctx, hashes=[SHA], reason=REASON, approval=APPROVAL))
+    second = asyncio.create_task(tools.block_hash(ctx, hashes=[SHA_2], reason=REASON, approval=APPROVAL))
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    gate.set()
+    results = await asyncio.gather(first, second)
+
+    assert sorted(str(result.get("rule")) for result in results) == ["None", "daily_cap"]
+    assert len(fetcher.writes()) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_failed_pre_submission_audit_releases_the_reservation(monkeypatch, fetcher):
+    monkeypatch.setattr(get_config(), "hash_exceptions_daily_max_actions", 1)
+    failing = {"on": True}
+
+    async def audit(event):
+        if event["decision"] == "approved" and failing["on"]:
+            raise RuntimeError("audit sink down")
+
+    monkeypatch.setattr(response_actions, "emit_audit_event", audit)
+    ctx = _ctx()
+    await tools.block_hash(ctx, hashes=[SHA], reason=REASON)
+    assert (await tools.block_hash(ctx, hashes=[SHA], reason=REASON, approval=APPROVAL))["success"] is False
+
+    failing["on"] = False
+    assert (await _approved(tools.block_hash, ctx, hashes=[SHA], reason=REASON))["success"] is True
+    assert len(fetcher.writes()) == 1
+
 # --- Isolation rules ---
 
 
