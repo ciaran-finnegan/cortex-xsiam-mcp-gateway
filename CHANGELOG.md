@@ -4,6 +4,13 @@ This project follows a lightweight changelog format until stable releases begin.
 
 ## Unreleased
 
+- `query_dataset` aggregates that group by a field which may hold an array
+  (`alerts.host_name` and `alerts.user_name`, plus fields discovery recorded as
+  arrays), or count, count_distinct, min or max it, now add
+  `| alter <field> = to_string(<field>)` after the filters and before `comp`.
+  The output column keeps its name, and eq / in filters still compare the
+  unconverted field. Grouping alerts by host and user failed upstream before
+  this; the converted form has not yet been run against a tenant (#95).
 - The mode's `session_budget_units` is now enforced by the cost guard. Spent
   units are the larger of session and case spend plus in-flight estimates. Rule
   `budget` refuses (not approvable) when the budget is used up or the low

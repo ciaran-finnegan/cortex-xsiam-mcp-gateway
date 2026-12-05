@@ -523,6 +523,7 @@ def test_alerts_user_and_host_contains_filters_convert_the_field_to_string():
         'dataset = alerts | filter (to_string(user_name) contains "user-a") or (to_string(user_name) contains "user-b") '
         'or (not (to_string(host_name) contains "host-a")) '
         'or (alert_name contains "Login") or (user_name = "user-c") '
+        "| alter host_name = to_string(host_name), user_name = to_string(user_name) "
         "| comp count() as n, min(_time) as first, max(_time) as last by alert_name, severity, host_name, user_name "
     )
     # The same field names in another dataset are left alone.
@@ -606,6 +607,107 @@ def test_alerts_cast_fields_match_any_letter_case():
         filters=[QueryFilter(field="host_name", operator="contains", value="host-a")],
     )
     assert 'to_string(host_name) contains "host-a"' in build_dataset_xql(plan).xql
+
+
+def _aggregate_xql(dataset, group_by, metrics=None, filters=None, order_by=None):
+    plan = DatasetQueryPlan(
+        dataset=dataset,
+        mode="aggregate",
+        metrics=metrics or [QueryMetric(function="count", alias="n")],
+        group_by=group_by,
+        filters=filters or [],
+        order_by=order_by or [],
+        timeframe=QueryTimeframe(relative_ms=7 * 24 * 60 * 60 * 1000),
+        limit=25,
+    )
+    return build_dataset_xql(plan).xql
+
+
+def test_alerts_aggregate_grouped_by_cast_fields_converts_them_before_comp():
+    # Issue #95: comp ... by host_name, user_name on alerts failed upstream.
+    assert _aggregate_xql("alerts", ["host_name", "user_name"]) == (
+        "dataset = alerts "
+        "| alter host_name = to_string(host_name), user_name = to_string(user_name) "
+        "| comp count() as n by host_name, user_name | limit 25"
+    )
+
+
+def test_alerts_aggregate_grouped_by_a_plain_field_is_unchanged():
+    assert _aggregate_xql("alerts", ["alert_name"]) == "dataset = alerts | comp count() as n by alert_name | limit 25"
+
+
+def test_alerts_aggregate_mixed_group_converts_only_cast_fields_and_keeps_order():
+    xql = _aggregate_xql("alerts", ["alert_name", "User_Name"])
+    assert xql == (
+        "dataset = alerts | alter User_Name = to_string(User_Name) "
+        "| comp count() as n by alert_name, User_Name | limit 25"
+    )
+
+
+def test_aggregate_on_other_datasets_does_not_convert_same_named_fields():
+    xql = _aggregate_xql("host_inventory", ["host_name", "user_name"])
+    assert "alter" not in xql
+    assert xql == "dataset = host_inventory | comp count() as n by host_name, user_name | limit 25"
+
+
+def test_alerts_metric_on_a_cast_field_is_converted_once():
+    xql = _aggregate_xql(
+        "alerts",
+        ["host_name"],
+        metrics=[
+            QueryMetric(function="count_distinct", field="user_name", alias="users"),
+            QueryMetric(function="count_distinct", field="host_name", alias="hosts"),
+        ],
+    )
+    assert xql == (
+        "dataset = alerts | alter host_name = to_string(host_name), user_name = to_string(user_name) "
+        "| comp count_distinct(user_name) as users, count_distinct(host_name) as hosts by host_name | limit 25"
+    )
+
+
+def test_alerts_numeric_metric_on_a_cast_field_is_not_converted():
+    xql = _aggregate_xql("alerts", ["alert_name"], metrics=[QueryMetric(function="sum", field="user_name", alias="s")])
+    assert "alter" not in xql
+
+
+def test_alerts_cast_alter_comes_after_filters_so_equality_compares_the_raw_field():
+    xql = _aggregate_xql(
+        "alerts",
+        ["host_name"],
+        filters=[
+            QueryFilter(field="host_name", operator="eq", value="host-a"),
+            QueryFilter(field="user_name", operator="in", value=["user-a"]),
+        ],
+        order_by=[QuerySort(field="host_name")],
+    )
+    assert xql == (
+        'dataset = alerts | filter (host_name = "host-a") and (user_name in ("user-a")) '
+        "| alter host_name = to_string(host_name) "
+        "| comp count() as n by host_name | sort asc host_name | limit 25"
+    )
+
+
+def test_cast_alter_keeps_the_cost_estimate_of_the_same_aggregate():
+    from usecase import cost_guard
+
+    converted = _aggregate_xql("alerts", ["host_name", "user_name"])
+    plain = converted.replace("| alter host_name = to_string(host_name), user_name = to_string(user_name) ", "")
+    window = QueryTimeframe(relative_ms=7 * 24 * 60 * 60 * 1000)
+    assert cost_guard.estimate_xql(converted, window).to_dict() == cost_guard.estimate_xql(plain, window).to_dict()
+
+
+def test_aggregate_converts_fields_discovery_saw_as_arrays(monkeypatch):
+    from usecase import learned_store
+
+    monkeypatch.setattr(
+        learned_store,
+        "_safe_read",
+        lambda kind: [{"dataset": "sample_proxy", "fact": {"field": "categories", "type": "array"}}] if kind == "schema" else [],
+    )
+    assert _aggregate_xql("sample_proxy", ["categories"]) == (
+        "dataset = sample_proxy | alter categories = to_string(categories) "
+        "| comp count() as n by categories | limit 25"
+    )
 
 
 def test_fields_discovery_saw_as_arrays_convert_to_string_for_contains(monkeypatch):
