@@ -652,9 +652,11 @@ cannot answer. The recorded sequence is the baseline.
 | `no_margin` | No worse anywhere, but not better by the margin. |
 | `insufficient_engagements` | Replayed on too few engagements to mean anything. |
 
-A step the cache cannot answer is a miss, and its units are unknown, so a candidate
-that adds one is worse on cache misses and never passes (`miss_rule:
-counts_against` on each candidate). "Cache hits no worse" is read as "no more cache
+A step the cache cannot answer is a miss, and its result and units are unknown.
+An engagement in which the candidate has such a step is never counted as no
+worse, even when the recorded sequence had a miss of its own to offset it, so a
+candidate that adds one never passes (`miss_rule: counts_against` on each
+candidate; `unrecorded_steps` in the evidence). "Cache hits no worse" is read as "no more cache
 misses", because removing a step lowers hits by design.
 
 The command refuses, sends nothing and says why when `LEARNING_RESULT_CACHE_ENABLED`

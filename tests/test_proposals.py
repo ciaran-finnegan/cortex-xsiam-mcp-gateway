@@ -232,6 +232,40 @@ async def test_a_step_the_cache_cannot_answer_counts_against_the_candidate(pack,
 
 
 @pytest.mark.asyncio
+async def test_an_unrecorded_step_cannot_hide_behind_a_miss_the_recorded_sequence_already_had(pack, audit):
+    # Each recorded triage has one step whose result was never cached, so the baseline has a miss of its
+    # own. The candidate drops that step and the wide query, and adds a step no engagement ran. Misses stay
+    # level and units fall, but the new step's cost and result are unknown: it must not pass.
+    uncached = ("query_dataset", ["dataset", "mode"])
+    for number in range(5):
+        case_id = f"IR-SYNTH-{number:04d}"
+        _record(
+            pack,
+            case_id,
+            [
+                (*DISCOVER, 0.1, f"q-synth-{number}-a"),
+                (*WIDE, 1.0, f"q-synth-{number}-b"),
+                (*uncached, 0.3, f"q-synth-{number}-x"),
+                (*NARROW, 0.5, f"q-synth-{number}-c"),
+            ],
+            [("ioc.flood.top_host", f"q-synth-{number}-c")],
+        )
+        manifest_path = pack / "engagements" / case_id / "results" / "manifest.json"
+        manifest = json.loads(manifest_path.read_text())
+        manifest["steps"][2]["result_file"] = None
+        manifest_path.write_text(json.dumps(manifest))
+    swaps_in_unrecorded = _candidate("add_step", DISCOVER, ("query_dataset", ["dataset"]), NARROW)
+
+    report = await run_propose(provider=FakeProvider(_reply(swaps_in_unrecorded)), now=NOW)
+
+    (stored,) = _read_run(pack, report)["candidates"]
+    assert all(item["baseline"]["cache_misses"] == 1 and item["candidate"]["cache_misses"] == 1 for item in stored["evidence"])
+    assert all(item["candidate"]["unrecorded_steps"] == 1 and not item["no_worse"] for item in stored["evidence"])
+    assert stored["status"] == "below_baseline"
+    assert report["candidates"] == {"below_baseline": 1}
+
+
+@pytest.mark.asyncio
 async def test_a_candidate_replayed_on_too_few_engagements_does_not_pass(pack, audit):
     _record_triage(pack)
     _record(pack, "IR-SYNTH-0099", [("get_cases", ["filters"], 0.0, "q-synth-99-a")], [])

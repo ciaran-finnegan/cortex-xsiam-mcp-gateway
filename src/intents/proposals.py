@@ -513,8 +513,9 @@ def score_candidate(
     It passes only when it was replayed on at least ``proposal_min_engagements`` engagements, is
     no worse than the recorded sequence on every one (facts reached, units, cache misses, steps
     without units), and beats the recorded totals by ``proposal_min_margin`` on at least one of
-    facts, units or cache misses. A step the cache cannot answer counts as a miss and its units
-    are unknown, so a candidate that adds one never passes.
+    facts, units or cache misses. A step the cache cannot answer has an unknown result and
+    unknown units, so an engagement where the candidate has one is never "no worse", even when
+    the recorded sequence had a miss of its own, and a candidate that adds one never passes.
     """
     tools = {step["tool"] for step in candidate["steps"]}
     evidence = []
@@ -534,7 +535,9 @@ def score_candidate(
                 "case_id": engagement["case_id"],
                 "baseline": baseline,
                 "candidate": {**replayed, "unrecorded_steps": unrecorded},
-                "no_worse": _no_worse(replayed, baseline),
+                # Replay prices a miss at nothing, so the miss count alone cannot see an unrecorded
+                # step that takes the place of a miss the recorded sequence already had.
+                "no_worse": unrecorded == 0 and _no_worse(replayed, baseline),
             }
         )
     totals = {
