@@ -34,6 +34,12 @@ class IntentSettings(BaseSettings):
     bedrock_session_name: str = Field("cortex-xsiam-intents", validation_alias="INTENT_BEDROCK_SESSION_NAME")
     keep_literals: str = Field(",".join(DEFAULT_KEEP), validation_alias="INTENT_KEEP_LITERALS")
     session_gap_minutes: int = Field(30, ge=1, le=1440, validation_alias="INTENT_SESSION_GAP_MINUTES")
+    # Skill proposals (python -m intents propose). The floors stop a gate being switched off by setting it to zero.
+    proposal_min_engagements: int = Field(5, ge=2, le=100, validation_alias="PROPOSAL_MIN_ENGAGEMENTS")
+    proposal_min_margin: float = Field(0.1, ge=0.01, le=1.0, validation_alias="PROPOSAL_MIN_MARGIN")
+    proposal_max_model_calls: int = Field(2, ge=1, le=20, validation_alias="PROPOSAL_MAX_MODEL_CALLS")
+    proposal_max_input_chars: int = Field(40_000, ge=4_000, le=400_000, validation_alias="PROPOSAL_MAX_INPUT_CHARS")
+    proposal_expiry_days: int = Field(30, ge=1, le=180, validation_alias="PROPOSAL_EXPIRY_DAYS")
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 

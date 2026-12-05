@@ -842,6 +842,8 @@ def _imports_of(path):
 
 
 def test_no_gateway_or_learner_code_imports_the_pilot():
+    # The skill proposals stage calls the same provider, so it lives in this package and is held to the same rule.
+    assert (SRC / "intents" / "proposals.py").is_file()
     for path in SRC.rglob("*.py"):
         if SRC / "intents" in path.parents:
             continue
@@ -853,6 +855,7 @@ def test_the_gateway_and_the_learner_load_no_provider_code():
         "import sys, main, learner.__main__\n"
         "from usecase import learner\n"
         "loaded = sorted(name for name in sys.modules if name == 'intents' or name.startswith('intents.'))\n"
+        "assert 'intents.proposals' not in sys.modules and 'intents.provider' not in sys.modules\n"
         "print(loaded)\n"
     )
     result = subprocess.run(
@@ -872,7 +875,7 @@ def test_the_gateway_and_the_learner_load_no_provider_code():
 def test_no_tool_or_resource_serves_labels():
     for path in (SRC / "usecase" / "builtin_components").rglob("*.py"):
         text = path.read_text(encoding="utf-8")
-        assert "labels.json" not in text and "intents/" not in text, path
+        assert "labels.json" not in text and "intents/" not in text and "proposals" not in text, path
     # And the pilot registers nothing with an MCP server.
     for path in (SRC / "intents").rglob("*.py"):
         assert not [name for name in _imports_of(path) if name.startswith(("fastmcp", "mcp", "service"))], path

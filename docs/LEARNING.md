@@ -10,7 +10,7 @@ human.
 | Tier | What changes | Approver | Status |
 | --- | --- | --- | --- |
 | 1. Measured facts | Per-dataset schema as this tenant has it, enum-like fields that only match with `contains`, fields XSIAM reports as unknown, a cost table of observed compute units, tool timings, helper usage. | Automatic, including verification, with evidence, confidence, expiry and audit. Humans may pin or revert. | Implemented. |
-| 2. Behaviour | Skill step order, candidate playbooks, validator rewrite rules, thresholds inside human-set bounds. | Replay of recorded engagements against the result cache at zero quota, with automatic rollback when live results underperform. | Foundation only: result cache, `replay_engagement`, weekly replay scores, step-sequence mining and a deploy canary. No behaviour changes automatically yet. |
+| 2. Behaviour | Skill step order, candidate playbooks, validator rewrite rules, thresholds inside human-set bounds. | Replay of recorded engagements against the result cache at zero quota, with automatic rollback when live results underperform. | Foundation: result cache, `replay_engagement`, weekly replay scores, step-sequence mining and a deploy canary. Phase 1 of the AI learner: an operator-run command drafts skill step changes with a model and scores them by replay ([Skill proposals](#skill-proposals)). Candidates are stored, not served or applied. No behaviour changes automatically yet. |
 | 3. Policy | Dataset and tool allowlists, caps, reserves, enforced modes, tuning bounds, admin groups. | Always a human, through configuration. | Unchanged. |
 
 ## Two processes
@@ -164,7 +164,8 @@ Never automatic:
   can; no human step is needed for verification);
 - changing gateway code, prompts or skills, or calling a model (the gateway and
   the learner call no model; the [intent labelling pilot](#intent-labelling-pilot)
-  is a separate process an operator starts);
+  and [skill proposals](#skill-proposals) are a separate process an operator
+  starts, and proposals are only written to the pack, never served or applied);
 - quota spent to learn, beyond the learner's nightly history query under its cap
   and a backfill an operator starts under its own budget.
 
@@ -199,6 +200,8 @@ Never automatic:
     dry_run.json                 prompts from label --dry-run
     labels.json                  validated model output, marked inferred
     review.csv                   what a person marks right or wrong
+    proposals_dry_run.json       prompts from propose --dry-run
+    proposals/<run_id>.json      scored skill candidates (format skill_candidates, version 1)
 ```
 
 `TENANT_PACK_DIR` must be an absolute path outside the gateway repository.
@@ -392,9 +395,9 @@ one person's queries close together in time. The aim is to improve dataset routi
 spot dead ends such as `xdm.*` fields tried on `xdr_data`, and find candidates for new
 helpers.
 
-This is the one place in the codebase that calls a model, so it is its own process:
-`python -m intents`, under `src/intents/`, started by an operator and never on a
-schedule. The gateway and `python -m learner` do not import it, and a test holds
+This package is the one place in the codebase that calls a model, so it is its own
+process: `python -m intents`, under `src/intents/`, started by an operator and never
+on a schedule. [Skill proposals](#skill-proposals) live here too, for the same reason. The gateway and `python -m learner` do not import it, and a test holds
 them to that. It reads XQL and describes it, so it is not natural-language-to-XQL
 translation, which stays the MCP client's job.
 
@@ -518,7 +521,14 @@ choose to run it from a scheduled task they own, as a separate ECS task:
    tenant. A dry run builds no AWS client.
 
 `--max-sessions` and `--max-units` cap each night; the provider stops a run after
-repeated errors (`stopped: provider_failing`). Leave `LEARNING_ENABLED=false` to stop
+repeated errors (`stopped: provider_failing`).
+
+To draft skill proposals in the same task, run `python -m intents propose` after
+`label` with `;` rather than `&&`, since `label` exits `1` when it stops early. Each run
+makes at most `PROPOSAL_MAX_MODEL_CALLS` calls of at most `PROPOSAL_MAX_INPUT_CHARS`
+characters, writes a new `intents/proposals/<run_id>.json` (older files are not
+removed), and applies nothing. Check it once by hand with `propose --dry-run` and read
+`intents/proposals_dry_run.json` first. Leave `LEARNING_ENABLED=false` to stop
 every stage without changing the schedule.
 
 ### Reading the history
@@ -629,6 +639,156 @@ provider, run the stages in a second pack with `INTENT_KEEP_LITERALS=ip,host,ter
 compare. Session ids come from execution ids, so a session has the same id and sort
 position in both packs. Terms can hold usernames and anything else a person typed, so
 the client decides.
+
+## Skill proposals
+
+Phase 1 of the AI learner (issue #99). An operator-run command asks the configured
+provider for changes to the order of tool calls investigations make, replays each
+candidate against the result cache, and writes the scores to the pack. Nothing is
+served to agents and nothing is applied: no MCP tool or resource reads the
+candidates, and the gateway behaves exactly as before.
+
+```bash
+# See exactly what would leave the tenant. Needs no provider and sends nothing.
+PYTHONPATH=/app/src python -m intents propose --dry-run
+
+# Draft, replay and score. Uses the INTENT_PROVIDER_* settings.
+PYTHONPATH=/app/src python -m intents propose
+```
+
+It is a subcommand of the pilot rather than a new entry point so the codebase keeps
+one package that calls a model: it reuses the pilot's provider, settings, file store,
+reply parsing, dry run and audit pattern, and the tests that keep the gateway and
+`python -m learner` from importing that package cover it. Exit codes are the pilot's.
+
+### What it reads
+
+Only what the learner already keeps in the pack:
+
+- engagement manifests under `engagements/<case_id>/results/manifest.json`: tool,
+  argument names, argument hash, units, duration, outcome, how many query ids and
+  fact links, and whether a result file exists. Result files are never opened;
+- the mined step pairs and weekly replay scores in `learned/learner_state.json`,
+  and the step pairs of the latest digest in `learned/digests/`;
+- the pilot's `intents/sessions.json`, when complete: outcome counts and dead ends.
+  No query text from it is read into a prompt.
+
+Engagements are the 100 most recently recorded with at least one cached result.
+
+### What leaves the tenant
+
+Each call sends a system prompt and one block of JSON between tags with a random
+name per call, and the system prompt says everything inside is untrusted data. The
+system prompt holds only names taken from code: the allowed tools with their allowed
+argument names, the allowed helpers and the reply format. The block holds:
+
+| Sent | Not sent |
+| --- | --- |
+| Per engagement: each step's tool, the argument names the tool declares, whether it is cached, query count, units, duration, outcome; facts linked (a count); its weekly replay score (steps, cache hits, queries, units, facts reached). | Case ids, query ids, argument hashes and values, filter values, result rows, fact keys and values, principals, times. |
+| The most frequent consecutive tool pairs (registered tools only) with counts. | Query text of any kind. |
+| Session outcome counts and up to 20 dead ends (dataset and field names that pass the identifier and instruction guards). | Issuers or their hashes, execution ids. |
+
+An argument name the tool does not declare is left out, and a tool the gateway does
+not register is shown as `other_tool`, because both come from what a caller sent.
+
+### The candidate schema
+
+The reply must be one JSON object with exactly one key:
+
+```json
+{"candidates": [
+  {"kind": "remove_step",
+   "steps": [{"tool": "discover_log_fields", "argument_names": ["dataset"]},
+             {"tool": "query_dataset", "argument_names": ["dataset", "filters", "mode"]}],
+   "helper": "entity_activity"}
+]}
+```
+
+- at most 5 candidates; `kind` is `reorder_steps`, `add_step` or `remove_step`;
+- 1 to 12 steps, each exactly `tool` and `argument_names`, at most 20 names, no values;
+- `helper` is `null` or an allowed helper.
+
+Allowed step tools are registered built-in tools that `TOOL_ACCESS_POLICY` grants
+by name to some group (a `*` grant alone does not count), that this tenant's
+engagements recorded, and that are not excluded. Raw XQL (`execute_xql_query`,
+`validate_xql`), endpoint scripts and file retrieval, `set_engagement` and
+`revert_learned` are always excluded. Allowed argument names are the tool's declared
+parameters that were recorded for it. Allowed helpers are the
+[investigation helpers](INVESTIGATION_HELPERS.md) granted by name. There is no
+dataset in the schema, so a candidate cannot name one. The registered tools are read
+from the built-in modules' source, so the command starts no MCP server.
+
+A reply that is too long (16000 characters), not JSON, not an object, or has other
+keys or too many candidates is dropped. A candidate with any other key, value or
+name is refused. Only the reason code is kept, in the run file, the report and the
+audit. A stored candidate therefore holds only enumerated values and allowlisted
+names; there is no free text from the model anywhere in the pack.
+
+### The gates
+
+Each candidate is replayed with `replay_engagement(case_id, candidate=...)`, which
+never calls XSIAM, on every recorded engagement that uses one of its tools. A
+candidate step takes the first unused recorded step with the same tool and exactly
+the same argument names; one with no such step is replayed as a step the cache
+cannot answer. The recorded sequence is the baseline.
+
+| Status | Meaning |
+| --- | --- |
+| `passed` | Replayed on at least `PROPOSAL_MIN_ENGAGEMENTS` engagements; on every one no fewer facts reached, no more units, no more cache misses and no more steps with unknown units than the recorded sequence; and the totals better by at least `PROPOSAL_MIN_MARGIN` on facts reached, units saved or cache misses. |
+| `below_baseline` | Worse than the recorded sequence on at least one engagement. |
+| `no_margin` | No worse anywhere, but not better by the margin. |
+| `insufficient_engagements` | Replayed on too few engagements to mean anything. |
+
+A step the cache cannot answer is a miss, and its result and units are unknown.
+An engagement in which the candidate has such a step is never counted as no
+worse, even when the recorded sequence had a miss of its own to offset it, so a
+candidate that adds one never passes (`miss_rule: counts_against` on each
+candidate; `unrecorded_steps` in the evidence). "Cache hits no worse" is read as "no more cache
+misses", because removing a step lowers hits by design.
+
+The command refuses, sends nothing and says why when `LEARNING_RESULT_CACHE_ENABLED`
+is off (`result_cache_disabled`), when fewer than `PROPOSAL_MIN_ENGAGEMENTS` recorded
+engagements have cached results (`too_few_engagements`), when no recorded tool is
+allowed (`no_allowed_tools`), when no engagement fits the input cap
+(`input_too_large`), and when a setting is invalid (`invalid_settings`).
+`LEARNING_ENABLED=false` or an empty `TENANT_PACK_DIR` stops it, as for the pilot.
+
+### Caps
+
+- `PROPOSAL_MAX_MODEL_CALLS` (`2`) calls per run, and `PROPOSAL_MAX_INPUT_CHARS`
+  (`40000`) characters of prompt per call. Engagements are packed into calls newest
+  first; those that do not fit are counted in `engagements_not_sent`.
+- Three provider errors in a row stop the run.
+- Replay spends no quota, so the learner's unit ledger is untouched.
+
+### What it writes
+
+`intents/proposals/<run_id>.json`, owner-only and kept out of the pack's own
+history by the pilot's ignore file, with `version: 1` and `format:
+skill_candidates`: `applied: false`, `served: false`, the provider host and model,
+the prompt version, the gates and the allowlist used, each call with its prompt hash
+and outcome, every refusal reason, and each candidate with its id, kind, steps,
+helper, status, prompt hash, model, expiry (`PROPOSAL_EXPIRY_DAYS`, `30`), totals,
+margins and per-engagement evidence (case id, baseline and candidate measures).
+
+### Audit
+
+Each run emits `cortex_xsiam_mcp.learning` events as the learner principal with
+trigger `intents`: `proposals_start`, `proposals_send` before each call (so a failed
+export under `AUDIT_LOG_FAIL_CLOSED` stops the call), `proposals_refused` for each
+dropped reply or refused candidate, `proposals_candidate` for each scored candidate,
+and `proposals_run` at the end, including dry runs and refusals (not when
+`LEARNING_ENABLED=false` or there is no pack, which stop it first). Each carries the
+provider host, model and prompt hash where there is one, never query text, filter
+values, result rows or the reply.
+
+### Later phases
+
+Not built yet: showing candidates in the digest with an accept or reject action for
+admins; serving accepted skills from the gateway, rendered from the structured
+candidate, with versions, evidence, expiry and a one-step revert; replaying them in
+the deploy canary; a scheduled run; automatic promotion for kinds with a high
+accepted rate inside human-set limits; and other artefact types.
 
 ## Serving
 
