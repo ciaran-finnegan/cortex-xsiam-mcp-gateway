@@ -52,6 +52,20 @@ SCRIPT_RUN_TOOL_NAMES: tuple[str, ...] = ("list_endpoint_scripts", "run_endpoint
 SCRIPT_RUN_MODES: tuple[str, ...] = ("incident_response", "threat_hunt")
 # Endpoint file retrieval starts actions on endpoints, so it has the same mode lock as script runs.
 FILE_RETRIEVAL_TOOL_NAMES: tuple[str, ...] = ("retrieve_endpoint_files",)
+# Response actions (isolation, quarantine, hash lists, scans, case and alert updates) change tenant
+# state, so they have the same mode lock. The status tool follows the actions it reports on.
+RESPONSE_ACTION_TOOL_NAMES: tuple[str, ...] = (
+    "isolate_endpoint",
+    "unisolate_endpoint",
+    "quarantine_file",
+    "restore_file",
+    "block_hash",
+    "allow_hash",
+    "scan_endpoint",
+    "update_case",
+    "update_alert",
+    "get_endpoint_action_status",
+)
 
 MAX_NOTES_CHARS = 2000
 MAX_FACT_VALUE_CHARS = 1024
@@ -176,6 +190,7 @@ def hidden_tools_for_mode(mode: str) -> frozenset[str]:
     if mode not in SCRIPT_RUN_MODES:
         hidden.update(SCRIPT_RUN_TOOL_NAMES)
         hidden.update(FILE_RETRIEVAL_TOOL_NAMES)
+        hidden.update(RESPONSE_ACTION_TOOL_NAMES)
     return frozenset(hidden)
 
 

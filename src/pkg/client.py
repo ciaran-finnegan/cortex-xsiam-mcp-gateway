@@ -194,6 +194,10 @@ class PAPIClient(httpx.AsyncClient):
             logger.error(err_msg)
             raise PAPIResponseError(err_msg)
 
+        # Some write endpoints (case/update, issue updates) answer 204 with no body.
+        if response.status_code == 204:
+            return {}
+
         try:
             return response.json()
         except ValueError as e:
