@@ -31,6 +31,7 @@ The stories below keep the first six rows and close the last four.
 | Incident lead | Runs the response and the call, and makes the decisions |
 | Responder | Investigates, contains and recovers |
 | Hunter | Tests hypotheses outside an incident |
+| Detection engineer | Writes, loads and retires SIEM rules |
 | Exercise lead | Runs red and purple team exercises |
 | Report reader | Executive, auditor, regulator or system owner who reads the outputs |
 | Operator | Owns the agent, its access, its cost and its behaviour |
@@ -78,6 +79,7 @@ chat and on the call. Phase 3 adds scheduled hunting and proposals for action.
 | REC-8 | Report reader | Every item marked as observed or inferred and linked to its evidence | Readers can tell fact from judgement | 1 |
 | REC-9 | Incident lead | A log of decisions and actions with owner, time and basis | The response can be reviewed afterwards | 1 |
 | REC-10 | Responder | To correct the record by hand and have the correction stick | The agent does not overwrite what people know | 1 |
+| REC-11 | Responder | One register of indicators, each with type, category, priority, confidence, source, first and last seen and a review date, and a version that shows what changed | Everyone hunts, blocks and shares from the same list | 1 |
 
 ### On the call
 
@@ -108,6 +110,7 @@ chat and on the call. Phase 3 adds scheduled hunting and proposals for action.
 | HUNT-2 | Hunter | A record of what was searched, where and over which window | A null result carries weight | 1 |
 | HUNT-3 | Hunter | Hunts run on a schedule or when new threat intelligence arrives | Coverage does not depend on spare time | 3 |
 | HUNT-4 | Hunter | Confirmed findings turned into draft detections and log-source gap tickets | Each hunt improves detection | 3 |
+| HUNT-5 | Detection engineer | Each indicator in the register checked for alerting in the SIEM: a back-test of how often it would fire, a draft rule with an expiry where it deserves one, and hunt-only handling where it would be noisy | Indicators that matter raise an alert, and the operations team is not flooded with ones that do not | 1 |
 
 ### Exercises
 
