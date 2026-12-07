@@ -1,0 +1,58 @@
+# UNTESTED EXAMPLE. Adapt it before use; nobody has applied this policy.
+# Explained in docs/DEPLOYMENT_EXAMPLES.md.
+#
+# Only the ingress controller (or the AI gateway) may reach the gateway pod, and
+# the pod may only reach DNS and the XSIAM API host. Kubernetes NetworkPolicy
+# matches addresses, not host names, so the XSIAM rule needs the current
+# addresses of your tenant's API host. 203.0.113.0/24 is a documentation range:
+# replace it. If the addresses change often, use a CNI that filters by name or
+# an egress proxy instead.
+#
+# Entra mode also needs to reach login.microsoftonline.com on 443, because the
+# gateway fetches the signing keys from there. Microsoft publishes no short fixed
+# address list for it, so a name-based filter or an egress proxy fits better than
+# an ipBlock. Gateway mode and api_key mode make no such call.
+#
+# A NetworkPolicy takes effect only if the cluster's network plugin enforces it.
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: cortex-gateway
+  namespace: cortex-gateway
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: cortex-gateway
+  policyTypes: ["Ingress", "Egress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ingress-system # replace with your ingress or AI gateway namespace
+      ports:
+        - protocol: TCP
+          port: 8080
+  egress:
+    # DNS
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # The XSIAM API host. The same host takes the audit collector export.
+    - to:
+        - ipBlock:
+            cidr: 203.0.113.0/24
+      ports:
+        - protocol: TCP
+          port: 443
+    # Entra signing keys (entra and entra_or_gateway modes): add a name-based rule
+    # for login.microsoftonline.com:443 with your network plugin, or an egress proxy.

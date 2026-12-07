@@ -4,6 +4,14 @@ This project follows a lightweight changelog format until stable releases begin.
 
 ## Unreleased
 
+- Added documentation only: [Deployment Examples](docs/DEPLOYMENT_EXAMPLES.md)
+  with untested Docker Compose, Kubernetes and AWS ECS on Fargate examples under
+  `docs/examples/deploy/`, an [Upgrading](docs/UPGRADING.md) guide with the
+  behaviour changes since `v0.2.0-alpha.1`,
+  [Reference Architectures](docs/REFERENCE_ARCHITECTURES.md) for direct Entra,
+  an AI gateway and static API keys, and a
+  [Security Review Checklist](docs/SECURITY_REVIEW_CHECKLIST.md). No code or
+  workflow changed.
 - Response action tools, each feature off by default behind its own switch and
   group list, with containment and undo switched separately:
   `isolate_endpoint` (`ENDPOINT_ISOLATION_*`), `unisolate_endpoint`
