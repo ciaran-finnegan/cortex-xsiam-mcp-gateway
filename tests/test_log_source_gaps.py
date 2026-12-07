@@ -133,6 +133,42 @@ async def test_only_the_current_mode_list_is_checked_and_the_cap_applies(monkeyp
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "expected, other_modes",
+    [({}, []), ({"operations": [AUDIT], "threat_hunt": []}, ["operations"])],
+)
+async def test_a_mode_with_no_expected_sources_says_so_instead_of_reading_as_healthy(monkeypatch, expected, other_modes):
+    fake = FakeXsiam(live=(AUDIT,))
+    _install(monkeypatch, fake, [AUDIT], [AUDIT], expected)
+
+    response = await health.dataset_health(_ctx("incident_response"), check_expected=True)
+
+    report = response["expected_sources"]
+    assert response["success"] is True
+    assert report["status"] == "not_configured"
+    assert (report["configured"], report["sources"], report["summary"]) == (0, [], {})
+    assert "incident_response" in report["detail"] and "nothing was checked" in report["detail"]
+    assert "DATASET_HEALTH_EXPECTED_SOURCES" in report["how_to_configure"]
+    assert report["modes_with_expected_sources"] == other_modes
+    # The fixed advice about missing sources would read as a clean bill of health here.
+    assert "not a health result" in response["guidance"] and "missing source" not in response["guidance"]
+    # Nothing is listed, so the tenant is not asked anything and no other mode's entries leak.
+    assert fake.datasets_queried == [] and AUDIT not in json.dumps(response)
+
+
+@pytest.mark.asyncio
+async def test_a_mode_with_expected_sources_reports_that_they_were_checked(monkeypatch):
+    fake = FakeXsiam(live=(AUDIT,))
+    _install(monkeypatch, fake, [AUDIT], [AUDIT], {"incident_response": [AUDIT]})
+
+    response = await health.dataset_health(_ctx("incident_response"), check_expected=True)
+
+    assert response["expected_sources"]["status"] == "checked"
+    assert "how_to_configure" not in response["expected_sources"]
+    assert "missing source" in response["guidance"]
+
+
+@pytest.mark.asyncio
 async def test_unlisted_tenant_is_unknown_not_missing(monkeypatch):
     fake = FakeXsiam()
     _install(monkeypatch, fake, [AUDIT], [GONE], {"incident_response": [GONE]})

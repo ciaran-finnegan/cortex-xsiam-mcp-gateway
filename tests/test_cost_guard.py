@@ -22,6 +22,9 @@ from usecase.dataset_query import QueryTimeframe
 DAY_MS = 86_400_000
 NOW_MS = 1_800_000_000_000
 TIERS = '{"xdr_data":"heavy","amazon_aws_raw":"heavy","acme_alerts":"light","acme_flow_logs":"medium"}'
+# The shipped tier map and catalogue lookup, for tests that check a real dataset's rating.
+DEFAULT_TIERS = type(get_config()).model_fields["cost_guard_dataset_tiers"].default
+REAL_CATALOGUE_VOLUME = cost_guard._catalogue_volume
 
 
 def _ctx(groups=("Security",), principal_id="analyst@example.test", elicit=None):
@@ -88,6 +91,11 @@ def audit_events(monkeypatch):
 
     monkeypatch.setattr(cost_guard, "emit_audit_event", capture)
     return events
+
+
+def _shipped_tiers(monkeypatch):
+    monkeypatch.setattr(get_config(), "cost_guard_dataset_tiers", DEFAULT_TIERS)
+    monkeypatch.setattr(cost_guard, "_catalogue_volume", REAL_CATALOGUE_VOLUME)
 
 
 def _bind_credentials(fetcher, ctx):
@@ -210,6 +218,92 @@ def test_text_scans_add_cost_and_keywords_inside_strings_or_comments_do_not():
 
 
 @pytest.mark.parametrize(
+    "query, window_ms, expected",
+    [
+        # The measured shape: a regex on raw_log over 30 days of a medium-tier audit dataset cost 7.1 units.
+        ('dataset = acme_flow_logs | filter raw_log ~= "sts.*AssumeRole" | fields _time, raw_log | limit 100', 30 * DAY_MS, "heavy"),
+        ('dataset = acme_flow_logs | filter _raw_log contains "AssumeRole" | limit 100', DAY_MS, "medium"),
+        ('dataset = acme_flow_logs | filter _raw_json contains "AssumeRole" | limit 100', 7 * DAY_MS, "medium"),
+        ('dataset = acme_flow_logs | filter _raw_json contains "AssumeRole" | limit 100', 30 * DAY_MS, "heavy"),
+        ('dataset = acme_flow_logs | filter raw_log contains "AssumeRole" | limit 100', 90 * DAY_MS, "extreme"),
+        ('dataset = acme_flow_logs | alter hit = regextract(_raw_log, "arn:[^ ]+") | filter hit != null | limit 100', 30 * DAY_MS, "heavy"),
+        # A dataset neither the catalogue nor the tier map lists takes the default tier (medium), so it is raised too.
+        ('dataset = acme_unlisted_raw | filter raw_json contains "AssumeRole" | limit 100', 30 * DAY_MS, "heavy"),
+        # A light dataset keeps the flat penalty: there is little to scan whatever the window.
+        ('dataset = acme_alerts | filter _raw_log contains "AssumeRole" | limit 100', 30 * DAY_MS, "medium"),
+        # Heavy datasets were already priced; a short window stays heavy and a host filter still narrows the scan.
+        ('dataset = amazon_aws_raw | filter _raw_log contains "AssumeRole" | limit 100', 40 * 60_000, "heavy"),
+        ('dataset = amazon_aws_raw | filter _raw_log contains "AssumeRole" | limit 100', 30 * DAY_MS, "extreme"),
+        ('dataset = xdr_data | filter agent_hostname = "wks-0001" and _raw_log contains "x" | limit 100', 90 * DAY_MS, "heavy"),
+    ],
+)
+def test_raw_text_scans_cost_more_as_the_window_grows_on_medium_and_heavy_datasets(query, window_ms, expected):
+    estimate = cost_guard.estimate_query(cost_guard.parse_query(query), window_ms)
+
+    assert estimate.factors["text_scan"] == "raw_text"
+    assert estimate.cost_class == expected
+
+
+@pytest.mark.parametrize(
+    "reference, raw",
+    [
+        ("raw_log", True),
+        ("_raw_log", True),
+        ("_raw_json", True),
+        ("raw_json", True),
+        ("_raw_xml", True),
+        ("`_raw_log`", True),
+        # A longer name that only contains a raw field's name is some other field.
+        ("draw_log", False),
+        ("x_raw_log", False),
+        ("raw_log_count", False),
+        ("raw_logon_type", False),
+    ],
+)
+def test_raw_text_fields_are_recognised_by_name_whatever_the_dataset(reference, raw):
+    shape = cost_guard.parse_query(f'dataset = acme_flow_logs | filter {reference} contains "x" | limit 5')
+
+    assert shape.text_scan == ("raw_text" if raw else "pattern")
+
+
+@pytest.mark.asyncio
+async def test_a_thirty_day_raw_text_scan_of_cloud_audit_logs_needs_approval(monkeypatch, fetcher, audit_events):
+    _shipped_tiers(monkeypatch)
+    # The incident_response row: approval above 5 units, 10 kept in reserve.
+    monkeypatch.setattr(get_config(), "cost_guard_approval_threshold_units", 5.0)
+    _observe(80.0)
+    query = 'dataset = cloud_audit_logs | filter raw_log ~= "sts.*AssumeRole" | fields _time, raw_log | limit 100'
+
+    estimate = cost_guard.estimate_xql(query, _days(30))
+    with pytest.raises(cost_guard.CostGuardRefusal) as refusal:
+        await cost_guard.prepare_query(_ctx(), query, timeframe=_days(30), result_limit=100, timeout_seconds=60)
+
+    assert estimate.factors["dataset_tier"] == "medium" and estimate.factors["tier_source"] == "catalogue"
+    assert estimate.cost_class == "heavy" and estimate.high_units >= 7.1
+    assert refusal.value.payload["rule"] == "approval_required"
+    assert refusal.value.payload["estimate"]["class"] == "heavy"
+    assert fetcher.fetcher.requests == []
+
+
+def test_auth_logs_is_rated_like_the_endpoint_telemetry_it_is_derived_from(monkeypatch):
+    _shipped_tiers(monkeypatch)
+
+    # The default tier map pins it, like xdr_data and the xdr_* and *_story datasets.
+    assert cost_guard.dataset_tier("auth_logs") == ("heavy", "tier_map")
+    assert cost_guard.dataset_tier("auth_logs")[0] == cost_guard.dataset_tier("xdr_data")[0] == cost_guard.dataset_tier("xdr_story")[0]
+
+    # An operator's own tier map that does not name it still gets heavy from the catalogue volume.
+    monkeypatch.setattr(get_config(), "cost_guard_dataset_tiers", '{"xdr_data":"heavy"}')
+    assert cost_guard.dataset_tier("auth_logs") == ("heavy", "catalogue")
+
+    week = cost_guard.estimate_query(
+        cost_guard.parse_query('dataset = auth_logs | filter auth_identity contains "svc-" | comp count() as n by auth_outcome'),
+        7 * DAY_MS,
+    )
+    assert week.cost_class == "extreme"
+
+
+@pytest.mark.parametrize(
     "plain, pattern, days",
     [
         # A medium dataset.
@@ -234,9 +328,9 @@ def test_pattern_matching_adds_cost_only_to_an_unnarrowed_multi_day_scan_of_a_he
 
     assert matched.score == cost_guard.estimate_xql(plain, _days(days)).score
     assert matched.factors["text_scan"] == "pattern"
-    # Reading raw text still costs on every tier.
+    # Reading raw text still costs on every tier, and more over a long window of a medium or heavy dataset.
     raw = cost_guard.estimate_xql(plain.replace('src = "x"', 'to_json_string(src) = "x"'), _days(days))
-    assert raw.score == matched.score + 2
+    assert raw.score >= matched.score + 2
 
 
 def test_host_scope_requires_a_positive_equality_without_or():
@@ -1565,6 +1659,38 @@ async def test_cached_result_bypasses_refusal_rules(fetcher):
 
 
 # --- Approximate actual units and the seed-estimate start-up warning ---
+
+
+async def _admit(ctx, dataset):
+    return await cost_guard.prepare_query(
+        ctx, f"dataset = {dataset} | fields alert_id | limit 5", timeframe=_days(1), result_limit=5, timeout_seconds=60
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("between", ["newer_reply_priced_by_query_cost", "get_quota_after_the_older_charge", "other_principal"])
+async def test_an_older_overlapping_reply_handled_late_is_never_recorded_as_free(between):
+    # XSIAM finishes the older query (5 units, 95 left), then the newer one (1 unit, 94 left), and
+    # this process handles the newer reply first. Nothing guarantees that the newer reply booked the
+    # older query's units, so the older one is left unmeasured (the engagement records its estimate),
+    # never 0.
+    older_ctx = _ctx()
+    newer_ctx = _ctx(principal_id="second-analyst@example.test") if between == "other_principal" else older_ctx
+    _observe(100.0)
+    older = await _admit(older_ctx, "acme_alerts")
+    newer = await _admit(newer_ctx, "acme_flow_logs")
+    newer_reply = {"remaining_quota": 94.0}
+    if between == "newer_reply_priced_by_query_cost":
+        newer_reply["query_cost"] = 1.0
+    elif between == "get_quota_after_the_older_charge":
+        _observe(95.0)
+
+    newer_quota = (await cost_guard.finish_query(newer_ctx, newer, _success(**newer_reply)))["quota"]
+    older_quota = (await cost_guard.finish_query(older_ctx, older, _success(remaining_quota=95.0)))["quota"]
+
+    assert newer_quota["actual_units"] is not None
+    assert older_quota["actual_units"] is None and older_quota["actual_units_source"] is None
+    assert older_quota["actual_units_approximate"] is False
 
 
 @pytest.mark.asyncio

@@ -1,7 +1,9 @@
+import asyncio
 import inspect
 import json
 import os
 import stat
+from contextlib import contextmanager
 from dataclasses import replace
 
 import pytest
@@ -1022,6 +1024,65 @@ async def test_case_spend_follows_the_case_across_sessions(gateway, monkeypatch,
 
 
 @pytest.mark.asyncio
+async def test_a_budget_refusal_says_what_is_counted_and_splits_recorded_from_held_units(gateway, monkeypatch, tmp_path):
+    monkeypatch.setattr(get_config(), "engagement_store_dir", str(tmp_path / "cases"))
+    monkeypatch.setattr(get_config(), "engagement_mode_policy", json.dumps({"incident_response": {"session_budget_units": 2.5}}))
+    server = gateway(fetcher=QueryFetcher(query_cost=1.25))
+    for index in range(2):
+        async with Client(server) as client:
+            await client.call_tool("set_engagement", {"mode": "incident_response", "case_id": "HUNT-4"})
+            ran = _payload(await client.call_tool("query_dataset", {**BUDGET_QUERY, "fields": [f"f{index}"]}))
+            assert ran["success"] is True
+    async with Client(server) as client:
+        await client.call_tool("set_engagement", {"mode": "incident_response", "case_id": "HUNT-4"})
+        refused = _payload(await client.call_tool("query_dataset", {**BUDGET_QUERY, "fields": ["os"]}))
+
+    # A new session that has spent nothing itself: the budget is the case's, and the message says so.
+    assert refused["rule"] == "budget" and refused["budget_basis"] == "case"
+    assert "session budget is 2.5 units" in refused["message"]
+    assert "counted per case, not per MCP session" in refused["message"]
+    assert "2.5 units are recorded on this case across sessions (case HUNT-4)" in refused["message"]
+    assert "0 more are held by queries still running" in refused["message"]
+    assert (refused["recorded_units"], refused["inflight_units"], refused["spent_units"]) == (2.5, 0.0, 2.5)
+    assert (refused["session_spent_units"], refused["case_spent_units"]) == (0.0, 2.5)
+
+
+@pytest.mark.asyncio
+async def test_a_budget_refusal_in_the_cases_only_session_still_says_the_budget_follows_the_case(gateway, monkeypatch, tmp_path):
+    # One session so far: case and session spend are equal. A new session on the case would start
+    # from the case's spend, so the refusal must say the budget is counted per case.
+    monkeypatch.setattr(get_config(), "engagement_store_dir", str(tmp_path / "cases"))
+    _budget_policy(monkeypatch, 0.5)
+    server = gateway(fetcher=QueryFetcher(query_cost=0.5))
+    async with Client(server) as client:
+        await client.call_tool("set_engagement", {"mode": "operations", "case_id": "BUD-6"})
+        assert _payload(await client.call_tool("query_dataset", BUDGET_QUERY))["success"] is True
+        refused = _payload(await client.call_tool("query_dataset", {**BUDGET_QUERY, "fields": ["os"]}))
+
+    assert (refused["session_spent_units"], refused["case_spent_units"]) == (0.5, 0.5)
+    assert refused["rule"] == "budget" and refused["budget_basis"] == "case"
+    assert "counted per case, not per MCP session" in refused["message"]
+    assert "recorded on this session" not in refused["message"]
+
+
+@pytest.mark.asyncio
+async def test_a_session_budget_refusal_names_the_session_and_the_units_held_in_flight(monkeypatch):
+    monkeypatch.setattr(get_config(), "identity_auth_mode", "none")
+    _budget_policy(monkeypatch, 0.5)
+    ctx = fake_context()
+    query = "dataset = host_inventory | fields {} | limit 1"
+    await cost_guard.prepare_query(ctx, query.format("host_name"), timeframe=API_WINDOW, result_limit=1, timeout_seconds=30)
+    with pytest.raises(cost_guard.CostGuardRefusal) as refused:
+        await cost_guard.prepare_query(ctx, query.format("os"), timeframe=API_WINDOW, result_limit=1, timeout_seconds=30)
+
+    payload = refused.value.payload
+    assert payload["rule"] == "budget" and payload["budget_basis"] == "session"
+    assert "0 units are recorded on this session and 0.5 more are held by queries still running" in payload["message"]
+    assert "case" not in payload["message"]
+    assert (payload["recorded_units"], payload["inflight_units"], payload["spent_units"]) == (0.0, 0.5, 0.5)
+
+
+@pytest.mark.asyncio
 async def test_one_query_sessions_without_query_cost_fill_the_case_budget(gateway, monkeypatch, tmp_path):
     # The #91 pattern on a tenant that reports no query_cost: each stdio process runs one query.
     monkeypatch.setattr(get_config(), "engagement_store_dir", str(tmp_path / "cases"))
@@ -1042,6 +1103,96 @@ async def test_one_query_sessions_without_query_cost_fill_the_case_budget(gatewa
     # later sessions record the measured 1.0-unit quota delta. Nothing records zero.
     assert state["case_spend"]["units"] >= 2.0
     assert state["case_spend"]["query_count"] == len(ran)
+
+
+class ProgressiveTenant:
+    """One tenant's quota shared by every fake gateway process. A query whose text names ``slow_field``
+    is charged part of its cost on submission, waits for ``release``, then is charged the rest."""
+
+    api_key, api_key_id = "test-key", "test-key-id"
+
+    def __init__(self, remaining, *, slow_field, slow_costs, fast_cost):
+        self.remaining, self.slow_field, self.slow_costs, self.fast_cost = remaining, slow_field, slow_costs, fast_cost
+        self.spent, self.started = 0.0, 0
+        self.slow_running, self.release = asyncio.Event(), asyncio.Event()
+
+    def _charge(self, units):
+        self.remaining = round(self.remaining - units, 6)
+        self.spent = round(self.spent + units, 6)
+
+    async def send_request(self, path, data=None, **kwargs):
+        assert path.endswith("start_xql_query/")
+        self.started += 1
+        if self.slow_field in json.dumps(data):
+            before, after = self.slow_costs
+            self._charge(before)
+            self.slow_running.set()
+            await self.release.wait()
+            self._charge(after)
+        else:
+            self._charge(self.fast_cost)
+        return {
+            "reply": {
+                "query_id": f"synthetic-query-{self.started}",
+                "status": "SUCCESS",
+                "number_of_results": 1,
+                "remaining_quota": self.remaining,
+                "results": {"data": [{"host_name": "web-01", "_time": 1}]},
+            }
+        }
+
+
+@contextmanager
+def _gateway_process(state):
+    """Run the body as one gateway process: each process keeps its own quota readings (cost_guard._quota)."""
+    shared = cost_guard._quota
+    outside = dict(shared)
+    shared.clear()
+    shared.update(state)
+    try:
+        yield
+    finally:
+        state.clear()
+        state.update(shared)
+        shared.clear()
+        shared.update(outside)
+
+
+@pytest.mark.asyncio
+async def test_two_gateway_processes_on_one_case_never_record_less_than_the_tenant_spent(gateway, monkeypatch, tmp_path):
+    # Process A runs a slow query that XSIAM charges as it goes. Process B starts while it runs:
+    # B's first quota reading already sits below part of A's spend. Each process must still book
+    # at least its own query's units, so the case never records less than the tenant spent.
+    # Measuring A from a later reading that B left would skip the units A spent before it.
+    monkeypatch.setattr(get_config(), "engagement_store_dir", str(tmp_path / "cases"))
+    tenant = ProgressiveTenant(100.0, slow_field="slow_a", slow_costs=(2.7, 5.3), fast_cost=0.2)
+
+    async def quota_reply(ctx):
+        return {"remaining_quota": tenant.remaining}
+
+    monkeypatch.setattr(cost_guard, "_fetch_quota_reply", quota_reply)
+    server = gateway(fetcher=tenant)
+    process_a, process_b = {}, {}
+    async with Client(server) as client_a, Client(server) as client_b:
+        with _gateway_process(process_a):
+            await client_a.call_tool("set_engagement", {"mode": "incident_response", "case_id": "HUNT-9"})
+            slow = asyncio.create_task(client_a.call_tool("query_dataset", {**BUDGET_QUERY, "fields": ["slow_a"]}))
+            await asyncio.wait_for(tenant.slow_running.wait(), timeout=10)
+        with _gateway_process(process_b):
+            await client_b.call_tool("set_engagement", {"mode": "incident_response", "case_id": "HUNT-9"})
+            fast = _payload(await client_b.call_tool("query_dataset", {**BUDGET_QUERY, "fields": ["fast_b"]}))
+        with _gateway_process(process_a):
+            tenant.release.set()
+            slow = _payload(await asyncio.wait_for(slow, timeout=10))
+            state = _payload(await client_a.call_tool("get_engagement", {}))
+
+    assert tenant.spent == 8.2 and tenant.remaining == 91.8
+    assert slow["success"] is True and fast["success"] is True
+    # A booked at least the 8 units its query cost, B at least its own 0.2.
+    assert slow["quota"]["actual_units"] >= 8.0
+    assert fast["quota"]["actual_units"] >= 0.2
+    assert state["case_spend"]["query_count"] == 2
+    assert state["case_spend"]["units"] >= tenant.spent
 
 
 @pytest.mark.asyncio

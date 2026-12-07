@@ -864,22 +864,23 @@ async def test_declined_prompt_refuses_even_with_an_approval_argument(fetcher, a
 
 
 @pytest.mark.asyncio
-async def test_cancelled_prompt_falls_back_to_the_approval_argument(fetcher, audit_events):
+async def test_cancelled_prompt_never_falls_back_to_the_approval_argument(fetcher, audit_events):
     async def cancel(message, response_type):
         return CancelledElicitation()
 
     without = await _run(_ctx(elicit=cancel), approval=None)
-    assert without["rule"] == "approval_required"
+    assert without["rule"] == "approval_cancelled"
     assert "cancelled" in without["message"]
-    assert without["approval"]["elicitation"] is True
 
-    approved = await _run(_ctx(elicit=cancel), approval="go ahead, analyst")
-    assert approved["success"] is True and approved["approval_method"] == "approval_argument"
-    assert audit_events[-1]["script_run"]["approval_sha256"] == hashlib.sha256(b"go ahead, analyst").hexdigest()
+    # A typed approval cannot stand in for the analyst's answer when the client can ask them.
+    typed = await _run(_ctx(elicit=cancel), approval="go ahead, analyst")
+    assert typed["rule"] == "approval_cancelled"
+    assert RUN_PATH not in fetcher.paths()
+    assert audit_events[-1]["script_run"]["rule"] == "approval_cancelled"
 
 
 @pytest.mark.asyncio
-async def test_unanswered_or_failing_prompt_falls_back_to_the_approval_argument(monkeypatch, fetcher):
+async def test_unanswered_or_failing_prompt_never_falls_back_to_the_approval_argument(monkeypatch, fetcher):
     monkeypatch.setattr(get_config(), "script_run_elicitation_timeout_seconds", 1)
 
     async def never(message, response_type):
@@ -889,9 +890,10 @@ async def test_unanswered_or_failing_prompt_falls_back_to_the_approval_argument(
         raise RuntimeError("client does not implement elicitation")
 
     timed_out = await _run(_ctx(elicit=never), approval=None)
-    assert timed_out["rule"] == "approval_required" and "timeout" in timed_out["message"]
-    assert (await _run(_ctx(elicit=broken), approval=None))["rule"] == "approval_required"
-    assert (await _run(_ctx(elicit=broken), approval="analyst ok"))["success"] is True
+    assert timed_out["rule"] == "approval_cancelled" and "timeout" in timed_out["message"]
+    assert (await _run(_ctx(elicit=broken), approval=None))["rule"] == "approval_cancelled"
+    assert (await _run(_ctx(elicit=broken), approval="analyst ok"))["rule"] == "approval_cancelled"
+    assert RUN_PATH not in fetcher.paths()
 
 
 @pytest.mark.asyncio
@@ -1064,14 +1066,16 @@ async def test_a_refusal_before_approval_registers_nothing(fetcher):
 
 
 @pytest.mark.asyncio
-async def test_cancelled_prompt_still_needs_the_request_shown_first(fetcher):
+async def test_cancelled_prompt_cannot_use_an_approval_registered_without_elicitation(fetcher):
     async def cancel(message, response_type):
         return CancelledElicitation()
 
-    first = await _call(_ctx(elicit=cancel), approval=APPROVAL)
-    assert first["rule"] == "approval_required" and "cancelled" in first["message"]
+    # Shown once to a client without elicitation, then repeated from one that cancels the prompt.
+    assert (await _call())["rule"] == "approval_required"
+    assert (await _call(_ctx(elicit=cancel), approval=APPROVAL))["rule"] == "approval_cancelled"
+    # The cancelled prompt also withdrew the pending approval.
+    assert (await _call(approval=APPROVAL))["rule"] == "approval_required"
     assert RUN_PATH not in fetcher.paths()
-    assert (await _call(_ctx(elicit=cancel), approval=APPROVAL))["success"] is True
 
 
 @pytest.mark.asyncio

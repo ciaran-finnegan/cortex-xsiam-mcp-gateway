@@ -26,8 +26,8 @@ Alpha, release line `v0.2.0-alpha.1` (package `0.2.0a1`). Tools and settings
 can change between releases. Use least-privilege API keys and test in a
 non-production tenant first. Validating identity, policy, the credential broker
 and audit export in such a tenant is the last open alpha item. See the
-[roadmap](docs/ROADMAP.md), [changelog](CHANGELOG.md) and
-[release process](docs/RELEASES.md).
+[roadmap](docs/ROADMAP.md), [changelog](CHANGELOG.md),
+[release process](docs/RELEASES.md) and [upgrading](docs/UPGRADING.md).
 
 ## Tools
 
@@ -53,6 +53,7 @@ check dataset policy.
 | `list_endpoint_scripts`, `run_endpoint_script`, `get_endpoint_script_run` | Off by default. Run an allow-listed script from the XSIAM agent script library on named endpoints and read the capped result. Every run needs an explicit group, a response mode and the analyst's approval. See [endpoint script execution](docs/CONFIGURATION.md#endpoint-script-execution). |
 | `get_case_details`, `get_alert_playbook_run` | Read-only triage. A case's per-alert file, actor and causality hashes, command lines and file artifacts with WildFire verdicts, without spending XQL quota; and the playbook run on an alert, with conditions, the branch taken and the arguments of closing tasks. |
 | `retrieve_endpoint_files` | Off by default. Copy named files off one endpoint to a private directory on the gateway host; the agent gets paths, sizes and SHA-256 only. Needs an explicit group, a response mode and the analyst's approval. See [endpoint file retrieval](docs/CONFIGURATION.md#endpoint-file-retrieval). |
+| `isolate_endpoint`, `unisolate_endpoint`, `quarantine_file`, `restore_file`, `block_hash`, `allow_hash`, `scan_endpoint`, `update_case`, `update_alert`, `get_endpoint_action_status` | Off by default, each feature behind its own switch, with containment and undo switched separately. XSIAM response actions: network isolation and release, file quarantine and restore, hash block and allow lists, malware scans, and case and alert status, resolution and assignee changes; then follow endpoint actions by action id. Each needs an explicit group, a response mode, a reason and the analyst's approval, within per-call and daily caps, a named write credential profile and fail-closed audit. See [response actions](docs/CONFIGURATION.md#response-actions). |
 
 ## Request path
 
@@ -307,7 +308,10 @@ to send identity headers signed with `MCP_GATEWAY_SHARED_SECRET`, and the
 server should only be reachable from it.
 
 Query concurrency, the gateway nonce cache and the `ENGAGEMENT_STORE_DIR` case
-store are per process, so they do not span replicas. See [enterprise deployment](docs/ENTERPRISE_DEPLOYMENT.md) and
+store are per process, so they do not span replicas. See [enterprise deployment](docs/ENTERPRISE_DEPLOYMENT.md),
+[reference architectures](docs/REFERENCE_ARCHITECTURES.md),
+[deployment examples](docs/DEPLOYMENT_EXAMPLES.md), the
+[security review checklist](docs/SECURITY_REVIEW_CHECKLIST.md) and
 [configuration](docs/CONFIGURATION.md).
 
 ## Docker

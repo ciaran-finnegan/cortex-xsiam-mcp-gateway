@@ -61,7 +61,7 @@ this repository.
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `DATASET_CATALOGUE_OVERLAY_PATH` | empty | Path to an operator-authored overlay JSON file. Overlay entries win over built-in entries. An unreadable, oversized, or invalid overlay stops the server at startup. |
-| `DATASET_HEALTH_EXPECTED_SOURCES` | `{}` | JSON object from engagement mode to expected log sources (dataset names or `domain:<catalogue domain>`), checked by `dataset_health(check_expected=true)`. Not writable through any tool. A malformed value is refused at call time. See [Investigation Helpers](INVESTIGATION_HELPERS.md). |
+| `DATASET_HEALTH_EXPECTED_SOURCES` | `{}` | JSON object from engagement mode to expected log sources (dataset names or `domain:<catalogue domain>`), checked by `dataset_health(check_expected=true)`. Not writable through any tool. A malformed value is refused at call time. A mode with no list returns `status: "not_configured"`, not an empty healthy report. See [Investigation Helpers](INVESTIGATION_HELPERS.md). |
 
 See [Dataset Catalogue](DATASET_CATALOGUE.md) for the file format and security
 properties.
@@ -325,7 +325,7 @@ from a score:
 | Heavy dataset with a positive `=`, or an `in` list of at most two values, on a field in `COST_GUARD_PARTITION_FIELDS` | up to 2 window points removed |
 | Heavy dataset with neither filter, over more than a day | +1 |
 | `contains`, `~=`, `regextract`, `regexcapture` on that same un-narrowed scan | +1 |
-| `_raw_log` or `to_json_string(` | +2 |
+| A raw-record field (`_raw_log`, `raw_log`, `_raw_json`, `raw_json`, and `_raw_` / `raw_` followed by `xml`, `data`, `event`, `message`, `msg`, `text` or `payload`) or `to_json_string(` | +2, and on a medium or heavy dataset +1 more for each window point after the first |
 | `join`, `union`, `dedup` / `search` / `call` | +1 each / +2 / +3 |
 
 Scores up to 2 are light, up to 4 medium, up to 6 heavy, and above that
@@ -334,6 +334,17 @@ early-exit sample: it scores its tier and window points minus two and takes no
 selectivity, text-scan, or stage penalties, so a bounded sample of a heavy
 dataset over a day or less is light and the same sample over 90 days is heavy.
 Field discovery and `validate_xql` field checks are such samples.
+
+A raw-record field holds each event's whole text, so reading one, in a filter,
+a regex or the output, scans every byte in the window and no index helps. It is
+recognised by name on any dataset; the name must stand alone, so
+`raw_log_count` is some other field. On a light dataset the penalty is flat. On
+a medium or heavy one it grows with the window, counted after any host or
+partition narrowing: +2 up to 7 days, +3 up to 30 days, +4 up to 90 days and +5
+beyond. A 30-day regex on `raw_log` in `cloud_audit_logs` (medium) therefore
+scores 6, heavy at 2 to 9 units, and needs approval in every mode; it measured
+7.1 units when the earlier flat rule, which also knew only `_raw_log`, had
+rated it medium at up to 2.5.
 Comments and string literals are removed before parsing, so neither can hide or
 fake a stage. A host or partition filter counts only in a filter stage without
 `or`, never under `not`, and only when it compares the field with literals: a
@@ -353,6 +364,13 @@ The dataset tier is the first of: an exact dataset name in
 is installed (`very_high` is heavy, `high` medium, `medium` and `low` light); a
 glob in `COST_GUARD_DATASET_TIERS`; `COST_GUARD_DEFAULT_TIER`. Pin a dataset by
 exact name when its recorded `actual_units` disagree with its catalogue volume.
+`auth_logs` is built from endpoint telemetry and carries its volumes, so it is
+heavy like `xdr_data`, the `xdr_*` datasets and the `*_story` datasets: the
+default tier map pins it and the catalogue lists it as `very_high`, which keeps
+it heavy under an operator's own tier map that does not name it. It used to
+take medium from a catalogue volume of `high`, which rated a 7-day aggregate
+with a `contains` filter and no host filter light (up to 0.5 units); the same
+query is now extreme, and without the `contains` it is heavy.
 
 The points and the default bands were fitted to 880 queries with recorded
 compute units, taken from eight days of one tenant's `xql_query_center_history`.
@@ -396,7 +414,8 @@ the estimate's high bound. With no tenant pack
 gateway warns at start-up and `set_engagement` says so once per session
 (`cost_estimates_notice`). `actual_units_approximate` is true in a result's
 `quota` block when `actual_units` comes from the drop in remaining quota, which
-other gateway processes on the same tenant also move. An entry built only from the
+other gateway processes on the same tenant also move
+(see [Measured cost](#measured-cost)). An entry built only from the
 [history backfill](LEARNING.md#history-backfill) can raise the estimate but not
 lower it. The class, and so the long-running-slot rule, stays the seed class. The estimate's `factors` then carry
 `units_source: "learned"`, the entry id, `learned_scope` (`query_shape` or
@@ -445,7 +464,8 @@ and clients with elicitation never rely on it unless the prompt is cancelled.
 
 A refusal returns `success: false`, `error: "cost_guard"`, a `message` beginning
 "Query not allowed by the cost guard", the `rule` (`approval_required`,
-`approval_declined`, `approval_cap`, `reserve`, or `long_running_slots`), the
+`approval_declined`, `approval_cap`, `reserve`, `long_running_slots`, `budget`
+or `budget_unknown`), the
 `estimate`, `remaining_units`, `reserve_units`, `approval_threshold_units`,
 `mode`, and deterministic `alternatives`, each with its own estimate: the last
 7 days and 24 hours of the window, a host filter when the engagement lists
@@ -457,10 +477,87 @@ check, and dataset policy do not apply. This repository does not define the
 console's own authorization, audit, or cost controls; confirm them separately
 before relying on that alternative.
 
+The mode's `session_budget_units` is enforced with rule `budget`
+([Engagement Modes](ENGAGEMENT_MODES.md#cost-guard-hooks)). Despite the name,
+the budget is not always per MCP session: it is checked against the larger of
+the session's recorded spend and, with `ENGAGEMENT_STORE_DIR` set, the spend
+recorded on the case by every session and gateway process the same principal
+worked it from. Case files are per principal, so two analysts who use one case
+id each have their own case spend and their own budget; nothing here is a
+limit across analysts. The refusal says which ledger applied and gives the
+recorded units and the units held by queries still running separately:
+
+```text
+Query not allowed by the cost guard (budget): the incident_response mode's
+session budget is 25 units; it is counted per case, not per MCP session: 22.8
+units are recorded on this case across sessions (case HUNT-1) and 0.5 more are
+held by queries still running; even the low estimate of 2 units would exceed
+it. ...
+```
+
+The held units are the estimates of this principal's queries still running in
+this gateway process. Queries running in another gateway process are not seen
+until their spend is recorded on the case.
+
+With a case the message says the budget is counted per case even while this
+session is the case's only one, because a new session on the case starts from
+the case's spend. Without a case, or when this session alone has spent more
+than the case shows (after a switch to a new case id), the same message reads "22.8 units are recorded on this session". The payload
+carries `budget_units`, `recorded_units`, `inflight_units` (the held estimates),
+`spent_units` (their sum), `session_spent_units`, `case_spent_units` and
+`budget_basis` (`case` or `session`). A new MCP session on the same case
+therefore starts with the case's spend, not with zero; a new `case_id` starts
+from the session's own spend.
+
+### Measured cost
+
+`actual_units` is XSIAM's `query_cost` when the reply carries one. Most tenants
+report only `remaining_quota`, a tenant-wide figure, so the guard then takes
+the drop since this gateway process's last reading of it
+(`actual_units_source: "remaining_quota_delta"`, `actual_units_approximate:
+true`). The last reading is the newer of a `get_quota` refresh and the
+`remaining_quota` of the last reply this process handled. This assumes a
+reply's `remaining_quota` is the tenant's figure when XSIAM produced the reply.
+
+When that reading is below the reply's figure, for example an older reply
+handled after a newer one from an overlapping query, the guard reports no
+`actual_units` for it, never 0. The engagement log then records the session's
+own drop since its previous reply when there is one, else the estimate's high
+bound, flagged `units_estimated`.
+
+The figure leans towards recording too much:
+
+- Spend by anything else on the tenant between the two readings lands in it:
+  other API clients (playbooks, SOC tooling) and other gateway processes,
+  including processes working the same case. Each process measures from its
+  own last reading, so gateway processes that share a case each book the
+  other's spend: two stdio gateways alternating 1-unit queries record about 2
+  units per query after their first, and a case can reach its budget before
+  the tenant has spent that much. Work one case from one gateway process, or
+  lower `COST_GUARD_QUOTA_STALE_SECONDS` where `get_quota` reports the
+  remaining quota, to narrow the gap.
+- Two queries that overlap in one process are each measured from the reading
+  before their own reply, so they share the drop between them; the split is
+  not exact.
+- An older reply handled after a newer one moves the reading back up, so the
+  next query's drop can include units the newer reply already booked.
+
+One limit can record too little. If XSIAM charges a running query before its
+reply, and a reading lands in between (a `get_quota` refresh for another call,
+or another query's reply priced by its own `query_cost`), the running query is
+measured from that later reading and the part charged before it is missed.
+
+The reserve does not use recorded spend at all. It is checked against this
+process's latest reading of XSIAM's remaining quota, less its own debits and
+in-flight estimates. That reading can be up to
+`COST_GUARD_QUOTA_STALE_SECONDS` old, so the reserve can lag spend by other
+processes and API clients by that long.
+
 Every result carries `quota`: `estimate_units`, `estimate_class`,
 `estimate_band`, `actual_units` (from `query_cost`, else the drop in
-`remaining_quota`), `actual_units_source`, `debited_units` (the estimate held
-against a timed-out query), `session_spent_units`, `cached`, `approved`,
+`remaining_quota`; see [Measured cost](#measured-cost)), `actual_units_source`,
+`actual_units_approximate`, `debited_units` (the estimate held against a
+timed-out query), `session_spent_units`, `cached`, `approved`,
 `approval_method`, and this gateway process's view of the quota position:
 `remaining_units` today (the last XSIAM reading less this process's own debits),
 `remaining_source` (`get_quota` or `query_result`), `remaining_age_seconds` (age
@@ -485,7 +582,7 @@ block, and `get_engagement` reads `get_quota` when the figure is stale.
 | --- | --- | --- |
 | `COST_GUARD_ENABLED` | `true` | Apply the cache and the refusal rules. The timeframe requirement and timeout ceiling apply either way. |
 | `COST_GUARD_UNIT_BANDS` | `{"light":[0.001,0.5],"medium":[0.05,2.5],"heavy":[2,9],"extreme":[5,32]}` | Unit band per class. Decisions use the high bound. |
-| `COST_GUARD_DATASET_TIERS` | `{"xdr_data":"heavy","xdr_*":"heavy","*_story":"heavy","amazon_aws_raw":"heavy","msft_azure_raw":"heavy","google_gcp_*":"heavy","panw_ngfw_traffic_raw":"medium","panw_ngfw_url_raw":"medium","msft_azure_flowlogs_raw":"medium","xql_query_center_history":"light"}` | Dataset name or `*` glob to `light`, `medium`, or `heavy`. Exact names win over globs. |
+| `COST_GUARD_DATASET_TIERS` | `{"xdr_data":"heavy","xdr_*":"heavy","*_story":"heavy","auth_logs":"heavy","amazon_aws_raw":"heavy","msft_azure_raw":"heavy","google_gcp_*":"heavy","panw_ngfw_traffic_raw":"medium","panw_ngfw_url_raw":"medium","msft_azure_flowlogs_raw":"medium","xql_query_center_history":"light"}` | Dataset name or `*` glob to `light`, `medium`, or `heavy`. Exact names win over globs. |
 | `COST_GUARD_DEFAULT_TIER` | `medium` | Tier for datasets the catalogue and tier map do not list. |
 | `COST_GUARD_SELECTIVE_FIELDS` | `agent_hostname,agent_id,endpoint_id,endpoint_name,host_name,hostname` | Fields whose positive equality scopes a heavy dataset to hosts. |
 | `COST_GUARD_PARTITION_FIELDS` | `event_type` | Fields whose positive equality, or `in` list of at most two values, narrows a heavy dataset to a slice of its rows. Empty disables the credit. |
@@ -582,10 +679,14 @@ listing.
 
 ### Approval
 
-With elicitation the gateway asks the analyst directly; a declined prompt
-refuses the run even if an `approval` argument was passed. A cancelled,
-timed-out, or unsupported prompt falls back to the `approval` argument, which
-must be the analyst's own typed words and is stored only as a SHA-256.
+When the client supports elicitation the gateway asks the analyst directly and
+only an accepted prompt approves. A declined prompt refuses the run
+(`approval_declined`); a cancelled, timed-out or failed prompt refuses it too
+(`approval_cancelled`) and never falls back to the `approval` argument, which
+the model could write itself. Either way any pending approval for the request
+is withdrawn. Without elicitation the `approval` argument is required: the
+analyst's own typed words, stored only as a SHA-256. These rules apply to
+endpoint scripts, file retrieval and response actions alike.
 
 The prompt and the `approval_required` refusal show everything, with nothing
 shortened: the script name and uid, every endpoint as `name (id), status`,
@@ -779,6 +880,212 @@ them; the action remains in the XSIAM Action Center. At most 1000 actions are
 held; only those whose files were saved are retired to make room, and when every
 held action is still waiting, new retrievals are refused (`action_capacity`).
 
+## Response actions
+
+Off by default. Nine features add tools that change state in the tenant. Each
+has its own master switch and group list; when a switch is off its tools are
+not registered, not listed, and refused on call. Containment and its undo are
+separate features, so an operator can let a group isolate without letting it
+release, or block hashes without allowing them. See
+[Security Model](SECURITY_MODEL.md#response-actions).
+
+| Feature | Tool | XSIAM call |
+| --- | --- | --- |
+| `ENDPOINT_ISOLATION` | `isolate_endpoint` | `endpoints/isolate` |
+| `ENDPOINT_RELEASE` | `unisolate_endpoint` | `endpoints/unisolate` |
+| `FILE_QUARANTINE` | `quarantine_file` | `endpoints/quarantine` |
+| `FILE_RESTORE` | `restore_file` | `endpoints/restore` |
+| `HASH_BLOCKLIST` | `block_hash` | `hash_exceptions/blocklist` |
+| `HASH_ALLOWLIST` | `allow_hash` | `hash_exceptions/allowlist` |
+| `ENDPOINT_SCAN` | `scan_endpoint` | `endpoints/scan` |
+| `CASE_UPDATE` | `update_case` | `case/update/{case_id}` |
+| `ALERT_UPDATE` | `update_alert` | `issue/{alert_id}`, one request per alert |
+
+`get_endpoint_action_status` (`actions/get_action_status`) is registered while
+any feature that returns an action id is on (isolation, release, quarantine,
+restore, scan), for members of the groups of a feature that is on. It reports
+only actions this gateway process started for the same principal; records are
+in memory, so after a restart use the XSIAM Action Center.
+
+### Prerequisites
+
+When any response feature is on, startup fails unless all of these hold, and
+each call is refused (`audit_required`, `credential_unavailable`) if they stop
+holding:
+
+- `AUDIT_LOG_ENABLED=true` and `AUDIT_LOG_FAIL_CLOSED=true`. Every write emits
+  an audit event before the XSIAM call and is not made if that event cannot be
+  emitted; that guarantee needs fail-closed audit.
+- `XSIAM_CREDENTIAL_BROKER_ENABLED=true` and
+  `RESPONSE_ACTION_CREDENTIAL_PROFILE` set to the `profile_name` (or group key)
+  of a complete entry in `XSIAM_CREDENTIAL_PROFILES`. Every response action,
+  including its lookups and status reads, uses that profile's key, whatever the
+  caller's groups are; the read-only default key is never used. The key needs
+  the response-action, case and issue permissions of the features you turn on,
+  plus read access to endpoints, cases and issues for the approval preview.
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `RESPONSE_ACTION_CREDENTIAL_PROFILE` | empty | Name of the write-capable credential profile used by every response action. Required when any response feature is on. |
+| `RESPONSE_ACTION_DENIED_ENDPOINT_NAMES` | `[]` | JSON list of glob patterns matched case-insensitively against the endpoint name XSIAM reports, for example `["dc*", "*-dc-*"]` for domain controllers. A match, or an endpoint with no name while the list is not empty, refuses `isolate_endpoint`, `quarantine_file` and `restore_file`. Release is not blocked, so a denied endpoint can always be brought back. An invalid value refuses those tools and fails startup. |
+
+### Every call
+
+1. The feature's `<FEATURE>_ENABLED=true`.
+2. `TOOL_ACCESS_POLICY` grants the tool, and the principal is in a group named
+   in `<FEATURE>_GROUPS`. A `*` grant alone is not enough.
+3. The engagement mode is `incident_response` or `threat_hunt`, and the mode
+   policy (`heavy_tools_hidden`) does not hide the tool.
+4. Arguments within the per-call cap and allowlists below, and a `reason`.
+5. The analyst's approval, for every call, under the [approval](#approval)
+   rules: an accepted elicitation prompt where the client supports it,
+   otherwise a typed `approval` on an identical repeat call within 15 minutes.
+6. Room under the feature's `<FEATURE>_DAILY_MAX_ACTIONS` (per principal per UTC
+   day, in memory, reserved before the pre-call audit event).
+
+Response action writes, `run_endpoint_script` and `retrieve_endpoint_files`
+are refused in `batch` input, where a call and its own approval could sit in
+one file.
+
+`SCRIPT_RUN_API_TIMEOUT_SECONDS` is the deadline for each XSIAM call. A call
+that may have reached XSIAM but whose answer is lost is reported with
+`executed: "unknown"`; check XSIAM before trying again.
+
+Example for a `Security` group with every feature on:
+
+```bash
+TOOL_ACCESS_POLICY='{"Security": ["*"]}'
+AUDIT_LOG_ENABLED=true
+AUDIT_LOG_FAIL_CLOSED=true
+XSIAM_CREDENTIAL_BROKER_ENABLED=true
+XSIAM_CREDENTIAL_PROFILES='{"Security": {"api_key_env": "XSIAM_RESPONDER_KEY", "api_key_id_env": "XSIAM_RESPONDER_KEY_ID", "profile_name": "responder"}}'
+RESPONSE_ACTION_CREDENTIAL_PROFILE=responder
+RESPONSE_ACTION_DENIED_ENDPOINT_NAMES='["dc*"]'
+ENDPOINT_ISOLATION_ENABLED=true
+ENDPOINT_ISOLATION_GROUPS=Security
+ENDPOINT_RELEASE_ENABLED=true
+ENDPOINT_RELEASE_GROUPS=Security
+FILE_QUARANTINE_ENABLED=true
+FILE_QUARANTINE_GROUPS=Security
+FILE_RESTORE_ENABLED=true
+FILE_RESTORE_GROUPS=Security
+HASH_BLOCKLIST_ENABLED=true
+HASH_BLOCKLIST_GROUPS=Security
+HASH_ALLOWLIST_ENABLED=true
+HASH_ALLOWLIST_GROUPS=Security
+ENDPOINT_SCAN_ENABLED=true
+ENDPOINT_SCAN_GROUPS=Security
+CASE_UPDATE_ENABLED=true
+CASE_UPDATE_GROUPS=Security
+ALERT_UPDATE_ENABLED=true
+ALERT_UPDATE_GROUPS=Security
+```
+
+### Endpoint isolation and release
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `ENDPOINT_ISOLATION_ENABLED` | `false` | Master switch for `isolate_endpoint`. |
+| `ENDPOINT_ISOLATION_GROUPS` | empty | Comma-separated groups allowed, in addition to `TOOL_ACCESS_POLICY`. Empty grants nobody. |
+| `ENDPOINT_ISOLATION_MAX_ENDPOINTS` | `1` | Endpoints per call; valid range 1-10. |
+| `ENDPOINT_ISOLATION_DAILY_MAX_ACTIONS` | `5` | Calls per principal per UTC day. `0` blocks every call. |
+| `ENDPOINT_RELEASE_ENABLED` | `false` | Master switch for `unisolate_endpoint`. |
+| `ENDPOINT_RELEASE_GROUPS` | empty | Comma-separated groups allowed. Empty grants nobody. |
+| `ENDPOINT_RELEASE_MAX_ENDPOINTS` | `1` | Endpoints per call; valid range 1-10. |
+| `ENDPOINT_RELEASE_DAILY_MAX_ACTIONS` | `5` | Calls per principal per UTC day. |
+
+Before approval the gateway reads each endpoint and shows its name, platform,
+last-seen time, users (at most five) and isolation state. It refuses an
+endpoint already in the requested state (`already_in_state`), one with an
+isolation change pending (`isolation_pending`), and one whose `is_isolated`
+value it does not recognise (`isolation_state_unknown`).
+
+### File quarantine and restore
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `FILE_QUARANTINE_ENABLED` | `false` | Master switch for `quarantine_file`. |
+| `FILE_QUARANTINE_GROUPS` | empty | Comma-separated groups allowed. Empty grants nobody. |
+| `FILE_QUARANTINE_MAX_ENDPOINTS` | `10` | Endpoints per call; valid range 1-100. |
+| `FILE_QUARANTINE_DAILY_MAX_ACTIONS` | `10` | Calls per principal per UTC day. |
+| `FILE_RESTORE_ENABLED` | `false` | Master switch for `restore_file`. |
+| `FILE_RESTORE_GROUPS` | empty | Comma-separated groups allowed. Empty grants nobody. |
+| `FILE_RESTORE_DAILY_MAX_ACTIONS` | `10` | Calls per principal per UTC day. `restore_file` always names exactly one endpoint, never the "every endpoint" form. |
+
+`file_hash` must be SHA-256. `file_path` follows the file retrieval path rules
+(exact, canonical, absolute), must match each endpoint's platform, and is
+refused (`path_denied`) when it matches the file retrieval deny list (the
+built-in list plus `FILE_RETRIEVAL_DENIED_PATHS`), so registry hives,
+`ntds.dit`, key stores and the like cannot be quarantined.
+
+### Hash block and allow lists
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `HASH_BLOCKLIST_ENABLED` | `false` | Master switch for `block_hash`. |
+| `HASH_BLOCKLIST_GROUPS` | empty | Comma-separated groups allowed. Empty grants nobody. |
+| `HASH_BLOCKLIST_MAX_HASHES` | `10` | SHA-256 hashes per call after de-duplication; valid range 1-100. |
+| `HASH_BLOCKLIST_DAILY_MAX_ACTIONS` | `10` | Calls per principal per UTC day. |
+| `HASH_ALLOWLIST_ENABLED` | `false` | Master switch for `allow_hash`. |
+| `HASH_ALLOWLIST_GROUPS` | empty | Comma-separated groups allowed. Empty grants nobody. |
+| `HASH_ALLOWLIST_MAX_HASHES` | `10` | SHA-256 hashes per call; valid range 1-100. |
+| `HASH_ALLOWLIST_DAILY_MAX_ACTIONS` | `10` | Calls per principal per UTC day. |
+
+The reason is stored as the list entry's comment in XSIAM. Only an explicit
+`true` from XSIAM counts as applied. XSIAM's public API has no lookup of a
+WildFire verdict by hash alone, so the tools take an optional `case_id`: the
+approval prompt then shows each file's name and WildFire verdict from that
+case's file artifacts (`incidents/get_incident_extra_data`), and says
+`not found` plainly for a hash the case does not hold or when no case is given.
+
+### Endpoint scan
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `ENDPOINT_SCAN_ENABLED` | `false` | Master switch for `scan_endpoint`. |
+| `ENDPOINT_SCAN_GROUPS` | empty | Comma-separated groups allowed. Empty grants nobody. |
+| `ENDPOINT_SCAN_MAX_ENDPOINTS` | `10` | Endpoints per call; valid range 1-100. The gateway always sends a named endpoint list, never `"all"`. |
+| `ENDPOINT_SCAN_DAILY_MAX_ACTIONS` | `10` | Calls per principal per UTC day. |
+
+### Case updates
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `CASE_UPDATE_ENABLED` | `false` | Master switch for `update_case`. |
+| `CASE_UPDATE_GROUPS` | empty | Comma-separated groups allowed. Empty grants nobody. |
+| `CASE_UPDATE_ALLOWED_FIELDS` | all | Comma-separated subset of `status`, `resolve_reason`, `comment`, `assignee`. Any other name is refused at startup. |
+| `CASE_UPDATE_ALLOWED_STATUSES` | `New,In Progress,Resolved` | Statuses accepted. You may narrow the list or add a tenant's custom status (letters, digits, space, `_`, `.`, `-`, at most 64 characters). |
+| `CASE_UPDATE_ALLOWED_RESOLVE_REASONS` | XSIAM's six | `Resolved - Known Issue`, `Resolved - Duplicate Case`, `Resolved - False Positive`, `Resolved - Other`, `Resolved - True Positive`, `Resolved - Security Testing`. Narrow or add as for statuses. |
+| `CASE_UPDATE_DAILY_MAX_ACTIONS` | `50` | Calls per principal per UTC day. |
+
+One case per call. `status` maps to `status_progress`, `resolve_reason` to
+`resolve_reason`, `comment` to `resolve_comment` and `assignee` (an email
+address) to `assigned_user`. `Resolved` needs a `resolve_reason`; a reason or
+comment without `Resolved` is refused. Severity, notes, team and custom fields
+are never sent. The approval prompt shows the case's current name, status,
+severity and assignee, read with `incidents/get_incident_extra_data`.
+
+### Alert updates
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `ALERT_UPDATE_ENABLED` | `false` | Master switch for `update_alert`. |
+| `ALERT_UPDATE_GROUPS` | empty | Comma-separated groups allowed. Empty grants nobody. |
+| `ALERT_UPDATE_ALLOWED_FIELDS` | all | Comma-separated subset of `status`, `resolve_reason`, `comment`. |
+| `ALERT_UPDATE_ALLOWED_STATUSES` | `New,In Progress,Resolved` | As for cases. |
+| `ALERT_UPDATE_ALLOWED_RESOLVE_REASONS` | XSIAM's ten | `Resolved - Threat Handled`, `Known Issue`, `Duplicate Issue`, `False Positive`, `Other`, `True Positive`, `Security Testing`, `Risk Accepted`, `Fixed`, `Dismissed` (each prefixed `Resolved - `). |
+| `ALERT_UPDATE_MAX_ALERTS` | `10` | Alerts per call; valid range 1-100. |
+| `ALERT_UPDATE_DAILY_MAX_ACTIONS` | `50` | Calls per principal per UTC day. |
+
+Before approval the gateway reads each alert with `issue/search` (filter on
+`id`) and shows its name, severity, current status and hosts (`asset_names`);
+an id XSIAM does not return is refused (`alert_unknown`). XSIAM's issue update
+API takes one alert per request and has no assignee field, so `update_alert`
+sets status, resolution reason (`status_resolution_reason`) and comment
+(`status_resolution_comment`) only. The gateway sends one request per alert in
+order and stops at the first failure; each alert is reported as `updated`,
+`rejected`, `unknown` or `not_sent`.
+
 ## XSIAM Credential Broker
 
 The gateway does not dynamically create per-user XSIAM API keys. Instead, set
@@ -870,7 +1177,9 @@ policy that covers the facts they revert.
 Read only by `python -m intents`, never by the gateway or the learner. See
 [Learning](LEARNING.md#intent-labelling-pilot). `TENANT_PACK_DIR` and
 `LEARNING_ENABLED` apply too. There is no default provider: with the first three
-unset, `python -m intents label` refuses to run.
+unset, `python -m intents label` refuses to run. `INTENT_PROVIDER_KIND=bedrock`
+needs only `INTENT_PROVIDER_MODEL`, see
+[Amazon Bedrock](LEARNING.md#amazon-bedrock).
 
 | Variable | Default | Description |
 | --- | --- | --- |
@@ -880,8 +1189,26 @@ unset, `python -m intents label` refuses to run.
 | `INTENT_PROVIDER_AUTH_HEADER` | `Authorization` | Header for the credential. `Authorization` sends `Bearer <key>`; any other header sends the key as written. |
 | `INTENT_PROVIDER_EXTRA_BODY` | `{}` | JSON object merged into each request, for example `{"max_tokens": 800}`. Cannot replace `model` or `messages`. |
 | `INTENT_PROVIDER_TIMEOUT_SECONDS` | `120` | Read timeout per call. |
+| `INTENT_PROVIDER_KIND` | `chat_completions` | Adapter: `chat_completions` (the settings above) or `bedrock` (Amazon Bedrock Converse API). With `bedrock`, `INTENT_PROVIDER_ENDPOINT` and `INTENT_PROVIDER_API_KEY` must be empty, `INTENT_PROVIDER_MODEL` must be an Anthropic Claude model or inference profile id such as `au.anthropic.claude-opus-5-5` (ARNs are refused), and `INTENT_PROVIDER_EXTRA_BODY` may hold only `max_tokens` (default `4096`), `temperature`, `top_p` and `stop_sequences`. |
+| `INTENT_BEDROCK_REGION` | `ap-southeast-2` | Bedrock region. The endpoint follows from it; there is no URL setting. |
+| `INTENT_BEDROCK_ROLE_ARN` | empty | Optional IAM role to assume for Bedrock calls. Source credentials come from the default chain (the ECS task role, for example); no static key is configured. Assumed on the first call and refreshed before it expires. |
+| `INTENT_BEDROCK_SESSION_NAME` | `cortex-xsiam-intents` | Role session name, visible in CloudTrail in the role's account. 2 to 64 characters of `A-Za-z0-9+=,.@_-`. |
 | `INTENT_KEEP_LITERALS` | `ip,host` | Literal types sent as written: `ip`, `host`, `user`, `email`, `hash`, `uuid`, `number`, `duration`, `time`, `term`. All others become type tokens. Adding `term` sends free-text search terms, which can hold anything a person typed. |
 | `INTENT_SESSION_GAP_MINUTES` | `30` | Time between two of a person's queries that starts a new session. |
+
+### Skill Proposals
+
+Read only by `python -m intents propose`, which uses the provider settings above. See
+[Learning](LEARNING.md#skill-proposals). The floors stop a gate being switched off
+by setting it to zero.
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `PROPOSAL_MIN_ENGAGEMENTS` | `5` | Recorded engagements with cached results needed before anything is sent, and engagements a candidate must be replayed on to pass. 2 to 100. |
+| `PROPOSAL_MIN_MARGIN` | `0.1` | Fraction by which a candidate must beat the recorded totals on at least one of facts reached, units or cache misses. 0.01 to 1. |
+| `PROPOSAL_MAX_MODEL_CALLS` | `2` | Model calls per run. 1 to 20. |
+| `PROPOSAL_MAX_INPUT_CHARS` | `40000` | Largest prompt (system and user text) per call. Engagements that do not fit are left out and counted. 4000 to 400000. |
+| `PROPOSAL_EXPIRY_DAYS` | `30` | Days until a stored candidate expires. 1 to 180. |
 
 ## Example `.env`
 
