@@ -109,7 +109,13 @@ _VOLUME_TIERS = {"low": "light", "medium": "light", "high": "medium", "very_high
 _SAMPLE_STAGES = frozenset({"dataset", "preset", "datamodel", "config", "fields", "limit"})
 _ROW_SHAPING_STAGES = frozenset({"fields", "sort", "limit", "dedup"})
 
-_RAW_TEXT_RE = re.compile(r"\b_raw_log\b|\bto_json_string\s*\(", re.IGNORECASE)
+# Fields that hold a record's whole text (_raw_log, raw_log, _raw_json and the like), and the
+# function that turns an object into one. Reading one outside an early-exit sample is a raw-text
+# scan whatever the dataset. The name must stand alone: raw_log_count is some other field.
+_RAW_TEXT_RE = re.compile(
+    r"(?<!\w)_?raw_(?:log|json|xml|data|event|message|msg|text|payload)\b|\bto_json_string\s*\(",
+    re.IGNORECASE,
+)
 _PATTERN_RE = re.compile(r"\bcontains\b|~=|\bregextract\s*\(|\bregexcapture\s*\(", re.IGNORECASE)
 _DATASET_EQ_RE = re.compile(r"(?<![\w.])(?:dataset|preset)\s*=\s*([A-Za-z_][A-Za-z0-9_]*)", re.IGNORECASE)
 _DATASET_IN_RE = re.compile(r"(?<![\w.])dataset\s+in\s*\(([^)]*)\)", re.IGNORECASE)
@@ -410,12 +416,18 @@ def estimate_query(shape: QueryShape, window_ms: int) -> CostEstimate:
         # a day, and only there does pattern matching add cost: measured units for a contains or
         # regex on a narrowed scan, or on a light or medium dataset, match the same query without it.
         unnarrowed = tier == "heavy" and narrowing == 0 and window_points > 0
+        scan_points = max(window_points - narrowing, 0)
         text_points = _TEXT_SCAN_POINTS.get(shape.text_scan or "", 0)
         if shape.text_scan == "pattern" and not unnarrowed:
             text_points = 0
+        elif shape.text_scan == "raw_text" and tier != "light":
+            # A raw-text scan reads every byte in the window, so on a medium or heavy dataset its
+            # cost follows the window: each window point after the first counts once more. A
+            # 30-day regex on raw_log in a medium audit dataset measured 7.1 units.
+            text_points += max(scan_points - 1, 0)
         score = (
             tier_points
-            + max(window_points - narrowing, 0)
+            + scan_points
             + (1 if unnarrowed else 0)
             + text_points
             + sum(_STAGE_POINTS[stage] for stage in stage_hits)
@@ -1234,16 +1246,42 @@ class _BudgetSpend:
 
     @property
     def scope(self) -> str:
-        return "case" if self.case_units is not None and self.case_units > self.session_units else "session"
+        """The ledger the budget is counted on: the case whenever there is one and it is not below the session.
+
+        With one session on a case the two are equal, and the budget still follows the case: a new
+        session on the same case starts from the case's spend, so the message must not say "session".
+        """
+        return "case" if self.case_units is not None and self.case_units >= self.session_units else "session"
+
+    @property
+    def recorded_units(self) -> float:
+        """Spend already written to the ledger the budget is counted on, without queries in flight."""
+        return round(max(self.session_units, self.case_units or 0.0), 6)
 
     @property
     def spent_units(self) -> float:
-        return round(max(self.session_units, self.case_units or 0.0) + self.inflight_units, 6)
+        return round(self.recorded_units + self.inflight_units, 6)
+
+    def describe(self, mode: str) -> str:
+        """Say what the budget counts: the ledger, the units recorded on it, and the units held in flight."""
+        if self.scope == "case":
+            ledger = (
+                "it is counted per case, not per MCP session: "
+                f"{self.recorded_units:g} units are recorded on this case across sessions"
+                + (f" (case {self.case_id})" if self.case_id else "")
+            )
+        else:
+            ledger = f"{self.recorded_units:g} units are recorded on this session"
+        return (
+            f"the {mode} mode's session budget is {self.budget_units:g} units; {ledger} and "
+            f"{self.inflight_units:g} more are held by queries still running"
+        )
 
     def details(self) -> dict[str, Any]:
         return {
             "budget_units": self.budget_units,
             "spent_units": self.spent_units,
+            "recorded_units": self.recorded_units,
             "session_spent_units": self.session_units,
             "case_spent_units": self.case_units,
             "inflight_units": self.inflight_units,
@@ -1311,7 +1349,10 @@ async def _refuse_budget_unknown(context: _RefusalContext, scope: str, error: Ex
 async def _check_budget(context: _RefusalContext, spend: _BudgetSpend | None, *, final: bool = False) -> bool:
     """Apply the mode's session budget. Returns True when the query may run only with approval.
 
-    Recorded spend plus in-flight estimates is ``spent``. A query whose low estimate would take
+    Recorded spend plus in-flight estimates is ``spent``. Recorded spend is the larger of the
+    session's and the case's, so with a case store the budget follows the case across sessions
+    and gateway processes; the refusal says which ledger applied and gives the recorded and the
+    in-flight units separately. A query whose low estimate would take
     ``spent`` past the budget, or that arrives with the budget used up, is refused (rule
     ``budget``) and approval cannot override that. A query whose low estimate fits but whose high
     estimate would not needs approval, so an extreme query can still run with approval inside the
@@ -1323,10 +1364,7 @@ async def _check_budget(context: _RefusalContext, spend: _BudgetSpend | None, *,
         return False
     estimate = context.ticket.estimate
     budget, spent = spend.budget_units, spend.spent_units
-    where = (
-        f"the {context.policy.mode} mode's session budget is {budget:g} units and {spent:g} are recorded on this "
-        f"{spend.scope} or held by queries still running"
-    )
+    where = spend.describe(context.policy.mode)
     if spent >= budget or spent + estimate.low_units > budget:
         await context.refuse(
             "budget",

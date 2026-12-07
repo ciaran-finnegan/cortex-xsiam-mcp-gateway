@@ -1695,7 +1695,7 @@
         "login",
         "identity"
       ],
-      "volume": "high"
+      "volume": "very_high"
     },
     {
       "match": "login_logs",

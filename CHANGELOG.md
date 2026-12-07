@@ -4,6 +4,38 @@ This project follows a lightweight changelog format until stable releases begin.
 
 ## Unreleased
 
+- Cost guard fixes found in a full day of use through several stdio gateways on one case:
+  - Gateway processes that share a case each measure a query's cost from their
+    own last quota reading, so each books the other's spend and the case can
+    record more than the tenant used (22.8 units against about 10). This is
+    now documented as a known limit under "Measured cost" in
+    `docs/CONFIGURATION.md`; it records too much, never too little. An older
+    overlapping reply handled after a newer one is left unmeasured and recorded
+    at its estimate, never at 0.
+  - Raw-record fields are recognised by name on every dataset (`raw_log`,
+    `_raw_log`, `_raw_json` and similar, not only `_raw_log`), and on a medium
+    or heavy dataset the raw-text penalty grows with the window. A 30-day regex
+    on `raw_log` in `cloud_audit_logs` is now heavy (2 to 9 units, approval
+    needed) instead of medium (up to 2.5); it measured 7.1.
+  - `auth_logs` is heavy, like `xdr_data`: pinned in the default
+    `COST_GUARD_DATASET_TIERS` and `very_high` in the catalogue. An
+    operator-set tier map is not changed by the new default.
+  - A `budget` refusal says which ledger the budget is counted on ("recorded
+    on this case across sessions", whenever a case is set and its spend is not
+    below the session's, or "recorded on this session") and gives recorded and
+    in-flight units separately (`recorded_units`, `inflight_units`). Rule
+    values are unchanged.
+  - `dataset_health(check_expected=true)` returns `status: "not_configured"`
+    with how to configure the list when the mode has no expected sources,
+    instead of an empty report.
+- Added documentation only: [Deployment Examples](docs/DEPLOYMENT_EXAMPLES.md)
+  with untested Docker Compose, Kubernetes and AWS ECS on Fargate examples under
+  `docs/examples/deploy/`, an [Upgrading](docs/UPGRADING.md) guide with the
+  behaviour changes since `v0.2.0-alpha.1`,
+  [Reference Architectures](docs/REFERENCE_ARCHITECTURES.md) for direct Entra,
+  an AI gateway and static API keys, and a
+  [Security Review Checklist](docs/SECURITY_REVIEW_CHECKLIST.md). No code or
+  workflow changed.
 - Response action tools, each feature off by default behind its own switch and
   group list, with containment and undo switched separately:
   `isolate_endpoint` (`ENDPOINT_ISOLATION_*`), `unisolate_endpoint`
