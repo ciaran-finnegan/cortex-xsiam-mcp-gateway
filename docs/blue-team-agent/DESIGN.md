@@ -408,8 +408,9 @@ The service refuses:
 - a stopping label, an acceptance or a correction with no approval bound to
   that item and its revision;
 - a `stands` verdict that cites no check that ran fresh after the finding was
-  filed and returned a result. A result served from the gateway's cache is a
-  second read of old evidence and does not count;
+  filed and returned a result. For an item marked for re-test, the check has
+  to follow the mark. A result served from the gateway's cache is a second
+  read of old evidence and does not count;
 - a roster change that no approver confirmed;
 - a change that names a revision of an item that is no longer current. The
   caller reads again and retries;
@@ -437,8 +438,14 @@ design treats it as one (decision 15).
 - Findings, events, labels and registers are shared with the whole roster.
 - Captured rows keep the name of their source dataset. The service returns
   them only to a principal whose gateway grants cover that dataset, and the
-  others see the pointer (assumption: the record service can read the
-  gateway's dataset policy).
+  others see the pointer. The gateway decides a grant from the principal's
+  groups (`src/usecase/log_policy.py`), and the record service does the same
+  on every read. It takes the reader's groups from the authenticated identity
+  of that call and the policy from the gateway. It takes neither from a tool
+  argument nor from a list stored when the rows were captured. A change to a
+  person's groups therefore applies to their next read. It does not take back
+  rows they have already read (assumption: the record service can read the
+  gateway's dataset policy and sees the same groups the gateway does).
 - Rendered files in the case folder hold the same data as the record, so the
   folder's permissions have to match the roster. Where they cannot, the
   service serves the views and writes none to a shared folder.
@@ -549,6 +556,13 @@ person still reads the verdict for the classes that matter.
 
 The last four labels need a person because each one stops work on the entity.
 A session or agent proposes them with evidence (REC-2, REC-10).
+
+The verdict rows apply from the stage that builds `add_verdict`, which is a
+stage 1b part. Until then no item needs a verdict and none can be given. A
+person accepts every finding on its evidence, the label `compromised`
+included, and each view marks such an item as accepted without a verdict. How
+many of those items are later corrected is the measure that decides whether
+the verdict part is built.
 
 A person-only act needs an approval boundary that a session cannot cross.
 Signing the same person in twice is not one. A command-line tool under the
@@ -668,13 +682,17 @@ applies to entities opened after it, unless a person asks for older ones to
 be filled in. A closed lead does not pass for a check that succeeded.
 
 When a finding is retracted or a piece of evidence is withdrawn, the record
-service walks the provenance links and marks every event, relationship, link
-and label that rests on it for re-test (AUT-6). A marked item keeps its state
-and shows the mark in every view and graph read. The disclosure view and
-reports for outside readers leave it out until a re-test clears the mark. A
-new verdict or a person's approval of the item clears it. In phase 1 a session
-runs `gaps()` and the re-tests when asked or when a playbook says to. In
-phase 2 a timer does.
+service walks the provenance links and marks every finding, event,
+relationship, link and label that rests on it for re-test (AUT-6). A marked
+item keeps its state and shows the mark in every view and graph read. The
+disclosure view and reports for outside readers leave it out until the mark is
+cleared. Two things clear it: a `stands` verdict that cites a check which ran
+fresh after the mark was set, or a person's approval of the item at its
+current revision. A check that ran before the mark does not count, whenever
+its verdict arrives. A `conflict` or `unsupported` verdict keeps the mark, and
+a person decides whether to retract the item. In phase 1 a session runs
+`gaps()` and the re-tests when asked or when a playbook says to. In phase 2 a
+timer does.
 
 The record stays in one relational store. Its nodes are entities, events,
 findings and evidence items, with no node per log row, so one incident is
@@ -857,6 +875,10 @@ sequenceDiagram
 | Report | Fills the situation report from the record and reads the re-rendered timeline and attack path | `situation-report`; `summary`, `render`, `check_report` | The structural report check, and state marks on every item |
 | Hand over | Writes the handover note. The next responder starts a new session, which reads the summary, open leads and `gaps()`. | `handover`, `sweep` | State is in the record, so the new session needs no chat history |
 
+The table shows the toolkit with every stage 1b part built. Stage 1a runs the
+same stages on its own tools, with the fallbacks set out under
+[playbooks](#playbooks-are-skills).
+
 ### Record tools
 
 Writes are typed, capped and audited with the principal and case id. A write
@@ -944,6 +966,19 @@ and `issues.py`). The playbooks call them from the main session only, to find
 a case. That is an instruction and not a control, so a bounded wrapper in the
 gateway comes before either tool is given to a subagent or an unattended run.
 
+A playbook uses a record read only where that read is built, and it states
+what it does without one, so no stage calls a tool it lacks. `gaps()`,
+`dependants`, `neighbours` and `provenance` are stage 1b parts.
+
+- Until `gaps()` is built, `handover` and `sweep` take the open leads and the
+  entities marked `needs investigation` from `list_items`, and the session
+  compares each entity with the checklist in its playbook text.
+- Until `dependants` is built, `sweep` re-tests the items a person names.
+- Until `neighbours` is built, the session writes a subagent's brief by hand
+  from `list_items`.
+- Until `provenance` is built, a verifier is handed the finding and its
+  evidence ids.
+
 In stage 0 the playbooks write findings with `record_fact` and read them back
 with `get_engagement_log`. From stage 1a they write to the record service in
 its place. Other read-only source servers are added one at a time, for state
@@ -989,7 +1024,7 @@ what is lost. Three clients were checked against their documentation on
 | --- | --- | --- | --- | --- | --- |
 | MCP tools from a local or remote server | The gateway and the record service | Yes | Yes | Yes | None. This is the floor. |
 | MCP server instructions | The `record-basics` rules at connection | Not confirmed | Not checked. This gateway already relies on them. | Yes | The same text in the client's project instruction file, which the server cannot check was loaded |
-| Agent Skills folders | Playbooks | Yes, in `.kiro/skills/` | Yes, in `.claude/skills/` | Yes, in `.agents/skills` | `get_playbook` returns the same text as guidance. It cannot limit tools or give a role its own context. |
+| Agent Skills folders | Playbooks | Yes, in `.kiro/skills/` | Yes, in `.claude/skills/` | Yes, in `.agents/skills` | The playbook text loaded as a project file or pasted in. `get_playbook` serves the same text once it is built, with the second client. Either way it is guidance, and it cannot limit tools or give a role its own context. |
 | MCP prompts | Starting a playbook by name | Yes, from the `#` mention list | Yes, listed as commands | Not confirmed | Ask for the playbook in words |
 | Subagents with their own context | The three roles, in parallel | Yes, each with its own context. A custom agent's `tools` list limits its subagent. MCP servers are shared with the main agent. | Yes, each with a fresh context. A definition can list tools and MCP servers. | Yes, each in its own thread. A custom agent inherits the session's MCP servers and its file cannot change them. | A second session for each role, briefed and coordinated by hand |
 | Hooks around tool calls | Result capture, prompt count, audit of other tools | Yes. A post-tool hook receives the tool result. | Yes. A hook receives the tool result and also runs inside subagents. | Yes. A hook receives the MCP result. | Pointers only, no audit of other tools, and prompts counted by hand from the transcript |
@@ -1001,8 +1036,8 @@ in organisations with zero data retention.
 
 Role definitions, hooks and the session profile have no common format, so each
 supported client needs its own small set of files. Phase 1 supports one
-client and one version first, with its permissions and storage paths tested,
-and writes those files by hand. A second client is tested by hand before any
+client and one version first, one that has skill folders, with its permissions
+and storage paths tested, and writes those files by hand. A second client is tested by hand before any
 generator is built (decision 7).
 
 Sources: Kiro [MCP](https://kiro.dev/docs/mcp/usage),
@@ -1076,7 +1111,7 @@ followed.
 | --- | --- | --- |
 | File a false event, link or label proposal | The schema. Evidence has to exist in this case. The item enters as proposed and shows as such. | A false item that cites a real, unrelated query stays proposed until a verifier or a person reads it |
 | Mark an entity `cleared` or `contained`, or accept its own finding | The approval boundary. No argument is accepted in its place. | A person who approves without reading. On a trial that uses elicitation, a client set to answer it from a hook. |
-| Mark an entity `compromised` | A `stands` verdict that cites a later fresh check | The same session can file the claim and the verdict. The cost is wasted work on that entity. |
+| Mark an entity `compromised` | A `stands` verdict that cites a later fresh check. Before the verdict part is built, a person's acceptance. | The same session can file the claim and the verdict. The cost is wasted work on that entity. |
 | Remove or overwrite true items | Append-only history. An accepted finding is retracted only by a person. | A proposed item can be withdrawn, and the history keeps it |
 | Send incident data out | Neither server has an outbound tool. The session profile removes web, mail, chat and file-sharing tools and limits the shell. | The client has to enforce the profile. A session started outside it has every tool the person has installed. |
 | Run an endpoint script or pull files | Both are off by default, and toolkit sessions use a deployment that keeps them off | If on and granted to the person, the model can send the typed `approval` argument |
@@ -1521,14 +1556,14 @@ record is expected. Stage 0b decides how much of it stage 1a builds. If stage
 
 | Part | Build it when |
 | --- | --- |
-| The `stands` verdict rule and `add_verdict` | A person accepts findings that a later check overturns |
+| The `stands` verdict rule and `add_verdict`. The phase 1 verdict policy switches on with them. | A person accepts findings that a later check overturns |
 | Gap rules, starting with two | A review finds a miss that a rule would have listed |
 | `neighbours` and `provenance` | Briefs written by hand leave out record items a subagent needed, or readers ask why the record says something and the answer takes too long |
 | `paths`, `reach` and `dependants` | Questions about lateral movement or blast radius are answered wrongly from lists |
 | The structural report check, and report templates beyond the first | Reports carry statements with no record item behind them |
 | Capture, count and audit hooks | A reviewer needs rows that a pointer does not give, or counting prompts by hand costs too much |
 | Attack Flow export | A reader outside the team asks for it |
-| A second client | A second client is in use |
+| A second client, with `get_playbook` if it has no skill folders | A second client is in use |
 | Replay scoring in code | Hand scoring of one repeatable exercise works and is too slow |
 
 ## Story coverage
@@ -1634,7 +1669,8 @@ Added after an adversarial review, and needed before stage 1a:
 
 15. The disclosure rule for a shared case: whether joining a roster shares
     every finding, whether captured rows follow the reader's dataset grants
-    as this design assumes, and how rendered files are protected.
+    as this design assumes, how the record service learns the reader's
+    groups, and how rendered files are protected.
 16. The approval boundary for person-only acts: a browser page with its own
     sign-in and second factor, a separate device or an approval broker. It
     has to sit outside anything a session can run. Decision 10 asks the same
