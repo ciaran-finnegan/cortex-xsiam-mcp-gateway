@@ -198,7 +198,12 @@ def settings(monkeypatch):
         json.dumps(
             {
                 "Security": {"api_key_env": "RO_KEY", "api_key_id_env": "RO_KEY_ID", "profile_name": "read-only"},
-                "Responders": {"api_key_env": "RA_KEY", "api_key_id_env": "RA_KEY_ID", "profile_name": "responder"},
+                "Responders": {
+                    "api_key_env": "RA_KEY",
+                    "api_key_id_env": "RA_KEY_ID",
+                    "profile_name": "responder",
+                    "write_capable": True,
+                },
             }
         ),
     )
@@ -475,6 +480,75 @@ async def test_an_incomplete_write_profile_is_refused(monkeypatch, fetcher):
     with pytest.raises(response_actions.ResponseActionSettingsError, match="not fully configured"):
         response_actions.validate_response_action_settings()
     assert (await _isolate())["rule"] == "credential_unavailable"
+
+
+def _profiles(responder):
+    return json.dumps(
+        {
+            "Security": {"api_key_env": "RO_KEY", "api_key_id_env": "RO_KEY_ID", "profile_name": "read-only"},
+            "Responders": {"api_key_env": "RA_KEY", "api_key_id_env": "RA_KEY_ID", **responder},
+        }
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "responder",
+    [
+        {"profile_name": "responder"},
+        {"profile_name": "responder", "write_capable": False},
+    ],
+)
+async def test_a_profile_not_marked_write_capable_is_refused(monkeypatch, fetcher, responder):
+    # The gateway cannot tell a read-only key from a write key without calling XSIAM, so a profile
+    # the operator has not marked is refused at startup and on call, before any request.
+    monkeypatch.setattr(get_config(), "xsiam_credential_profiles", _profiles(responder))
+
+    with pytest.raises(response_actions.ResponseActionSettingsError, match="write_capable"):
+        response_actions.validate_response_action_settings()
+    with pytest.raises(response_actions.ResponseActionSettingsError):
+        create_mcp_server("test-key", "test-key-id")
+    assert (await _isolate())["rule"] == "credential_unavailable"
+    assert fetcher.requests == []
+
+
+def test_write_capable_must_be_a_boolean(monkeypatch):
+    monkeypatch.setattr(
+        get_config(), "xsiam_credential_profiles", _profiles({"profile_name": "responder", "write_capable": "yes"})
+    )
+
+    with pytest.raises(response_actions.ResponseActionSettingsError, match="true or false"):
+        response_actions.validate_response_action_settings()
+
+
+def test_an_ambiguous_write_profile_name_is_refused(monkeypatch):
+    # The group key of one entry equals the profile_name of another: which key is used must not
+    # depend on sort order.
+    profiles = {
+        "responder": {"api_key_env": "RO_KEY", "api_key_id_env": "RO_KEY_ID", "profile_name": "read-only"},
+        "Responders": {
+            "api_key_env": "RA_KEY",
+            "api_key_id_env": "RA_KEY_ID",
+            "profile_name": "responder",
+            "write_capable": True,
+        },
+    }
+    monkeypatch.setattr(get_config(), "xsiam_credential_profiles", json.dumps(profiles))
+
+    with pytest.raises(response_actions.ResponseActionSettingsError, match="more than one entry"):
+        response_actions.validate_response_action_settings()
+
+
+@pytest.mark.asyncio
+async def test_profile_fetcher_refuses_an_unmarked_profile(monkeypatch):
+    from usecase import fetcher as fetcher_module
+    from usecase.credential_broker import CredentialBrokerError
+
+    monkeypatch.setattr(get_config(), "papi_url_env_key", "https://api-tenant.example.test")
+    monkeypatch.setattr(get_config(), "xsiam_credential_profiles", _profiles({"profile_name": "responder"}))
+
+    with pytest.raises(CredentialBrokerError, match="write_capable"):
+        await fetcher_module.get_fetcher_for_profile(_ctx(), "responder")
 
 
 @pytest.mark.asyncio

@@ -333,11 +333,11 @@ def credential_refusal() -> str | None:
     name = get_config().response_action_credential_profile.strip()
     if not name:
         return (
-            "response actions need RESPONSE_ACTION_CREDENTIAL_PROFILE, the name of a write-capable profile in "
-            "XSIAM_CREDENTIAL_PROFILES"
+            "response actions need RESPONSE_ACTION_CREDENTIAL_PROFILE, the name of a profile in "
+            'XSIAM_CREDENTIAL_PROFILES marked "write_capable": true'
         )
     try:
-        select_named_profile(name)
+        select_named_profile(name, require_write_capable=True)
     except (CredentialBrokerError, ValueError) as e:
         return f"RESPONSE_ACTION_CREDENTIAL_PROFILE cannot be used: {e}"
     return None

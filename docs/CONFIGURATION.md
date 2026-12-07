@@ -776,7 +776,12 @@ holding:
   instead (startup logs a warning).
 - `XSIAM_CREDENTIAL_BROKER_ENABLED=true` and
   `RESPONSE_ACTION_CREDENTIAL_PROFILE` set to the `profile_name` (or group key)
-  of a complete entry in `XSIAM_CREDENTIAL_PROFILES`. Every response action,
+  of a complete entry in `XSIAM_CREDENTIAL_PROFILES` marked
+  `"write_capable": true`. The gateway cannot tell a read-only key from a
+  write key without calling XSIAM, so it does not probe: an unmarked profile,
+  or a name that matches more than one entry, is refused. The marker is the
+  operator's statement that the key was provisioned with the response-action
+  permissions; a key that lacks them still fails at XSIAM. Every response action,
   including its lookups and status reads, uses that profile's key, whatever the
   caller's groups are; the read-only default key is never used. The key needs
   the response-action, case and issue permissions of the features you turn on,
@@ -784,7 +789,7 @@ holding:
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `RESPONSE_ACTION_CREDENTIAL_PROFILE` | empty | Name of the write-capable credential profile used by every response action. Required when any response feature is on. |
+| `RESPONSE_ACTION_CREDENTIAL_PROFILE` | empty | Name of the credential profile used by every response action; it must be marked `"write_capable": true` and match exactly one entry. Required when any response feature is on. |
 | `RESPONSE_ACTION_ALLOW_PROCESS_LOG_AUDIT` | `false` | Accept response actions audited only to the process log, without the XSIAM HTTP collector. Fail-closed audit cannot then stop an action whose event is lost. |
 | `RESPONSE_ACTION_DENIED_ENDPOINT_NAMES` | `[]` | JSON list of glob patterns matched case-insensitively against the endpoint name XSIAM reports, for example `["dc*", "*-dc-*"]` for domain controllers. A match, or an endpoint with no name while the list is not empty, refuses `isolate_endpoint`, `quarantine_file` and `restore_file`. Release is not blocked, so a denied endpoint can always be brought back. An invalid value refuses those tools and fails startup. |
 
@@ -820,7 +825,7 @@ AUDIT_LOG_XSIAM_HTTP_COLLECTOR_ENABLED=true
 AUDIT_LOG_XSIAM_HTTP_COLLECTOR_URL=https://api-tenant.example.com/logs/v1/event
 # AUDIT_LOG_XSIAM_HTTP_COLLECTOR_API_KEY: inject at start.
 XSIAM_CREDENTIAL_BROKER_ENABLED=true
-XSIAM_CREDENTIAL_PROFILES='{"Security": {"api_key_env": "XSIAM_RESPONDER_KEY", "api_key_id_env": "XSIAM_RESPONDER_KEY_ID", "profile_name": "responder"}}'
+XSIAM_CREDENTIAL_PROFILES='{"Security": {"api_key_env": "XSIAM_RESPONDER_KEY", "api_key_id_env": "XSIAM_RESPONDER_KEY_ID", "profile_name": "responder", "write_capable": true}}'
 RESPONSE_ACTION_CREDENTIAL_PROFILE=responder
 RESPONSE_ACTION_DENIED_ENDPOINT_NAMES='["dc*"]'
 ENDPOINT_ISOLATION_ENABLED=true
@@ -977,6 +982,9 @@ line per variable in `.env.op`.
 If the broker is enabled and no profile matches the verified principal, tool
 execution fails closed. When several groups match, the lowest numeric
 `priority` wins; group claim order is not trusted as authorization policy.
+`write_capable` (boolean, default `false`) marks the profile provisioned for
+writes; only a marked profile can be named by
+`RESPONSE_ACTION_CREDENTIAL_PROFILE`.
 
 ## Audit Logging
 

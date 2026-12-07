@@ -109,11 +109,13 @@ async def get_fetcher(ctx: Context) -> Fetcher:
 async def get_fetcher_for_profile(ctx: Context, profile_name: str) -> Fetcher:
     """A Fetcher using the named credential profile only. Never falls back to the default key.
 
-    Raises CredentialBrokerError when the broker is off or the profile is missing or incomplete.
+    Raises CredentialBrokerError when the broker is off or the profile is missing, incomplete, ambiguous
+    or not marked ``"write_capable": true``.
     """
     config = get_config()
     url = get_papi_url(config.papi_url_env_key)
-    selection = select_named_profile(profile_name)
+    # Only response actions use a named profile, and they write: the profile must be marked write-capable.
+    selection = select_named_profile(profile_name, require_write_capable=True)
     logger.info("Creating new fetcher with credential profile %s", selection.profile_name)
     await ctx.set_state(
         "xsiam_credential_profile",

@@ -56,30 +56,45 @@ def select_xsiam_credentials(context: MCPContext, fallback_headers: dict[str, st
     raise CredentialBrokerError(f"No XSIAM credential profile matches principal {context.principal_id}")
 
 
-def select_named_profile(profile_name: str) -> CredentialSelection:
+def select_named_profile(profile_name: str, *, require_write_capable: bool = False) -> CredentialSelection:
     """The credential profile whose profile_name (or group key) is ``profile_name``, regardless of the caller's groups.
 
     Used for response actions, whose access is decided by their own feature groups, so their
     writes always use the write-capable key the operator named and never the caller's default.
-    Raises CredentialBrokerError when the broker is off or the profile is missing or incomplete.
+    Raises CredentialBrokerError when the broker is off, the profile is missing, incomplete or
+    ambiguous, or, with ``require_write_capable``, not marked ``"write_capable": true``. The gateway
+    cannot tell a read-only key from a write key without calling XSIAM, so the operator marks the
+    profile they provisioned for writes; an unmarked profile is refused rather than tried.
     """
     config = get_config()
     if not config.xsiam_credential_broker_enabled:
         raise CredentialBrokerError("the XSIAM credential broker is disabled (XSIAM_CREDENTIAL_BROKER_ENABLED=false)")
     profiles = _parse_profiles(config.xsiam_credential_profiles)
-    for group, profile in sorted(profiles.items()):
-        if profile_name in (str(profile.get("profile_name")), group):
-            api_key = os.environ.get(str(profile["api_key_env"]), "")
-            api_key_id = os.environ.get(str(profile["api_key_id_env"]), "")
-            if not api_key or not api_key_id:
-                raise CredentialBrokerError(f"XSIAM credential profile {profile_name} is not fully configured")
-            return _record_selection(
-                CredentialSelection(
-                    {"Authorization": api_key, "X-XDR-AUTH-ID": api_key_id},
-                    str(profile.get("profile_name", group)),
-                    group,
-                )
+    matches = [
+        (group, profile)
+        for group, profile in sorted(profiles.items())
+        if profile_name in (str(profile.get("profile_name")), group)
+    ]
+    if len(matches) > 1:
+        raise CredentialBrokerError(
+            f"XSIAM credential profile name {profile_name} matches more than one entry; give it a unique profile_name"
+        )
+    for group, profile in matches:
+        if require_write_capable and profile.get("write_capable") is not True:
+            raise CredentialBrokerError(
+                f'XSIAM credential profile {profile_name} is not marked "write_capable": true'
             )
+        api_key = os.environ.get(str(profile["api_key_env"]), "")
+        api_key_id = os.environ.get(str(profile["api_key_id_env"]), "")
+        if not api_key or not api_key_id:
+            raise CredentialBrokerError(f"XSIAM credential profile {profile_name} is not fully configured")
+        return _record_selection(
+            CredentialSelection(
+                {"Authorization": api_key, "X-XDR-AUTH-ID": api_key_id},
+                str(profile.get("profile_name", group)),
+                group,
+            )
+        )
     raise CredentialBrokerError(f"No XSIAM credential profile is named {profile_name}")
 
 
@@ -120,11 +135,15 @@ def _parse_profiles(raw_profiles: str) -> dict[str, dict[str, str | int]]:
             raise ValueError(f"Credential profile for group {group} requires api_key_env and api_key_id_env")
         if not isinstance(priority, int):
             raise ValueError(f"Credential profile priority for group {group} must be an integer")
+        write_capable = profile.get("write_capable", False)
+        if not isinstance(write_capable, bool):
+            raise ValueError(f"Credential profile write_capable for group {group} must be true or false")
         profiles[str(group)] = {
             "api_key_env": api_key_env,
             "api_key_id_env": api_key_id_env,
             "profile_name": str(profile.get("profile_name") or group),
             "priority": priority,
+            "write_capable": write_capable,
         }
 
     return profiles
