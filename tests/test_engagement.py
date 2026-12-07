@@ -1,10 +1,10 @@
+import asyncio
 import inspect
 import json
 import os
 import stat
 from contextlib import contextmanager
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
 
 import pytest
 from fake_context import FakeContext, fake_context
@@ -1048,6 +1048,24 @@ async def test_a_budget_refusal_says_what_is_counted_and_splits_recorded_from_he
 
 
 @pytest.mark.asyncio
+async def test_a_budget_refusal_in_the_cases_only_session_still_says_the_budget_follows_the_case(gateway, monkeypatch, tmp_path):
+    # One session so far: case and session spend are equal. A new session on the case would start
+    # from the case's spend, so the refusal must say the budget is counted per case.
+    monkeypatch.setattr(get_config(), "engagement_store_dir", str(tmp_path / "cases"))
+    _budget_policy(monkeypatch, 0.5)
+    server = gateway(fetcher=QueryFetcher(query_cost=0.5))
+    async with Client(server) as client:
+        await client.call_tool("set_engagement", {"mode": "operations", "case_id": "BUD-6"})
+        assert _payload(await client.call_tool("query_dataset", BUDGET_QUERY))["success"] is True
+        refused = _payload(await client.call_tool("query_dataset", {**BUDGET_QUERY, "fields": ["os"]}))
+
+    assert (refused["session_spent_units"], refused["case_spent_units"]) == (0.5, 0.5)
+    assert refused["rule"] == "budget" and refused["budget_basis"] == "case"
+    assert "counted per case, not per MCP session" in refused["message"]
+    assert "recorded on this session" not in refused["message"]
+
+
+@pytest.mark.asyncio
 async def test_a_session_budget_refusal_names_the_session_and_the_units_held_in_flight(monkeypatch):
     monkeypatch.setattr(get_config(), "identity_auth_mode", "none")
     _budget_policy(monkeypatch, 0.5)
@@ -1085,6 +1103,96 @@ async def test_one_query_sessions_without_query_cost_fill_the_case_budget(gatewa
     # later sessions record the measured 1.0-unit quota delta. Nothing records zero.
     assert state["case_spend"]["units"] >= 2.0
     assert state["case_spend"]["query_count"] == len(ran)
+
+
+class ProgressiveTenant:
+    """One tenant's quota shared by every fake gateway process. A query whose text names ``slow_field``
+    is charged part of its cost on submission, waits for ``release``, then is charged the rest."""
+
+    api_key, api_key_id = "test-key", "test-key-id"
+
+    def __init__(self, remaining, *, slow_field, slow_costs, fast_cost):
+        self.remaining, self.slow_field, self.slow_costs, self.fast_cost = remaining, slow_field, slow_costs, fast_cost
+        self.spent, self.started = 0.0, 0
+        self.slow_running, self.release = asyncio.Event(), asyncio.Event()
+
+    def _charge(self, units):
+        self.remaining = round(self.remaining - units, 6)
+        self.spent = round(self.spent + units, 6)
+
+    async def send_request(self, path, data=None, **kwargs):
+        assert path.endswith("start_xql_query/")
+        self.started += 1
+        if self.slow_field in json.dumps(data):
+            before, after = self.slow_costs
+            self._charge(before)
+            self.slow_running.set()
+            await self.release.wait()
+            self._charge(after)
+        else:
+            self._charge(self.fast_cost)
+        return {
+            "reply": {
+                "query_id": f"synthetic-query-{self.started}",
+                "status": "SUCCESS",
+                "number_of_results": 1,
+                "remaining_quota": self.remaining,
+                "results": {"data": [{"host_name": "web-01", "_time": 1}]},
+            }
+        }
+
+
+@contextmanager
+def _gateway_process(state):
+    """Run the body as one gateway process: each process keeps its own quota readings (cost_guard._quota)."""
+    shared = cost_guard._quota
+    outside = dict(shared)
+    shared.clear()
+    shared.update(state)
+    try:
+        yield
+    finally:
+        state.clear()
+        state.update(shared)
+        shared.clear()
+        shared.update(outside)
+
+
+@pytest.mark.asyncio
+async def test_two_gateway_processes_on_one_case_never_record_less_than_the_tenant_spent(gateway, monkeypatch, tmp_path):
+    # Process A runs a slow query that XSIAM charges as it goes. Process B starts while it runs:
+    # B's first quota reading already sits below part of A's spend. Each process must still book
+    # at least its own query's units, so the case never records less than the tenant spent.
+    # Measuring A from a later reading that B left would skip the units A spent before it.
+    monkeypatch.setattr(get_config(), "engagement_store_dir", str(tmp_path / "cases"))
+    tenant = ProgressiveTenant(100.0, slow_field="slow_a", slow_costs=(2.7, 5.3), fast_cost=0.2)
+
+    async def quota_reply(ctx):
+        return {"remaining_quota": tenant.remaining}
+
+    monkeypatch.setattr(cost_guard, "_fetch_quota_reply", quota_reply)
+    server = gateway(fetcher=tenant)
+    process_a, process_b = {}, {}
+    async with Client(server) as client_a, Client(server) as client_b:
+        with _gateway_process(process_a):
+            await client_a.call_tool("set_engagement", {"mode": "incident_response", "case_id": "HUNT-9"})
+            slow = asyncio.create_task(client_a.call_tool("query_dataset", {**BUDGET_QUERY, "fields": ["slow_a"]}))
+            await asyncio.wait_for(tenant.slow_running.wait(), timeout=10)
+        with _gateway_process(process_b):
+            await client_b.call_tool("set_engagement", {"mode": "incident_response", "case_id": "HUNT-9"})
+            fast = _payload(await client_b.call_tool("query_dataset", {**BUDGET_QUERY, "fields": ["fast_b"]}))
+        with _gateway_process(process_a):
+            tenant.release.set()
+            slow = _payload(await asyncio.wait_for(slow, timeout=10))
+            state = _payload(await client_a.call_tool("get_engagement", {}))
+
+    assert tenant.spent == 8.2 and tenant.remaining == 91.8
+    assert slow["success"] is True and fast["success"] is True
+    # A booked at least the 8 units its query cost, B at least its own 0.2.
+    assert slow["quota"]["actual_units"] >= 8.0
+    assert fast["quota"]["actual_units"] >= 0.2
+    assert state["case_spend"]["query_count"] == 2
+    assert state["case_spend"]["units"] >= tenant.spent
 
 
 @pytest.mark.asyncio
@@ -1180,249 +1288,6 @@ async def test_an_extreme_query_still_runs_with_approval_inside_the_budget_and_r
         await prepare("analyst approved the extreme query")
     assert over_budget.value.payload["rule"] == "budget"
     assert over_budget.value.payload["approval"]["accepted"] is False
-
-
-class TenantFetcher:
-    """One tenant's quota, shared by every fake gateway process: each query costs ``cost`` units."""
-
-    api_key, api_key_id = "test-key", "test-key-id"
-
-    def __init__(self, remaining=100.0, cost=1.0):
-        self.remaining, self.cost, self.started = remaining, cost, 0
-
-    async def send_request(self, path, data=None, **kwargs):
-        assert path.endswith("start_xql_query/")
-        self.started += 1
-        self.remaining = round(self.remaining - self.cost, 6)
-        return {
-            "reply": {
-                "query_id": f"synthetic-query-{self.started}",
-                "status": "SUCCESS",
-                "number_of_results": 1,
-                "remaining_quota": self.remaining,
-                "results": {"data": [{"host_name": "web-01", "_time": 1}]},
-            }
-        }
-
-
-@contextmanager
-def _gateway_process(state):
-    """Run the body as one gateway process: each process keeps its own quota readings (cost_guard._quota)."""
-    shared = cost_guard._quota
-    outside = dict(shared)
-    shared.clear()
-    shared.update(state)
-    try:
-        yield
-    finally:
-        state.clear()
-        state.update(shared)
-        shared.clear()
-        shared.update(outside)
-
-
-def _shared_tenant(monkeypatch, tmp_path, **tenant_args):
-    monkeypatch.setattr(get_config(), "engagement_store_dir", str(tmp_path / "cases"))
-    tenant = TenantFetcher(**tenant_args)
-
-    async def quota_reply(ctx):
-        return {"remaining_quota": tenant.remaining}
-
-    monkeypatch.setattr(cost_guard, "_fetch_quota_reply", quota_reply)
-    return tenant
-
-
-@pytest.mark.asyncio
-async def test_two_gateway_processes_on_one_case_do_not_each_book_the_others_spend(gateway, monkeypatch, tmp_path):
-    # Several stdio gateways worked one case. Each took the whole drop in the tenant's
-    # quota since its own last reading as the cost of its next query, so the case recorded 22.8 units
-    # when the tenant had used about 10.
-    tenant = _shared_tenant(monkeypatch, tmp_path, remaining=100.0, cost=1.0)
-    server = gateway(fetcher=tenant)
-    processes = [{}, {}]
-    results = []
-    async with Client(server) as first, Client(server) as second:
-        clients = [first, second]
-        for process, client in zip(processes, clients, strict=True):
-            with _gateway_process(process):
-                await client.call_tool("set_engagement", {"mode": "incident_response", "case_id": "HUNT-1"})
-        for turn in range(6):
-            with _gateway_process(processes[turn % 2]):
-                query = {**BUDGET_QUERY, "fields": [f"f{turn}"]}
-                results.append(_payload(await clients[turn % 2].call_tool("query_dataset", query)))
-        with _gateway_process(processes[0]):
-            state = _payload(await first.call_tool("get_engagement", {}))
-
-    assert [result["quota"]["actual_units"] for result in results] == [1.0] * 6
-    # The tenant went from 100 to 94: the case records those 6 units once, not 10.
-    assert tenant.remaining == 94.0
-    assert state["case_spend"] == {"case_id": "HUNT-1", "units": 6.0, "query_count": 6}
-    # From its second query on, a process measures from the later reading its peer left on the case.
-    assert [result["quota"]["actual_units_baseline"] for result in results] == ["process", "process", "case", "case", "case", "case"]
-    assert all(result["quota"]["actual_units_approximate"] is True for result in results)
-
-
-@pytest.mark.asyncio
-async def test_a_new_process_measures_from_a_recent_case_reading_but_not_from_an_old_one(gateway, monkeypatch, tmp_path):
-    # A tenant whose get_quota reply cannot give the remaining units: a new process has no reading of its own.
-    tenant = _shared_tenant(monkeypatch, tmp_path, remaining=100.0, cost=1.0)
-
-    async def no_remaining(ctx):
-        return {}
-
-    monkeypatch.setattr(cost_guard, "_fetch_quota_reply", no_remaining)
-    server = gateway(fetcher=tenant)
-    results = []
-    for turn in range(3):
-        if turn == 2:
-            # Hours later: the reading on the case is too old to say what this query cost.
-            monkeypatch.setattr(get_config(), "cost_guard_quota_stale_seconds", 0)
-        with _gateway_process({}):
-            async with Client(server) as client:
-                await client.call_tool("set_engagement", {"mode": "incident_response", "case_id": "HUNT-2"})
-                results.append(_payload(await client.call_tool("query_dataset", {**BUDGET_QUERY, "fields": [f"f{turn}"]})))
-
-    first, second, third = (result["quota"] for result in results)
-    assert (first["actual_units"], first["actual_units_baseline"]) == (None, None)
-    assert (second["actual_units"], second["actual_units_baseline"]) == (1.0, "case")
-    assert (third["actual_units"], third["actual_units_baseline"]) == (None, None)
-
-
-def test_the_case_keeps_the_lowest_quota_reading_of_the_day_per_tenant(tmp_path):
-    store = engagement.CaseStore(tmp_path)
-    owner = MCPContext(auth_headers={}, principal_id="analyst-a@example.test", groups=("Security",))
-
-    def record(remaining, tenant="tenant:aaaa"):
-        entry = {"units": 0.1, "remaining_quota": remaining}
-        return store.update(owner, "HUNT-3", lambda case: engagement._record_case_query(case, entry, tenant))
-
-    record(90.0)
-    record(88.0)
-    # A reply that was generated earlier but recorded later must not raise the reading again.
-    case = record(89.0)
-    assert case["quota_readings"]["tenant:aaaa"]["remaining"] == 88.0
-    assert case["quota_readings"]["tenant:aaaa"]["utc_day"] == engagement._now_iso()[:10]
-    # Another tenant's quota is a different figure, and an entry without a reading changes nothing.
-    case = record(40.0, tenant="tenant:bbbb")
-    case = store.update(owner, "HUNT-3", lambda case: engagement._record_case_query(case, {"units": 0.1}))
-    assert {key: value["remaining"] for key, value in case["quota_readings"].items()} == {"tenant:aaaa": 88.0, "tenant:bbbb": 40.0}
-    # Yesterday's reading says nothing about today's quota.
-    store.update(owner, "HUNT-3", lambda case: case["quota_readings"]["tenant:aaaa"].update(utc_day="2000-01-01"))
-    assert engagement.case_quota_reading(store.read(owner, "HUNT-3"), "tenant:aaaa") is None
-    assert engagement.case_quota_reading(store.read(owner, "HUNT-3"), "tenant:bbbb")["remaining"] == 40.0
-    assert record(95.0)["quota_readings"]["tenant:aaaa"]["remaining"] == 95.0
-
-
-def test_a_reply_priced_by_query_cost_does_not_leave_its_reading_as_a_shared_baseline(tmp_path):
-    # A reply with its own query_cost books that cost only. Other queries XSIAM has already charged sit
-    # below its reading too, and a peer measuring from that reading would record none of them.
-    store = engagement.CaseStore(tmp_path)
-    owner = MCPContext(auth_headers={}, principal_id="analyst-a@example.test", groups=("Security",))
-
-    def record(entry):
-        return store.update(owner, "HUNT-5", lambda case: engagement._record_case_query(case, entry, "tenant:aaaa"))
-
-    record({"units": 2.0, "units_source": "remaining_quota_delta", "remaining_quota": 100.0})
-    case = record({"units": 1.0, "units_source": "query_cost", "remaining_quota": 98.0})
-    assert case["quota_readings"]["tenant:aaaa"]["remaining"] == 100.0
-    assert case["spend"]["units"] == 3.0
-    # A reply recorded at its estimate has no baseline of its own; its reading is the only one a new process can use.
-    case = record({"units": 0.5, "units_source": "estimate", "units_estimated": True, "remaining_quota": 97.0})
-    assert case["quota_readings"]["tenant:aaaa"]["remaining"] == 97.0
-
-
-def test_a_higher_quota_reading_replaces_a_stored_one_that_is_no_longer_fresh(tmp_path):
-    store = engagement.CaseStore(tmp_path)
-    owner = MCPContext(auth_headers={}, principal_id="analyst-a@example.test", groups=("Security",))
-
-    def record(remaining):
-        entry = {"units": 0.1, "remaining_quota": remaining}
-        return store.update(owner, "HUNT-6", lambda case: engagement._record_case_query(case, entry, "tenant:aaaa"))
-
-    def age_stored_reading(seconds):
-        stamp = (datetime.now(UTC) - timedelta(seconds=seconds)).isoformat()
-        store.update(owner, "HUNT-6", lambda case: case["quota_readings"]["tenant:aaaa"].update(recorded_at=stamp))
-
-    record(3.0)
-    # Seconds later a higher reading is a reply that was handled out of order: keep the lower one.
-    assert record(4.0)["quota_readings"]["tenant:aaaa"]["remaining"] == 3.0
-    # Once the stored reading is older than that, the quota itself went up: the daily reset caught at
-    # midnight UTC, or a top-up. Holding on to the old figure would leave the case without a usable reading.
-    age_stored_reading(engagement.QUOTA_READING_REORDER_SECONDS + 1)
-    assert record(99.0)["quota_readings"]["tenant:aaaa"]["remaining"] == 99.0
-
-
-def test_a_reply_observed_before_midnight_utc_is_not_recorded_as_todays_reading(tmp_path):
-    # The reply arrived just before 00:00 UTC and its log entry is written just after. Stamped with the
-    # write-time date, yesterday's nearly spent quota would pass for today's and hide the reset.
-    store = engagement.CaseStore(tmp_path)
-    owner = MCPContext(auth_headers={}, principal_id="analyst-a@example.test", groups=("Security",))
-
-    def record(remaining, observed):
-        entry = {"units": 0.1, "remaining_quota": remaining, "recorded_at": observed.isoformat()}
-        return store.update(owner, "HUNT-7", lambda case: engagement._record_case_query(case, entry, "tenant:aaaa"))
-
-    now = datetime.now(UTC)
-    case = record(1.0, now - timedelta(days=1))
-    assert case.get("quota_readings", {}) == {}
-    assert case["spend"]["units"] == 0.1
-    # Today's first reading is taken at once, with the time the reply was observed.
-    case = record(99.0, now)
-    assert case["quota_readings"]["tenant:aaaa"] == {"remaining": 99.0, "utc_day": now.date().isoformat(), "recorded_at": now.isoformat()}
-    # A timestamp that cannot be read falls back to the time of writing.
-    entry = {"units": 0.1, "remaining_quota": 98.0, "recorded_at": "not-a-time"}
-    case = store.update(owner, "HUNT-7", lambda case: engagement._record_case_query(case, entry, "tenant:aaaa"))
-    assert case["quota_readings"]["tenant:aaaa"]["remaining"] == 98.0
-
-
-@pytest.mark.asyncio
-async def test_a_peer_priced_by_query_cost_never_makes_the_case_record_less_than_was_spent(gateway, monkeypatch, tmp_path):
-    # Two processes each read 100 units remaining, then run one 1-unit query each at the same time. XSIAM
-    # prices the first reply with query_cost and both replies report 98 left. The second process cannot
-    # tell that one of the two units is its peer's, so it books both: 3 units for 2 spent. That is the
-    # side to err on. Booking nothing for the second query (1 unit for 2 spent) is what must not happen.
-    monkeypatch.setattr(get_config(), "engagement_store_dir", str(tmp_path / "cases"))
-    replies = [{"remaining_quota": 98.0, "query_cost": 1.0}, {"remaining_quota": 98.0}]
-
-    class Tenant:
-        api_key, api_key_id = "test-key", "test-key-id"
-
-        async def send_request(self, path, data=None, **kwargs):
-            reply = {"query_id": f"synthetic-query-{len(replies)}", "status": "SUCCESS", "number_of_results": 1}
-            return {"reply": {**reply, **replies.pop(0), "results": {"data": [{"host_name": "web-01", "_time": 1}]}}}
-
-    async def quota_reply(ctx):
-        return {"remaining_quota": 100.0}
-
-    monkeypatch.setattr(cost_guard, "_fetch_quota_reply", quota_reply)
-    server = gateway(fetcher=Tenant())
-    processes, results = [{}, {}], []
-    async with Client(server) as first, Client(server) as second:
-        for process, client in zip(processes, (first, second), strict=True):
-            with _gateway_process(process):
-                await client.call_tool("set_engagement", {"mode": "incident_response", "case_id": "HUNT-8"})
-                results.append(_payload(await client.call_tool("query_dataset", {**BUDGET_QUERY, "fields": [f"f{len(results)}"]})))
-        with _gateway_process(processes[0]):
-            state = _payload(await first.call_tool("get_engagement", {}))
-
-    assert [result["quota"]["actual_units_source"] for result in results] == ["query_cost", "remaining_quota_delta"]
-    assert results[0]["quota"]["actual_units"] == 1.0
-    assert 2.0 <= state["case_spend"]["units"] <= 3.0
-    assert results[1]["quota"]["actual_units"] >= 1.0
-
-
-def test_a_query_the_guard_could_not_measure_is_not_priced_from_the_sessions_older_reading():
-    # After a timed-out query the guard holds its estimate against the quota, so the next reply can sit
-    # above the guard's figure and it reports no actual_units. The session's own last reading may be far
-    # older; the drop since then belongs to every query on the tenant, not to this one.
-    entry = {"units": None, "remaining_quota_delta": 20.1}
-    engagement._settle_units(entry, {"quota": {"actual_units": None, "debited_units": None}}, 0.5)
-    assert (entry["units"], entry["units_source"], entry["units_estimated"]) == (0.5, "estimate", True)
-
-    # Without a quota block (the guard never saw the reply) the session's delta is still the best figure.
-    entry = {"units": None, "remaining_quota_delta": 1.5}
-    engagement._settle_units(entry, {}, 0.5)
-    assert (entry["units"], entry["units_source"], entry["units_estimated"]) == (1.5, "remaining_quota_delta", False)
 
 
 def test_spend_falls_back_to_the_debited_estimate_for_a_timed_out_query():

@@ -152,19 +152,16 @@ when a case is set. Each entry holds:
 | `window` | The XSIAM timeframe sent with the query |
 | `rows`, `number_of_results` | Rows returned and XSIAM's reported total |
 | `query_cost_units` | Sum of XSIAM `query_cost`; tenant keys are discarded |
-| `remaining_quota`, `remaining_quota_delta` | XSIAM `remaining_quota` and the drop since this session's previous query (kept for reference; not what `units` uses) |
-| `units`, `units_source`, `units_estimated` | `query_cost_units` when present, else the cost guard's measured quota delta (`quota.actual_units`), else the estimate, flagged |
+| `remaining_quota`, `remaining_quota_delta` | XSIAM `remaining_quota` and the drop since this session's previous query |
+| `units`, `units_source`, `units_estimated` | `query_cost_units` when present, else the cost guard's measured quota delta (`quota.actual_units`), else `remaining_quota_delta`, else the estimate, flagged |
 | `duration_ms`, `status`, `error_type` | Executor timing and outcome |
 | `query_sha256` | Hash of the XQL; query text is never stored |
 
 The quota delta is approximate: other consumers of the tenant quota fall into
-it. The cost guard measures it from this process's last reading, or from a
-later one that another gateway process left on the same case, so that
-processes sharing a case do not each book the other's spend
-([Measured cost](CONFIGURATION.md#measured-cost)). The case file keeps that
-reading under `quota_readings`: the lowest `remaining_quota` of the UTC day for
-each tenant, taken from replies measured by quota delta or recorded at their
-estimate. Prefer `query_cost` when XSIAM returns it.
+it, including other gateway processes working the same case, so a case shared
+by several processes can record more than the tenant spent
+([Measured cost](CONFIGURATION.md#measured-cost)). Prefer `query_cost` when
+XSIAM returns it.
 
 Recording is telemetry only. It never blocks, retries, or alters a query, and a
 recording failure is logged and ignored.

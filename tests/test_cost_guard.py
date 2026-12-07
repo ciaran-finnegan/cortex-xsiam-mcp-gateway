@@ -1428,8 +1428,6 @@ async def test_quota_block_reports_estimate_actual_remaining_and_session_spend(f
         "session_spent_units": 0.75,
         "estimate_class": "light",
         "actual_units_source": "remaining_quota_delta",
-        "actual_units_baseline": "process",
-        "actual_units_overlap": False,
         "cached": False,
         "approved": False,
     }
@@ -1663,80 +1661,36 @@ async def test_cached_result_bypasses_refusal_rules(fetcher):
 # --- Approximate actual units and the seed-estimate start-up warning ---
 
 
-@pytest.mark.asyncio
-async def test_overlapping_queries_in_one_process_book_the_drop_once_and_say_they_overlapped():
-    ctx = _ctx()
-    _observe(100.0)
-
-    async def admit(dataset):
-        return await cost_guard.prepare_query(
-            ctx, f"dataset = {dataset} | fields alert_id | limit 5", timeframe=_days(1), result_limit=5, timeout_seconds=60
-        )
-
-    slow, fast = await admit("acme_alerts"), await admit("acme_flow_logs")
-    # The fast query (1 unit) replies while the slow one (2 units) is still running.
-    fast_quota = (await cost_guard.finish_query(ctx, fast, _success(remaining_quota=99.0)))["quota"]
-    slow_quota = (await cost_guard.finish_query(ctx, slow, _success(remaining_quota=97.0)))["quota"]
-    alone = await admit("acme_alerts")
-    alone_quota = (await cost_guard.finish_query(ctx, alone, _success(remaining_quota=96.5)))["quota"]
-
-    # Each reply is measured from the reading before it, so the two share the 3-unit drop once.
-    assert fast_quota["actual_units"] + slow_quota["actual_units"] == 3.0
-    assert (fast_quota["actual_units_overlap"], slow_quota["actual_units_overlap"]) == (True, True)
-    assert (alone_quota["actual_units"], alone_quota["actual_units_overlap"]) == (0.5, False)
-    assert {quota["actual_units_baseline"] for quota in (fast_quota, slow_quota, alone_quota)} == {"process"}
-    assert cost_guard._overlapped == set()
+async def _admit(ctx, dataset):
+    return await cost_guard.prepare_query(
+        ctx, f"dataset = {dataset} | fields alert_id | limit 5", timeframe=_days(1), result_limit=5, timeout_seconds=60
+    )
 
 
 @pytest.mark.asyncio
-async def test_overlapping_replies_handled_out_of_order_are_not_counted_again():
-    ctx = _ctx()
+@pytest.mark.parametrize("between", ["newer_reply_priced_by_query_cost", "get_quota_after_the_older_charge", "other_principal"])
+async def test_an_older_overlapping_reply_handled_late_is_never_recorded_as_free(between):
+    # XSIAM finishes the older query (5 units, 95 left), then the newer one (1 unit, 94 left), and
+    # this process handles the newer reply first. Nothing guarantees that the newer reply booked the
+    # older query's units, so the older one is left unmeasured (the engagement records its estimate),
+    # never 0.
+    older_ctx = _ctx()
+    newer_ctx = _ctx(principal_id="second-analyst@example.test") if between == "other_principal" else older_ctx
     _observe(100.0)
+    older = await _admit(older_ctx, "acme_alerts")
+    newer = await _admit(newer_ctx, "acme_flow_logs")
+    newer_reply = {"remaining_quota": 94.0}
+    if between == "newer_reply_priced_by_query_cost":
+        newer_reply["query_cost"] = 1.0
+    elif between == "get_quota_after_the_older_charge":
+        _observe(95.0)
 
-    async def admit(dataset):
-        return await cost_guard.prepare_query(
-            ctx, f"dataset = {dataset} | fields alert_id | limit 5", timeframe=_days(1), result_limit=5, timeout_seconds=60
-        )
+    newer_quota = (await cost_guard.finish_query(newer_ctx, newer, _success(**newer_reply)))["quota"]
+    older_quota = (await cost_guard.finish_query(older_ctx, older, _success(remaining_quota=95.0)))["quota"]
 
-    early, late = await admit("acme_alerts"), await admit("acme_flow_logs")
-    # XSIAM answered the early query first (99 left), then the late one (97 left), but this process
-    # handles the late reply first. That reply's drop of 3 already holds the early query's unit.
-    late_quota = (await cost_guard.finish_query(ctx, late, _success(remaining_quota=97.0)))["quota"]
-    early_quota = (await cost_guard.finish_query(ctx, early, _success(remaining_quota=99.0)))["quota"]
-    after = await admit("acme_alerts")
-    after_quota = (await cost_guard.finish_query(ctx, after, _success(remaining_quota=96.5)))["quota"]
-
-    assert late_quota["actual_units"] == 3.0
-    assert (early_quota["actual_units"], early_quota["actual_units_source"]) == (0.0, "remaining_quota_delta")
-    assert (early_quota["actual_units_overlap"], early_quota["actual_units_approximate"]) == (True, True)
-    # The older reply must not move the reading back up, or the next query would pay for those units again.
-    assert early_quota["remaining_units"] == 97.0
-    assert after_quota["actual_units"] == 0.5
-    assert late_quota["actual_units"] + early_quota["actual_units"] + after_quota["actual_units"] == 3.5
-
-
-@pytest.mark.asyncio
-async def test_a_reply_above_the_last_reading_is_not_called_free_without_a_later_overlapping_reply(monkeypatch):
-    ctx = _ctx()
-    _observe(100.0)
-    query = "dataset = acme_alerts | fields alert_id | limit 5"
-
-    # Not overlapped: nothing says another reply already carried these units, so the query is left unmeasured.
-    alone = await cost_guard.prepare_query(ctx, query, timeframe=_days(1), result_limit=5, timeout_seconds=60)
-    _observe(97.0)
-    alone_quota = (await cost_guard.finish_query(ctx, alone, _success(remaining_quota=99.0)))["quota"]
-    assert (alone_quota["actual_units"], alone_quota["actual_units_overlap"]) == (None, None)
-
-    # Overlapped, but the lower figure is this process's own estimate held against a timed-out query,
-    # not a later reading from XSIAM.
-    cost_guard.reset_state()
-    _observe(100.0)
-    first = await cost_guard.prepare_query(ctx, query, timeframe=_days(1), result_limit=5, timeout_seconds=60)
-    second = await cost_guard.prepare_query(ctx, query + " ", timeframe=_days(1), result_limit=5, timeout_seconds=60)
-    second.submitted = True
-    cost_guard.abandon(second)
-    first_quota = (await cost_guard.finish_query(ctx, first, _success(remaining_quota=99.8)))["quota"]
-    assert (first_quota["actual_units"], first_quota["actual_units_overlap"]) == (None, None)
+    assert newer_quota["actual_units"] is not None
+    assert older_quota["actual_units"] is None and older_quota["actual_units_source"] is None
+    assert older_quota["actual_units_approximate"] is False
 
 
 @pytest.mark.asyncio

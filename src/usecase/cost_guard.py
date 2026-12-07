@@ -834,18 +834,12 @@ class GuardTicket:
     fetch_fingerprint: str | None = None
     # Token of this query's hold on the principal's session budget, released once its spend is recorded.
     budget_hold: int | None = None
-    # True once another of this process's queries on the tenant was in flight at the same time.
-    overlapped: bool = False
-    # When the reservation was taken, on the guard's monotonic clock.
-    reserved_at: float | None = None
 
 
 _quota: dict[str, _QuotaObservation] = {}
 _inflight: dict[str, dict[int, float]] = {}
 # Estimated units of each principal's queries that have been allowed but whose spend is not recorded yet.
 _budget_holds: dict[str, dict[int, float]] = {}
-# Reservations that shared the tenant with another of this process's queries while in flight.
-_overlapped: set[int] = set()
 _slots: dict[int, float] = {}
 _approved_units: dict[tuple[str, date], float] = {}
 _spent_units: dict[tuple[str, date], float] = {}
@@ -860,7 +854,6 @@ def reset_state() -> None:
     _quota.clear()
     _inflight.clear()
     _budget_holds.clear()
-    _overlapped.clear()
     _slots.clear()
     _approved_units.clear()
     _spent_units.clear()
@@ -1020,13 +1013,7 @@ async def prepare_query(
     await _check_reserve(context, remaining)
     await _check_budget(context, spend, final=True)
     ticket.reservation = next(_tokens)
-    ticket.reserved_at = _monotonic()
-    inflight = _inflight.setdefault(ticket.quota_key, {})
-    if inflight:
-        # The drop in remaining quota between two readings is then shared by more than one query.
-        _overlapped.update(inflight)
-        _overlapped.add(ticket.reservation)
-    inflight[ticket.reservation] = estimate.high_units
+    _inflight.setdefault(ticket.quota_key, {})[ticket.reservation] = estimate.high_units
     ticket.budget_hold = ticket.reservation
     _budget_holds.setdefault(ticket.principal_key, {})[ticket.budget_hold] = estimate.high_units
     if ticket.approved:
@@ -1038,8 +1025,6 @@ def release(ticket: GuardTicket) -> None:
     """Drop a ticket's in-flight reservation without recording a result."""
     if ticket.reservation is not None:
         _inflight.get(ticket.quota_key, {}).pop(ticket.reservation, None)
-        ticket.overlapped = ticket.overlapped or ticket.reservation in _overlapped
-        _overlapped.discard(ticket.reservation)
         ticket.reservation = None
 
 
@@ -1068,51 +1053,17 @@ def _needs_threshold_approval(estimate: CostEstimate, policy: GuardPolicy) -> bo
 
 
 async def finish_query(ctx: Any, ticket: GuardTicket, response: dict[str, Any]) -> dict[str, Any]:
-    """Record the units a query spent, cache a successful reply, and attach the quota block.
-
-    ``actual_units`` is XSIAM's ``query_cost`` when the reply has one. Otherwise it is the drop
-    in the tenant's remaining quota since the reading before this reply, which is tenant-wide,
-    so the reading is chosen to count each unit once:
-
-    - this process's last reading, which every reply from this process moves, so queries that
-      overlap in one process share a drop between them instead of each taking all of it
-      (``actual_units_overlap`` says the split between them is approximate);
-    - or, when it is lower, the lowest reading any gateway process left on the current case
-      today. A process's own reading goes stale while other processes on the case spend, and
-      measuring from it books their spend a second time. A process with no reading of its own
-      uses the case's only while that is at most COST_GUARD_QUOTA_STALE_SECONDS old.
-
-    ``actual_units_baseline`` names the reading used (``process`` or ``case``). Spend by other
-    API clients, or by gateway processes on another case, between the two readings still lands
-    in the figure, which is why ``actual_units_approximate`` stays true for every delta.
-
-    Replies of overlapping queries can be handled out of the order XSIAM produced them. The
-    older reply then reports more remaining quota than the reading this process already holds
-    from the newer one, whose drop included the older query's units. That reply is recorded at
-    zero and does not move the reading back up; moving it would charge the next query for the
-    same units again.
-    """
-    tracked = ticket.reservation is not None
+    """Record the units a query spent, cache a successful reply, and attach the quota block."""
     release(ticket)
     reply = response.get("reply") if isinstance(response, dict) else None
     reply = reply if isinstance(reply, dict) else {}
     remaining = _finite(reply.get("remaining_quota"))
     actual = _query_cost_units(reply.get("query_cost"))
     actual_source = "query_cost" if actual is not None else None
-    baseline_source = None
-    if actual is None and remaining is not None:
-        shared = await _case_quota_reading(ctx, ticket)
-        # No await from here until the reply's reading is observed below, so two replies in this
-        # process can never both be measured from the same earlier reading.
-        baseline, baseline_source = _delta_baseline(ticket, remaining, shared)
-        if baseline is not None:
-            actual = round(baseline - remaining, 6)
-            actual_source = "remaining_quota_delta"
-        elif _counted_by_a_later_reply(ticket, remaining):
-            actual, actual_source, baseline_source = 0.0, "remaining_quota_delta", "process"
-            # Keep the newer, lower reading this process already holds.
-            remaining = None
-    from_delta = actual_source == "remaining_quota_delta"
+    previous = _current_observation(ticket.quota_key)
+    if actual is None and remaining is not None and previous is not None and previous.remaining >= remaining:
+        actual = round(previous.remaining - remaining, 6)
+        actual_source = "remaining_quota_delta"
     debited = None
     if remaining is not None:
         observe_remaining_quota(ticket.quota_key, remaining, source="query_result")
@@ -1133,9 +1084,7 @@ async def finish_query(ctx: Any, ticket: GuardTicket, response: dict[str, Any]) 
         **_estimate_fields(ticket.estimate),
         "actual_units": actual,
         "actual_units_source": actual_source,
-        "actual_units_approximate": from_delta,
-        "actual_units_baseline": baseline_source if from_delta else None,
-        "actual_units_overlap": ticket.overlapped if from_delta and tracked else None,
+        "actual_units_approximate": actual_source == "remaining_quota_delta",
         "debited_units": debited,
         **quota_position(known, quota_key=ticket.quota_key),
         "session_spent_units": await _session_spent_units(
@@ -1149,67 +1098,6 @@ async def finish_query(ctx: Any, ticket: GuardTicket, response: dict[str, Any]) 
     if cacheable and await _fetched_with_ticket_credential(ticket):
         _cache_store(ticket.cache_key, response)
     return response
-
-
-def _delta_baseline(
-    ticket: GuardTicket, remaining: float, shared: dict[str, float] | None
-) -> tuple[float | None, str | None]:
-    """Pick the earlier reading a reply's ``remaining_quota`` is measured from. See finish_query.
-
-    ``shared`` is the case's reading, when there is one. Returns (reading, "process" or "case"),
-    or (None, None) when no reading at or above the reply's figure exists, which leaves the
-    query to be recorded at its estimate.
-    """
-    previous = _current_observation(ticket.quota_key)
-    baseline = previous.remaining if previous is not None else None
-    source = "process" if previous is not None else None
-    # A case reading below this reply's figure was taken after the reply and says nothing about it.
-    if shared is not None and shared["remaining"] >= remaining:
-        if baseline is None:
-            usable = shared["age_seconds"] <= get_config().cost_guard_quota_stale_seconds
-        else:
-            usable = shared["remaining"] < baseline
-        if usable:
-            baseline, source = shared["remaining"], "case"
-    if baseline is None or baseline < remaining:
-        return None, None
-    return baseline, source
-
-
-def _counted_by_a_later_reply(ticket: GuardTicket, remaining: float) -> bool:
-    """True when a newer reply, handled while this query was in flight, already took its units.
-
-    Needs all of: another of this process's queries overlapped this one; the reading this process
-    holds came from a query reply handled after this query was admitted; and that reading, as
-    XSIAM reported it (without this process's own debits), is below this reply's figure. The
-    remaining quota only falls within a day, so the lower reading is the newer one and its drop
-    was measured across this query's spend. Anything less certain leaves the query unmeasured,
-    to be recorded at its estimate: an estimate held against a timed-out query, or a reading
-    from get_quota, never makes a query free.
-    """
-    previous = _current_observation(ticket.quota_key)
-    return (
-        ticket.overlapped
-        and ticket.reserved_at is not None
-        and previous is not None
-        and previous.source == "query_result"
-        and previous.observed_at >= ticket.reserved_at
-        and previous.remaining + previous.local_debit_units < remaining
-    )
-
-
-async def _case_quota_reading(ctx: Any, ticket: GuardTicket) -> dict[str, float] | None:
-    """The lowest reading of this tenant's quota any gateway process recorded on the current case today."""
-    engagement = _engagement()
-    read = getattr(engagement, "get_case_quota_reading", None)
-    if read is None or ctx is None:
-        return None
-    try:
-        return await read(ctx, ticket.principal, ticket.quota_key)
-    except Exception as e:
-        # The query has already run; fall back to this process's own reading.
-        logger.warning("Case quota reading unavailable: %s", type(e).__name__)
-        return None
 
 
 async def _fetched_with_ticket_credential(ticket: GuardTicket) -> bool:
@@ -1357,7 +1245,12 @@ class _BudgetSpend:
 
     @property
     def scope(self) -> str:
-        return "case" if self.case_units is not None and self.case_units > self.session_units else "session"
+        """The ledger the budget is counted on: the case whenever there is one and it is not below the session.
+
+        With one session on a case the two are equal, and the budget still follows the case: a new
+        session on the same case starts from the case's spend, so the message must not say "session".
+        """
+        return "case" if self.case_units is not None and self.case_units >= self.session_units else "session"
 
     @property
     def recorded_units(self) -> float:
@@ -2183,8 +2076,6 @@ def _cache_lookup(key: str) -> dict[str, Any] | None:
         {
             "actual_units": 0.0,
             "actual_units_source": "cache",
-            "actual_units_baseline": None,
-            "actual_units_overlap": None,
             "cached": True,
             "approved": False,
             "approval_method": None,

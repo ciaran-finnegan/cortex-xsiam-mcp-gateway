@@ -446,8 +446,10 @@ The held units are the estimates of this principal's queries still running in
 this gateway process. Queries running in another gateway process are not seen
 until their spend is recorded on the case.
 
-Without a case, or when this session alone has spent more than the case shows,
-the same message reads "22.8 units are recorded on this session". The payload
+With a case the message says the budget is counted per case even while this
+session is the case's only one, because a new session on the case starts from
+the case's spend. Without a case, or when this session alone has spent more
+than the case shows (after a switch to a new case id), the same message reads "22.8 units are recorded on this session". The payload
 carries `budget_units`, `recorded_units`, `inflight_units` (the held estimates),
 `spent_units` (their sum), `session_spent_units`, `case_spent_units` and
 `budget_basis` (`case` or `session`). A new MCP session on the same case
@@ -458,63 +460,39 @@ from the session's own spend.
 
 `actual_units` is XSIAM's `query_cost` when the reply carries one. Most tenants
 report only `remaining_quota`, a tenant-wide figure, so the guard then takes
-the drop since an earlier reading (`actual_units_source:
-"remaining_quota_delta"`, `actual_units_approximate: true`). Which earlier
-reading it uses decides whether a unit is counted once:
+the drop since this gateway process's last reading of it
+(`actual_units_source: "remaining_quota_delta"`, `actual_units_approximate:
+true`). The last reading is the newer of a `get_quota` refresh and the
+`remaining_quota` of the last reply this process handled. This assumes a
+reply's `remaining_quota` is the tenant's figure when XSIAM produced the reply.
 
-1. **This process's last reading.** Every reply moves it, except the late
-   overlapping reply described below, so two queries that overlap in one
-   process are each measured from the reading before their own reply and share
-   the drop between them. Their sum is what the tenant spent;
-   the split between them is not exact, and `actual_units_overlap: true` marks
-   both. If the process handles two overlapping replies in the opposite order
-   to the one XSIAM produced them in, the newer reply's drop already holds the
-   older query's units: the older reply is recorded at 0 and does not move the
-   reading back up. Before this, it did move the reading up, and the next query
-   was charged for the same units again.
-2. **The lowest reading on the case today, when that is lower.** With
-   `ENGAGEMENT_STORE_DIR` set, every recorded query also leaves the tenant's
-   `remaining_quota` on the case file (`quota_readings`, the lowest of the UTC
-   day per tenant). A process's own reading goes stale while other gateway
-   processes on the case spend; measured from it, their spend would be booked
-   a second time. `actual_units_baseline` is `case` when this reading was used
-   and `process` otherwise. A process with no reading of its own, such as a
-   new stdio gateway on a tenant whose `get_quota` reply has no
-   `remaining_quota`, uses the case's reading only while it is at most
-   `COST_GUARD_QUOTA_STALE_SECONDS` old. A reply priced by its own
-   `query_cost` leaves no reading on the case, because it booked only its own
-   cost and not the rest of the drop. A peer that measures by quota delta at
-   the same moment then books the whole drop, its own units and that reply's,
-   so the case records too much, never too little. A higher reading replaces
-   the stored one once that is more than 60 seconds old, which covers the daily
-   reset and a quota top-up, and a reply logged before 00:00 UTC is never
-   written as the new day's reading.
+When that reading is below the reply's figure, for example an older reply
+handled after a newer one from an overlapping query, the guard reports no
+`actual_units` for it, never 0. The engagement log then records the session's
+own drop since its previous reply when there is one, else the estimate's high
+bound, flagged `units_estimated`.
 
-When neither reading is at or above the reply's figure the query has no
-measured cost and is recorded at its estimate's high bound, flagged
-`units_estimated`; the session's own older reading is not used in its place.
-The one exception is the late overlapping reply in rule 1, which is recorded
-at 0 because a newer reply already carried its units.
+The figure leans towards recording too much:
 
-Before this rule two stdio gateways alternating 1-unit queries on one case
-each recorded 2 units per query after their first, because each measured from
-its own last reply. Over one day of use a case recorded 22.8 units while the
-tenant had spent about 10, and the 25-unit budget refused further queries.
+- Spend by anything else on the tenant between the two readings lands in it:
+  other API clients (playbooks, SOC tooling) and other gateway processes,
+  including processes working the same case. Each process measures from its
+  own last reading, so gateway processes that share a case each book the
+  other's spend: two stdio gateways alternating 1-unit queries record about 2
+  units per query after their first, and a case can reach its budget before
+  the tenant has spent that much. Work one case from one gateway process, or
+  lower `COST_GUARD_QUOTA_STALE_SECONDS` where `get_quota` reports the
+  remaining quota, to narrow the gap.
+- Two queries that overlap in one process are each measured from the reading
+  before their own reply, so they share the drop between them; the split is
+  not exact.
+- An older reply handled after a newer one moves the reading back up, so the
+  next query's drop can include units the newer reply already booked.
 
-What the rule cannot see: spend by other API clients (playbooks, SOC tooling),
-and by gateway processes working a different case or none, between the two
-readings still lands in the figure. Lower `COST_GUARD_QUOTA_STALE_SECONDS` to
-shorten that interval where `get_quota` reports the remaining quota, or give
-the processes one case. Two more limits, both of which record too much rather
-than too little:
-
-- The case reading is read when a reply is measured and written a few
-  milliseconds later with the query's log entry. Two processes that measure
-  inside that gap both start from the same reading, and the units between
-  their replies are recorded twice.
-- A reply from one process that is handled after a newer reply from another
-  process has been recorded finds the case reading below its own figure,
-  ignores it, and measures from its own process's last reading.
+One limit can record too little. If XSIAM charges a running query before its
+reply, and a reading lands in between (a `get_quota` refresh for another call,
+or another query's reply priced by its own `query_cost`), the running query is
+measured from that later reading and the part charged before it is missed.
 
 The reserve does not use recorded spend at all. It is checked against this
 process's latest reading of XSIAM's remaining quota, less its own debits and
@@ -524,10 +502,9 @@ processes and API clients by that long.
 
 Every result carries `quota`: `estimate_units`, `estimate_class`,
 `estimate_band`, `actual_units` (from `query_cost`, else the drop in
-`remaining_quota`), `actual_units_source`, `actual_units_approximate`,
-`actual_units_baseline` and `actual_units_overlap` (both `null` unless the
-figure is a quota delta; see [Measured cost](#measured-cost)), `debited_units`
-(the estimate held against a timed-out query), `session_spent_units`, `cached`, `approved`,
+`remaining_quota`; see [Measured cost](#measured-cost)), `actual_units_source`,
+`actual_units_approximate`, `debited_units` (the estimate held against a
+timed-out query), `session_spent_units`, `cached`, `approved`,
 `approval_method`, and this gateway process's view of the quota position:
 `remaining_units` today (the last XSIAM reading less this process's own debits),
 `remaining_source` (`get_quota` or `query_result`), `remaining_age_seconds` (age
@@ -578,9 +555,7 @@ every credential profile shares them. Cache entries, approval totals, quota
 readings, reservations, and slot timings live in the gateway process. Each
 replica keeps its own, so N replicas allow up to N times the approval cap and
 can each admit queries against the same reserve; size the cap and reserve with
-the replica count in mind. The one figure processes share is the quota reading
-kept on a case file, which is used only to measure a query's cost, never for
-the reserve.
+the replica count in mind.
 
 ## Endpoint script execution
 

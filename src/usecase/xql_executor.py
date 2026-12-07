@@ -138,7 +138,6 @@ async def _run_admitted(
         response=response,
         duration_ms=duration_ms,
         estimated_units=ticket.estimate.high_units,
-        quota_key=ticket.quota_key,
     )
     await observe_xql_execution(
         ctx,

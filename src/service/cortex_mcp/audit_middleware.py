@@ -192,7 +192,6 @@ _QUOTA_NUMBER_FIELDS = ("estimate_units", "actual_units", "debited_units", "rema
 _QUOTA_LABEL_FIELDS = {
     "estimate_class": {"light", "medium", "heavy", "extreme"},
     "actual_units_source": {"query_cost", "remaining_quota_delta", "cache"},
-    "actual_units_baseline": {"process", "case"},
     "approval_method": {"elicitation", "approval_argument"},
 }
 
@@ -209,7 +208,7 @@ def _quota_summary(quota: Any) -> dict[str, Any] | None:
     for key, allowed in _QUOTA_LABEL_FIELDS.items():
         if quota.get(key) in allowed:
             summary[key] = quota[key]
-    for key in ("cached", "approved", "actual_units_overlap"):
+    for key in ("cached", "approved"):
         if isinstance(quota.get(key), bool):
             summary[key] = quota[key]
     return summary
