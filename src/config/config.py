@@ -212,7 +212,7 @@ class Settings(BaseSettings):
     cost_guard_dataset_tiers: str = Field(
         (
             '{"xdr_data":"heavy","xdr_*":"heavy","*_story":"heavy",'
-            '"amazon_aws_raw":"heavy","msft_azure_raw":"heavy","google_gcp_*":"heavy",'
+            '"auth_logs":"heavy","amazon_aws_raw":"heavy","msft_azure_raw":"heavy","google_gcp_*":"heavy",'
             '"panw_ngfw_traffic_raw":"medium","panw_ngfw_url_raw":"medium","msft_azure_flowlogs_raw":"medium",'
             '"xql_query_center_history":"light"}'
         ),
