@@ -14,7 +14,11 @@ from types import SimpleNamespace
 import httpx
 import pytest
 from fastmcp import FastMCP
-from fastmcp.server.elicitation import AcceptedElicitation, DeclinedElicitation
+from fastmcp.server.elicitation import (
+    AcceptedElicitation,
+    CancelledElicitation,
+    DeclinedElicitation,
+)
 from pydantic import ValidationError
 
 from config.config import Settings, get_config
@@ -1166,6 +1170,19 @@ def test_a_plain_space_is_still_allowed():
     path = "C:\\Users\\user1\\My Documents\\report.txt"
     assert triage.validate_paths([path], limit=20, denied=triage.BUILTIN_DENIED_PATHS) == [path]
 
+
+
+@pytest.mark.asyncio
+async def test_cancelled_prompt_never_falls_back_to_a_typed_approval(fetcher, audit_events):
+    async def cancel(message, response_type):
+        return CancelledElicitation()
+
+    first = await _call(_ctx(elicit=cancel))
+    typed = await _call(_ctx(elicit=cancel), approval=APPROVAL)
+
+    assert first["rule"] == "approval_cancelled" and typed["rule"] == "approval_cancelled"
+    assert triage.FILE_RETRIEVAL_PATH not in fetcher.paths()
+    assert audit_events[-1]["triage"]["rule"] == "approval_cancelled"
 
 # --- Approval lifetime ---
 

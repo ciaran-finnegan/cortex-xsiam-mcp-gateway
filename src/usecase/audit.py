@@ -305,6 +305,49 @@ def create_triage_audit_event(
     }
 
 
+
+def create_response_action_audit_event(
+    *,
+    decision: str,
+    outcome: str,
+    principal: MCPContext,
+    tool: str,
+    details: dict[str, Any],
+) -> dict[str, Any]:
+    """Build a response action event: isolation, quarantine, hash lists, scans, case and alert updates.
+
+    Callers pass identifiers, counts, hashes, allowlisted field values and the stated reason only:
+    never approval text, a free-text comment, endpoint names or users, an XSIAM reply body or
+    credentials.
+    """
+    config = get_config()
+    event = {
+        "schema_version": "1.0",
+        "event_type": "cortex_xsiam_mcp.response_action",
+        "event_id": str(uuid.uuid4()),
+        "timestamp": datetime.now(UTC).isoformat(),
+        "service": "cortex-xsiam-mcp-gateway",
+        "decision": decision,
+        "outcome": outcome,
+        "tool": tool,
+        "transport": config.mcp_transport,
+        "principal": {
+            "id": principal.principal_id,
+            "groups": list(principal.groups),
+        },
+        "engagement": {
+            "mode": principal.mode,
+            "case_id": principal.case_id,
+            "source": principal.engagement_source,
+        },
+        "response_action": {key: value for key, value in details.items() if value is not None},
+    }
+    batch = _batch_audit.get()
+    if batch:
+        event["batch"] = dict(batch)
+    return event
+
+
 MAX_LEARNING_AUDIT_CHANGES = 100
 
 
