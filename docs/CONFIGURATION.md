@@ -376,10 +376,12 @@ Rules, in order:
    submission is released without a debit.
 4. A query whose estimate exceeds the approval threshold needs approval. When
    the MCP client supports elicitation, the guard asks the analyst directly with
-   the estimate and alternatives. Otherwise, or when that prompt is cancelled,
-   the tool's `approval` argument must carry the analyst's own words; the
-   gateway stores only its SHA-256 and counts the approved units against a
-   per-principal daily cap. An explicit decline is final for that call.
+   the estimate and alternatives, and only an accepted prompt approves: a
+   cancelled, timed-out or failed prompt is refused (`approval_cancelled`) and
+   never falls back to the `approval` argument. Without elicitation, the tool's
+   `approval` argument must carry the analyst's own words; the gateway stores
+   only its SHA-256 and counts the approved units against a per-principal daily
+   cap. An explicit decline is final for that call.
 
 The approval threshold and reserve come from the current engagement mode's
 policy (`get_mode_policy`, set with `ENGAGEMENT_MODE_POLICY`); the settings
@@ -388,11 +390,11 @@ spend in the engagement session log plus the current query. Only queries that
 reach XSIAM are written to the engagement log: a refusal runs nothing, and a
 cache hit is a repeat of a query already logged under the same mode and case. An `approval` string is an accountability record, not proof
 that a human typed it; the cap bounds what an agent could approve for itself,
-and clients with elicitation never rely on it unless the prompt is cancelled.
+and clients with elicitation never rely on it.
 
 A refusal returns `success: false`, `error: "cost_guard"`, a `message` beginning
 "Query not allowed by the cost guard", the `rule` (`approval_required`,
-`approval_declined`, `approval_cap`, `reserve`, or `long_running_slots`), the
+`approval_declined`, `approval_cancelled`, `approval_cap`, `reserve`, or `long_running_slots`), the
 `estimate`, `remaining_units`, `reserve_units`, `approval_threshold_units`,
 `mode`, and deterministic `alternatives`, each with its own estimate: the last
 7 days and 24 hours of the window, a host filter when the engagement lists

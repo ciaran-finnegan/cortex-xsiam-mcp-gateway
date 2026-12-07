@@ -29,6 +29,14 @@ This project follows a lightweight changelog format until stable releases begin.
   endpoint scripts, file retrieval and response actions, instead of falling
   back to a typed `approval` argument the model could write. `batch` input now
   refuses `run_endpoint_script` and `retrieve_endpoint_files`.
+- Security: the XQL cost guard follows the same rule. With elicitation
+  available, only an accepted prompt approves a query above the threshold; a
+  cancelled, timed-out or failed prompt refuses it (`approval_cancelled`) and
+  the `approval` argument is ignored (#118).
+- Fix: `block_hash` / `allow_hash` without a `case_id` build the write
+  credential before the daily reservation and the `approved` audit event, so a
+  credential failure is refused (`credential_unavailable`) without consuming
+  the daily count or leaving an `approved` event with no closing event (#118).
 
 - `python -m intents propose`, phase 1 of the AI learner (#99): an operator-run
   command that reads engagement manifests, mined step pairs, replay scores and the
