@@ -768,6 +768,12 @@ holding:
 - `AUDIT_LOG_ENABLED=true` and `AUDIT_LOG_FAIL_CLOSED=true`. Every write emits
   an audit event before the XSIAM call and is not made if that event cannot be
   emitted; that guarantee needs fail-closed audit.
+- `AUDIT_LOG_XSIAM_HTTP_COLLECTOR_ENABLED=true` with
+  `AUDIT_LOG_XSIAM_HTTP_COLLECTOR_URL` and `AUDIT_LOG_XSIAM_HTTP_COLLECTOR_API_KEY`.
+  Fail-closed audit can only refuse a call when the export fails; the process
+  log never refuses a write, so without the collector the guarantee is empty.
+  `RESPONSE_ACTION_ALLOW_PROCESS_LOG_AUDIT=true` accepts process-log-only audit
+  instead (startup logs a warning).
 - `XSIAM_CREDENTIAL_BROKER_ENABLED=true` and
   `RESPONSE_ACTION_CREDENTIAL_PROFILE` set to the `profile_name` (or group key)
   of a complete entry in `XSIAM_CREDENTIAL_PROFILES`. Every response action,
@@ -779,6 +785,7 @@ holding:
 | Variable | Default | Description |
 | --- | --- | --- |
 | `RESPONSE_ACTION_CREDENTIAL_PROFILE` | empty | Name of the write-capable credential profile used by every response action. Required when any response feature is on. |
+| `RESPONSE_ACTION_ALLOW_PROCESS_LOG_AUDIT` | `false` | Accept response actions audited only to the process log, without the XSIAM HTTP collector. Fail-closed audit cannot then stop an action whose event is lost. |
 | `RESPONSE_ACTION_DENIED_ENDPOINT_NAMES` | `[]` | JSON list of glob patterns matched case-insensitively against the endpoint name XSIAM reports, for example `["dc*", "*-dc-*"]` for domain controllers. A match, or an endpoint with no name while the list is not empty, refuses `isolate_endpoint`, `quarantine_file` and `restore_file`. Release is not blocked, so a denied endpoint can always be brought back. An invalid value refuses those tools and fails startup. |
 
 ### Every call
@@ -809,6 +816,9 @@ Example for a `Security` group with every feature on:
 TOOL_ACCESS_POLICY='{"Security": ["*"]}'
 AUDIT_LOG_ENABLED=true
 AUDIT_LOG_FAIL_CLOSED=true
+AUDIT_LOG_XSIAM_HTTP_COLLECTOR_ENABLED=true
+AUDIT_LOG_XSIAM_HTTP_COLLECTOR_URL=https://api-tenant.example.com/logs/v1/event
+# AUDIT_LOG_XSIAM_HTTP_COLLECTOR_API_KEY: inject at start.
 XSIAM_CREDENTIAL_BROKER_ENABLED=true
 XSIAM_CREDENTIAL_PROFILES='{"Security": {"api_key_env": "XSIAM_RESPONDER_KEY", "api_key_id_env": "XSIAM_RESPONDER_KEY_ID", "profile_name": "responder"}}'
 RESPONSE_ACTION_CREDENTIAL_PROFILE=responder

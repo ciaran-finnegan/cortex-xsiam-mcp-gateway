@@ -219,7 +219,10 @@ policy middleware denies first produces only the tool invocation event with
 
 Each write that runs emits `decision=approved` immediately before the XSIAM call
 and `decision=submitted` after it. If the `approved` event cannot be emitted the
-call is not made.
+call is not made. Response actions require the XSIAM HTTP collector export,
+because only a failed export can stop a call: the process log never refuses a
+write. `RESPONSE_ACTION_ALLOW_PROCESS_LOG_AUDIT=true` opts out of that
+requirement.
 
 | Field | Description |
 | --- | --- |

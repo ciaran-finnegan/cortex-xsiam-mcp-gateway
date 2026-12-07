@@ -21,7 +21,7 @@ from entities.exceptions import PAPIClientRequestError
 from entities.MCPContext import MCPContext
 from pkg.client import PAPIClient
 from service.cortex_mcp.server import RESPONSE_ACTION_INSTRUCTIONS, create_mcp_server
-from usecase import response_actions, script_run
+from usecase import audit, response_actions, script_run
 from usecase.builtin_components import response_actions as tools
 from usecase.builtin_components.response_actions import ResponseActionsModule
 from usecase.engagement import RESPONSE_ACTION_TOOL_NAMES, hidden_tools_for_mode
@@ -160,6 +160,13 @@ class ActionFetcher:
         raise AssertionError(f"unexpected XSIAM path {path}")
 
 
+exported = []
+
+
+async def _record_export(payload):
+    exported.append(json.loads(payload))
+
+
 def _ctx(groups=("Security",), principal_id="analyst@example.test", mode="incident_response", elicit=None):
     ctx = SimpleNamespace(
         request_context=SimpleNamespace(
@@ -207,7 +214,14 @@ def settings(monkeypatch):
     monkeypatch.setattr(config, "script_run_api_timeout_seconds", 30)
     monkeypatch.setattr(config, "audit_log_enabled", True)
     monkeypatch.setattr(config, "audit_log_fail_closed", True)
-    monkeypatch.setattr(config, "audit_log_xsiam_http_collector_enabled", False)
+    # Response actions need the audit export, so fail-closed audit can actually refuse. The export
+    # is recorded here; nothing is sent.
+    monkeypatch.setattr(config, "audit_log_xsiam_http_collector_enabled", True)
+    monkeypatch.setattr(config, "audit_log_xsiam_http_collector_url", "https://collector.example.test/logs")
+    monkeypatch.setattr(config, "audit_log_xsiam_http_collector_api_key", "synthetic-collector-key")
+    monkeypatch.setattr(config, "response_action_allow_process_log_audit", False)
+    monkeypatch.setattr(audit, "_send_to_xsiam_http_collector", _record_export)
+    exported.clear()
     for feature in FEATURES:
         monkeypatch.setattr(config, f"{feature}_enabled", True)
         monkeypatch.setattr(config, f"{feature}_groups", "Security, Tier1")
@@ -362,7 +376,17 @@ async def test_status_tool_is_refused_when_no_action_feature_is_on(monkeypatch, 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("setting", "value"), [("audit_log_enabled", False), ("audit_log_fail_closed", False)])
+@pytest.mark.parametrize(
+    ("setting", "value"),
+    [
+        ("audit_log_enabled", False),
+        ("audit_log_fail_closed", False),
+        # Without the export, fail-closed audit can never refuse an action.
+        ("audit_log_xsiam_http_collector_enabled", False),
+        ("audit_log_xsiam_http_collector_url", ""),
+        ("audit_log_xsiam_http_collector_api_key", ""),
+    ],
+)
 async def test_actions_need_audit_on_and_fail_closed(monkeypatch, fetcher, setting, value):
     monkeypatch.setattr(get_config(), setting, value)
 
@@ -373,6 +397,48 @@ async def test_actions_need_audit_on_and_fail_closed(monkeypatch, fetcher, setti
     scan = await tools.scan_endpoint(_ctx(), endpoint_ids=[ENDPOINT], reason=REASON, approval=APPROVAL)
     assert scan["rule"] == "audit_required"
     assert fetcher.requests == []
+
+
+@pytest.mark.asyncio
+async def test_process_log_only_audit_needs_an_explicit_opt_in(monkeypatch, fetcher, caplog):
+    monkeypatch.setattr(get_config(), "audit_log_xsiam_http_collector_enabled", False)
+    monkeypatch.setattr(get_config(), "response_action_allow_process_log_audit", True)
+
+    with caplog.at_level("WARNING", logger=response_actions.__name__):
+        response_actions.validate_response_action_settings()
+
+    assert "process log only" in caplog.text
+    assert (await _approved(tools.block_hash, hashes=[SHA], reason=REASON))["success"] is True
+    assert exported == []
+
+
+def test_process_log_audit_opt_in_is_off_by_default():
+    assert Settings.model_fields["response_action_allow_process_log_audit"].default is False
+
+
+@pytest.mark.asyncio
+async def test_a_failed_audit_export_stops_the_action(monkeypatch, fetcher):
+    # The real audit path: with the collector on and fail-closed, a lost "approved" event means no write.
+    async def collector_down(payload):
+        raise httpx.ConnectError("collector unreachable")
+
+    monkeypatch.setattr(audit, "_send_to_xsiam_http_collector", collector_down)
+    ctx = _ctx()
+    await tools.block_hash(ctx, hashes=[SHA], reason=REASON)
+
+    result = await tools.block_hash(ctx, hashes=[SHA], reason=REASON, approval=APPROVAL)
+
+    assert result["success"] is False and result["executed"] is False
+    assert fetcher.writes() == []
+    assert response_actions._daily == {}
+
+
+@pytest.mark.asyncio
+async def test_events_are_exported_before_and_after_the_write(fetcher):
+    assert (await _approved(tools.block_hash, hashes=[SHA], reason=REASON))["success"] is True
+
+    decisions = [event["decision"] for event in exported if event.get("event_type") == "cortex_xsiam_mcp.response_action"]
+    assert decisions[-2:] == ["approved", "submitted"]
 
 
 def test_audit_settings_do_not_matter_when_every_feature_is_off(monkeypatch):

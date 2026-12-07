@@ -311,6 +311,20 @@ def audit_refusal() -> str | None:
         return "response actions need AUDIT_LOG_ENABLED=true"
     if not config.audit_log_fail_closed:
         return "response actions need AUDIT_LOG_FAIL_CLOSED=true, so an action is never made without its audit event"
+    # Fail-closed export can only fail when events go to the HTTP collector: the process log never
+    # refuses a write, so without the collector the check passes but cannot ever stop an action.
+    if not config.response_action_allow_process_log_audit:
+        if not config.audit_log_xsiam_http_collector_enabled:
+            return (
+                "response actions need AUDIT_LOG_XSIAM_HTTP_COLLECTOR_ENABLED=true, because fail-closed audit can "
+                "only refuse an action when its event cannot be exported (set RESPONSE_ACTION_ALLOW_PROCESS_LOG_AUDIT"
+                "=true to accept process-log-only audit)"
+            )
+        if not config.audit_log_xsiam_http_collector_url.strip() or not config.audit_log_xsiam_http_collector_api_key:
+            return (
+                "response actions need AUDIT_LOG_XSIAM_HTTP_COLLECTOR_URL and AUDIT_LOG_XSIAM_HTTP_COLLECTOR_API_KEY "
+                "for the audit export"
+            )
     return None
 
 
@@ -342,6 +356,11 @@ def validate_response_action_settings() -> None:
         problem = audit_refusal() or credential_refusal()
         if problem is not None:
             raise ResponseActionSettingsError(problem)
+        if config.response_action_allow_process_log_audit and not config.audit_log_xsiam_http_collector_enabled:
+            logger.warning(
+                "Response actions are audited to the process log only (RESPONSE_ACTION_ALLOW_PROCESS_LOG_AUDIT=true): "
+                "AUDIT_LOG_FAIL_CLOSED cannot refuse an action whose audit event is lost."
+            )
     if config.endpoint_isolation_enabled or config.file_quarantine_enabled or config.file_restore_enabled:
         denied_endpoint_patterns()
     if config.file_quarantine_enabled:

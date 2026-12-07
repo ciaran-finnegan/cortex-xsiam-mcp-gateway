@@ -33,6 +33,12 @@ This project follows a lightweight changelog format until stable releases begin.
   available, only an accepted prompt approves a query above the threshold; a
   cancelled, timed-out or failed prompt refuses it (`approval_cancelled`) and
   the `approval` argument is ignored (#118).
+- Security: response actions now also require the XSIAM HTTP collector audit
+  export (`AUDIT_LOG_XSIAM_HTTP_COLLECTOR_ENABLED=true`, URL and key), since
+  fail-closed audit can only refuse a call when the export fails. Startup
+  fails and calls are refused (`audit_required`) otherwise.
+  `RESPONSE_ACTION_ALLOW_PROCESS_LOG_AUDIT=true` (default `false`) accepts
+  process-log-only audit with a startup warning (#118).
 - Fix: `block_hash` / `allow_hash` without a `case_id` build the write
   credential before the daily reservation and the `approved` audit event, so a
   credential failure is refused (`credential_unavailable`) without consuming
