@@ -68,7 +68,9 @@
 
 ## Beta
 
-- [ ] Add field-level output redaction.
+- [x] Add field-level output redaction
+      ([Configuration](CONFIGURATION.md#output-redaction),
+      [Security Model](SECURITY_MODEL.md#output-redaction)).
 - [x] Add curated dataset catalogue configuration for production tenants: a
       built-in catalogue plus an operator overlay, validated at startup.
 - [ ] Cache the tenant dataset list for `list_log_datasets`, `find_datasets`,

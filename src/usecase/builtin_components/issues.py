@@ -32,6 +32,7 @@ from usecase.log_policy import (
     ensure_dataset_authorized,
     ensure_raw_xql_authorized,
 )
+from usecase.output_redaction import RedactionRefusal, ensure_raw_xql_unredacted
 from usecase.xql_builder import enforce_terminal_xql_limit, terminal_xql_limit
 from usecase.xql_discovery import extract_xql_rows
 from usecase.xql_executor import run_xql_query
@@ -160,6 +161,8 @@ async def execute_xql_query(ctx: Context,
         # Raw XQL can reference joins or subqueries, so it is available only to
         # principals whose dataset policy grants all datasets.
         ensure_dataset_authorized(context, ALL_DATASETS)
+        # Raw XQL can rename, aggregate or serialise any field, so redaction refuses it outright.
+        ensure_raw_xql_unredacted(context, query)
         normalized_timeframe = normalize_timeframe(timeframe)
         safe_limit = min(max(int(result_limit), 1), get_config().dataset_query_max_rows)
         bounded_query = enforce_terminal_xql_limit(query, safe_limit)
@@ -204,6 +207,9 @@ async def execute_xql_query(ctx: Context,
     except (PAPIConnectionError, PAPIAuthenticationError, PAPIServerError, PAPIClientRequestError, PAPIResponseError, PAPIClientError) as e:
         logger.exception(f"PAPI error while executing XQL query: {e}")
         return create_response(data={"error": str(e)}, is_error=True)
+    except RedactionRefusal as e:
+        logger.info("Raw XQL refused by output redaction: %s", e.rule)
+        return create_response(data=e.payload, is_error=True)
     except ToolAuthorizationError as e:
         logger.info("Raw XQL authorization denied: %s", e)
         return create_response(data={"error": str(e)}, is_error=True)

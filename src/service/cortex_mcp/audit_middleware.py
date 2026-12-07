@@ -25,6 +25,12 @@ from usecase.identity import (
     resolve_mcp_context,
 )
 from usecase.log_policy import ToolAuthorizationError
+from usecase.output_redaction import (
+    RedactionRefusal,
+    current_audit_summary,
+    open_call_state,
+    reset_call_state,
+)
 from usecase.response_actions import RESPONSE_ACTION_RULES
 from usecase.script_run import SCRIPT_RUN_RULES
 from usecase.triage import FILE_RETRIEVAL_RULES
@@ -50,6 +56,7 @@ class ToolAuditMiddleware(Middleware):
         arguments = context.message.arguments or {}
         selection_token = clear_current_credential_selection()
         error_class_token = clear_current_xql_error_class()
+        redaction_token = open_call_state()
         scope_token = None
 
         try:
@@ -90,6 +97,7 @@ class ToolAuditMiddleware(Middleware):
                         xql_error_class=get_current_xql_error_class(),
                         xql_upstream_error=get_current_xql_upstream_error(),
                         xql_start_attempts=get_current_xql_start_attempts(),
+                        output_redaction=current_audit_summary(),
                     )
                 )
                 raise
@@ -109,10 +117,12 @@ class ToolAuditMiddleware(Middleware):
                     xql_error_class=get_current_xql_error_class(),
                     xql_upstream_error=get_current_xql_upstream_error(),
                     xql_start_attempts=get_current_xql_start_attempts(),
+                    output_redaction=current_audit_summary(),
                 )
             )
             return result
         finally:
+            reset_call_state(redaction_token)
             reset_current_xql_error_class(error_class_token)
             if scope_token is not None:
                 exit_engagement_scope(scope_token)
@@ -148,7 +158,7 @@ def _infer_outcome(result: ToolResult) -> str:
 
 
 def _infer_exception_outcome(error: Exception) -> str:
-    if isinstance(error, (IdentityAuthenticationError, ToolAuthorizationError, CostGuardRefusal)):
+    if isinstance(error, (IdentityAuthenticationError, ToolAuthorizationError, CostGuardRefusal, RedactionRefusal)):
         return "denied"
     return "error"
 

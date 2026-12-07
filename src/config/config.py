@@ -46,6 +46,8 @@ class Settings(BaseSettings):
         "Security,Admin",
         validation_alias="RAW_XQL_PRIVILEGED_GROUPS",
     )
+    # JSON list of {"datasets", "fields", "exempt_groups"} rules. Empty means no redaction.
+    output_redaction_policy: str = Field("", validation_alias="OUTPUT_REDACTION_POLICY")
     tool_access_policy: str = Field(
         (
             '{"Admin":["*"],"Security":["*"],'

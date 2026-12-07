@@ -84,6 +84,64 @@ written inside a comment does not count. Prefer `query_dataset` for routine
 agent workflows because it requires an explicit dataset and compiles only
 allowlisted query operations.
 
+## Output Redaction
+
+`OUTPUT_REDACTION_POLICY` names fields, per dataset, whose values some groups
+must not see. It is a JSON list of rules. Empty or unset (the default) redacts
+nothing and changes no output.
+
+```bash
+export OUTPUT_REDACTION_POLICY='[
+  {"datasets": ["acme_hr_*"], "fields": ["salary", "home_*"], "exempt_groups": ["HR"]},
+  {"datasets": ["acme_hr_payroll"], "fields": ["bank_account"], "exempt_groups": ["Payroll"]}
+]'
+```
+
+| Key | Required | Meaning |
+| --- | --- | --- |
+| `datasets` | yes | Dataset names or `*` / `?` globs. |
+| `fields` | yes | Field names or globs. A name also covers its dotted sub-fields, and a dotted name such as `contact.email` also covers the `contact` column that holds it. A glob may appear only after the last dot (`user.*`, not `*.email`), because the parent part names the column that is redacted whole. |
+| `exempt_groups` | no | Groups that see the fields of this rule. Exact group names, as in dataset policy. |
+
+A field in a matching dataset is redacted for a principal unless one of the
+principal's groups is in that rule's `exempt_groups`. Exemption is per rule: in
+the example a principal in `HR` and `Analyst` sees `salary` but not
+`bank_account`. Dataset and field names match without regard to case. When any
+rule applies to a principal on a dataset, the raw-record fields `_raw_log`,
+`raw_log`, `_raw_json`, `raw_json` and `_raw` are redacted there as well,
+whether or not the rule names them, because they carry every field's value.
+
+The policy is validated at startup. A malformed value stops the server: bad
+JSON, not a list, an unknown key, an empty `datasets` or `fields` list, a
+name with characters other than letters, digits, `_`, `.`, `-`, `*` and `?`, or
+a field pattern with a glob before its last dot. If
+the value becomes unreadable at run time, every call that returns or tests row
+values is refused. No tool reads or changes the policy.
+
+What a principal subject to a rule gets:
+
+| Path | Behaviour |
+| --- | --- |
+| `query_dataset`, `continue_dataset_query`, `search_logs` | A redacted field in a filter, sort, group-by, metric, metric alias or time bucket is refused before the query runs, with error `output_redaction`, the rule (`filter`, `sort`, `group_by`, `metric`, `metric_alias` or `time_bucket`), the dataset and the field. Dry runs are refused the same way. A projected redacted field is returned as `"[REDACTED]"`, nulls included, and the response carries a `redaction` block naming the redacted fields and the number of values. |
+| `discover_log_fields`, `dataset_health` field lists | Field names stay visible. A redacted field is marked `"redacted": true` and its type is reported as `redacted`. |
+| Helpers built on typed plans: `entity_activity`, `dataset_health`, `resolve_entity`, `firewall_traffic`, `firewall_verdict`, `threat_intel_lookup` | The same rules. A helper whose own plan filters, sorts, groups or measures on a redacted field is refused; projected values in samples and summaries are replaced. `provenance.redaction` lists the redacted fields per dataset. |
+| `coverage_gap` | Refused (rule `generated_query`) when any rule applies to the caller on either dataset, because its joined output is derived from host fields. |
+| `execute_xql_query`, `validate_xql` with `probe` | Refused (rule `raw_xql`) when any rule applies to the caller on a dataset the query reads. Refused (rule `raw_xql_unresolved_dataset`) when the caller is subject to any rule and the query's datasets cannot all be named: a top-level pipeline or a subquery (in a `join`, a `union` or an `in (...)` filter) that starts from no dataset clause, so reads the tenant's default query target, even when another part of the query names a dataset; `preset`, `datamodel`, `call`, `cold_dataset`; or a dataset that is not a plain name. `validate_xql` static checks still run; only the probe, which reports whether a row matched, is refused. |
+| `get_cases`, `get_case_details` | Refused (rule `api_records`) when a rule applies to the caller on `cases`, `incidents`, `alerts` or `issues`. These API records cannot be redacted field by field, and case descriptions are generated from alerts and usually name the host and user. |
+| `get_issues`, `get_alert_playbook_run` | Refused (rule `api_records`) when a rule applies to the caller on `alerts` or `issues`. |
+| Response actions `update_case`; `update_alert`; `block_hash` and `allow_hash` with a `case_id` | Refused (rule `api_records`) under the same rules as `get_cases` (for `update_case` and the hash tools with a `case_id`) and `get_issues` (for `update_alert`), before anything is read from XSIAM. Each reads the case or alert it changes and shows it in its first, unapproved call. The feature's own switch and groups are checked first, so a caller who may not use the tool learns nothing about the policy. `block_hash` and `allow_hash` without a `case_id` read no case. |
+| `isolate_endpoint`, `unisolate_endpoint`, `quarantine_file`, `restore_file`, `scan_endpoint` | Not covered: their previews show endpoint names and users from the endpoint API, like `get_filtered_endpoints`. Control them with `TOOL_ACCESS_POLICY` and each feature's groups. |
+| Any tool the gateway has not classified, such as an operator's custom or remote component tool | Refused (rule `unclassified_tool`) for a principal subject to any rule, because nobody has said whether it returns redacted values. Every built-in and bundled OpenAPI tool is classified in `TOOL_REDACTION_CLASSES` in `src/usecase/output_redaction.py`, and a test fails when one is not. |
+
+A continuation cursor is bound to the redaction policy as well as the dataset
+policy, so changing the redaction policy invalidates outstanding cursors, and
+the continued plan is checked again on every call. The audit event of each call
+carries an `output_redaction` object with the datasets redacted, the number of
+fields and values redacted, and the rule and dataset of every refusal. It never
+holds field names or values. See
+[Security Model](SECURITY_MODEL.md#output-redaction) for what redaction does and
+does not protect against.
+
 ## Incoming Identity
 
 HTTP transport supports four identity modes: Entra bearer tokens, a trusted

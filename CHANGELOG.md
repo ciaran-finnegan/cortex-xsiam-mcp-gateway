@@ -4,6 +4,21 @@ This project follows a lightweight changelog format until stable releases begin.
 
 ## Unreleased
 
+- Field-level output redaction (`OUTPUT_REDACTION_POLICY`), off by default: a
+  JSON list of `{datasets, fields, exempt_groups}` rules, validated at startup.
+  For a principal outside a rule's exempt groups, typed queries and helpers
+  return a redacted field as `"[REDACTED]"` and refuse it in a filter, sort,
+  group-by, metric, metric alias, time bucket or continuation key; raw-record
+  fields are redacted too. Raw XQL and the `validate_xql` probe are refused on
+  affected datasets and on queries whose datasets cannot be named;
+  `coverage_gap` and the case, issue and alert API tools are refused under a
+  matching rule, including the response actions that read a case or alert to
+  preview a change (`update_case`, `update_alert`, and `block_hash` or
+  `allow_hash` with a `case_id`); `get_cases` is refused under a rule on
+  alerts too. Every tool is classified for redaction, and an unclassified
+  tool is refused for a principal subject to any rule. Continuation cursors
+  bind the redaction policy. Audit events carry an
+  `output_redaction` summary of datasets, counts and refusal rules, never values.
 - Cost guard fixes found in a full day of use through several stdio gateways on one case:
   - Gateway processes that share a case each measure a query's cost from their
     own last quota reading, so each books the other's spend and the case can

@@ -31,6 +31,15 @@ from usecase.log_policy import (
     DatasetAuthorizationError,
     ensure_dataset_authorized,
 )
+from usecase.output_redaction import (
+    RedactionRefusal,
+    dataset_redaction,
+    enforce_filter_fields,
+    output_stats,
+    redact_field_catalog,
+    redact_rows,
+    response_block,
+)
 from usecase.xql_builder import (
     MAX_XQL_RESULT_LIMIT,
     build_structured_xql,
@@ -166,6 +175,9 @@ async def search_logs(
         # One slot is kept for a lookahead row, so a result cut at the limit is told apart from a complete one.
         safe_limit = min(max(int(limit), 1), get_config().dataset_query_max_rows, MAX_XQL_RESULT_LIMIT - 1)
         xql = build_structured_xql(dataset, filters, fields, safe_limit + 1)
+        redaction = enforce_filter_fields(
+            context, dataset, [item.get("field") for item in filters or [] if isinstance(item, dict)]
+        )
 
         if dry_run:
             return create_response(
@@ -198,7 +210,7 @@ async def search_logs(
             )
         raw_rows = extract_xql_rows(response_data)
         rows, truncation = bound_result_rows(
-            raw_rows[:safe_limit],
+            redact_rows(raw_rows[:safe_limit], redaction),
             allowed_fields=tuple(fields),
         )
         completeness = completeness_fields(
@@ -219,12 +231,16 @@ async def search_logs(
                 "dataset_policy": policy_decision.__dict__,
                 "xsiam": result_metadata(response_data),
                 "truncation": truncation,
+                **response_block(redaction, output_stats(rows, redaction)),
                 **cost_guard_result_fields(response_data),
             }
         )
 
     except CostGuardRefusal as e:
         logger.info("Log search refused by the cost guard: %s", e.payload["rule"])
+        return create_response(data=e.payload, is_error=True)
+    except RedactionRefusal as e:
+        logger.info("Log search refused by output redaction: %s", e.rule)
         return create_response(data=e.payload, is_error=True)
     except DatasetAuthorizationError as e:
         logger.info(f"Dataset authorization denied: {e}")
@@ -381,7 +397,7 @@ async def discover_log_fields(
             query_id=response_data.get("query_id"),
         )
         fields, truncated = filter_field_catalog(
-            all_fields,
+            redact_field_catalog(all_fields, dataset_redaction(context, dataset)),
             field_name_contains=field_name_contains,
             max_fields=max_fields,
         )
@@ -403,6 +419,9 @@ async def discover_log_fields(
         )
     except CostGuardRefusal as e:
         logger.info("Field discovery refused by the cost guard: %s", e.payload["rule"])
+        return create_response(data=e.payload, is_error=True)
+    except RedactionRefusal as e:
+        logger.info("Field discovery refused by output redaction: %s", e.rule)
         return create_response(data=e.payload, is_error=True)
     except DatasetAuthorizationError as e:
         logger.info("Dataset field discovery denied: %s", e)
