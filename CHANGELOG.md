@@ -31,6 +31,67 @@ This project follows a lightweight changelog format until stable releases begin.
   - `dataset_health(check_expected=true)` returns `status: "not_configured"`
     with how to configure the list when the mode has no expected sources,
     instead of an empty report.
+- Added documentation only: [Deployment Examples](docs/DEPLOYMENT_EXAMPLES.md)
+  with untested Docker Compose, Kubernetes and AWS ECS on Fargate examples under
+  `docs/examples/deploy/`, an [Upgrading](docs/UPGRADING.md) guide with the
+  behaviour changes since `v0.2.0-alpha.1`,
+  [Reference Architectures](docs/REFERENCE_ARCHITECTURES.md) for direct Entra,
+  an AI gateway and static API keys, and a
+  [Security Review Checklist](docs/SECURITY_REVIEW_CHECKLIST.md). No code or
+  workflow changed.
+- Response action tools, each feature off by default behind its own switch and
+  group list, with containment and undo switched separately:
+  `isolate_endpoint` (`ENDPOINT_ISOLATION_*`), `unisolate_endpoint`
+  (`ENDPOINT_RELEASE_*`), `quarantine_file` (`FILE_QUARANTINE_*`),
+  `restore_file` (`FILE_RESTORE_*`), `block_hash` (`HASH_BLOCKLIST_*`),
+  `allow_hash` (`HASH_ALLOWLIST_*`), `scan_endpoint` (`ENDPOINT_SCAN_*`),
+  `update_case` (`CASE_UPDATE_*`) and `update_alert` (`ALERT_UPDATE_*`), plus
+  `get_endpoint_action_status` to follow actions that return an action id.
+  Every call needs a `*`-proof group grant, `incident_response` or
+  `threat_hunt` mode, a reason and the analyst's approval, within per-call and
+  daily caps. Turning any feature on requires `AUDIT_LOG_FAIL_CLOSED=true` and a
+  write-capable `RESPONSE_ACTION_CREDENTIAL_PROFILE`; startup fails otherwise.
+  Approval previews read endpoints (name, platform, last seen, users, isolation
+  state), cases, alerts (name, severity, status, hosts) and, with a `case_id`,
+  hash file names and WildFire verdicts. `RESPONSE_ACTION_DENIED_ENDPOINT_NAMES`
+  refuses isolation, quarantine and restore on matching endpoints, and
+  quarantine refuses paths on the file retrieval deny list. Each write emits a
+  `cortex_xsiam_mcp.response_action` audit event before and after the XSIAM
+  call. The write tools are refused in `batch` input. The PAPI client now
+  reads a 204 reply as `{}`.
+- Security: when the client supports elicitation, a cancelled, timed-out or
+  failed approval prompt now refuses the request (`approval_cancelled`) for
+  endpoint scripts, file retrieval and response actions, instead of falling
+  back to a typed `approval` argument the model could write. `batch` input now
+  refuses `run_endpoint_script` and `retrieve_endpoint_files`.
+
+- `python -m intents propose`, phase 1 of the AI learner (#99): an operator-run
+  command that reads engagement manifests, mined step pairs, replay scores and the
+  intent pilot's session signals from the tenant pack, asks the configured provider
+  for skill step changes, refuses anything outside a closed schema of allowlisted
+  tool and argument names, replays each candidate with `replay_engagement` (no
+  XSIAM call) and writes scored candidates with evidence, model, prompt hash and
+  expiry to `intents/proposals/<run_id>.json`. Nothing is served or applied, and no
+  MCP tool or resource reads the candidates. A candidate passes only when it is no
+  worse than the recorded sequence on facts, units and cache misses across at least
+  `PROPOSAL_MIN_ENGAGEMENTS` (5) engagements and better by `PROPOSAL_MIN_MARGIN`
+  (0.1) on one of them; a step the cache cannot answer counts against it. Model
+  calls and prompt size are capped (`PROPOSAL_MAX_MODEL_CALLS`, 2;
+  `PROPOSAL_MAX_INPUT_CHARS`, 40000), `--dry-run` writes the prompts and sends
+  nothing, and every run, send, candidate and refusal is audited. It refuses
+  without calling the model when the result cache is off or too few engagements
+  are recorded.
+- The intent pilot can call Anthropic Claude on Amazon Bedrock:
+  `INTENT_PROVIDER_KIND=bedrock` uses the Converse API in `INTENT_BEDROCK_REGION`
+  (default `ap-southeast-2`) with credentials from the default chain, optionally
+  through `INTENT_BEDROCK_ROLE_ARN`, assumed on the first call and refreshed before
+  it expires. No static key is configured. Only Anthropic Claude model and
+  inference profile ids are accepted (for example `au.anthropic.claude-opus-5-5`);
+  `max_tokens` (default 4096) and sampling come from `INTENT_PROVIDER_EXTRA_BODY`.
+  Errors are reported by AWS error code, and audit events carry the Bedrock host,
+  model and prompt hash as before. `chat_completions` stays the default, so
+  existing settings are unchanged. Adds the `boto3` dependency. `docs/LEARNING.md`
+  describes a nightly ECS scheduled task.
 - `query_dataset` aggregates that group by a field which may hold an array
   (`alerts.host_name` and `alerts.user_name`, plus fields discovery recorded as
   arrays), or count, count_distinct, min or max it, now add

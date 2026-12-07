@@ -196,7 +196,7 @@ endpoint script events (`decision`, `outcome`, `tool`, `principal`,
 | --- | --- |
 | `decision` | `refused`, `read`, `elicitation`, `approved`, `submitted`, `status`, or `download`. |
 | `outcome` | `denied`, `approved`, `success`, `error`, `rejected`, or `unknown`; for elicitation as for script runs. |
-| `triage.rule` | Refusal rule, for example `disabled`, `group_required`, `mode`, `tool_policy`, `invalid_request`, `path_cap`, `path_denied`, `reason_required`, `results_dir_unavailable`, `daily_cap`, `action_capacity`, `endpoint_unknown`, `approval_required`, `approval_declined`, or `not_owner`. |
+| `triage.rule` | Refusal rule, for example `disabled`, `group_required`, `mode`, `tool_policy`, `invalid_request`, `path_cap`, `path_denied`, `reason_required`, `results_dir_unavailable`, `daily_cap`, `action_capacity`, `endpoint_unknown`, `approval_required`, `approval_declined`, `approval_cancelled`, or `not_owner`. |
 | `triage.case_id`, `alert_count`, `file_artifact_count` | `get_case_details` request and counts. |
 | `triage.alert_id`, `include_war_room`, `task_count` | `get_alert_playbook_run` request and counts. |
 | `triage.endpoint_id`, `path_count`, `paths` | File retrieval request. `paths` is logged once the paths pass validation and the deny list; a denied path is never logged. |
@@ -208,6 +208,37 @@ endpoint script events (`decision`, `outcome`, `tool`, `principal`,
 Alert, playbook and war-room text, file names inside the zip, file content, the
 download link and credentials are never logged. Tool invocation end events
 carry `result.file_retrieval_rule` for a file retrieval refusal.
+
+## Response action events
+
+`isolate_endpoint`, `unisolate_endpoint`, `quarantine_file`, `restore_file`,
+`block_hash`, `allow_hash`, `scan_endpoint`, `update_case`, `update_alert` and
+`get_endpoint_action_status` emit `event_type=cortex_xsiam_mcp.response_action`
+(schema version `1.0`), with the same envelope as triage events. A call the tool
+policy middleware denies first produces only the tool invocation event with
+`outcome=denied` and `result.response_action_rule`.
+
+Each write that runs emits `decision=approved` immediately before the XSIAM call
+and `decision=submitted` after it. If the `approved` event cannot be emitted the
+call is not made.
+
+| Field | Description |
+| --- | --- |
+| `decision` | `refused`, `elicitation`, `approved`, `submitted`, or `status`. |
+| `outcome` | `denied`, `approved`, `success`, `rejected`, `partial` (alerts only), `unknown`, or `error`. |
+| `response_action.rule` | Refusal rule: `disabled`, `group_required`, `mode`, `tool_policy`, `invalid_request`, `reason_required`, `settings_invalid`, `endpoint_cap`, `hash_cap`, `alert_cap`, `daily_cap`, `endpoint_lookup_failed`, `endpoint_unknown`, `endpoint_platform_unknown`, `endpoint_denied`, `already_in_state`, `isolation_pending`, `isolation_state_unknown`, `case_lookup_failed`, `case_unknown`, `field_not_allowed`, `value_not_allowed`, `approval_required`, `approval_declined`, `approval_cancelled`, `audit_required`, `credential_unavailable`, `path_denied`, `alert_lookup_failed`, `alert_unknown`, or `not_owner`. |
+| `response_action.endpoint_ids`, `endpoint_count` | Endpoints named in the request. Endpoint names and users are never logged. |
+| `response_action.file_path`, `hashes`, `hash_count` | Quarantine path and SHA-256 hashes. |
+| `response_action.case_id`, `alert_ids`, `alert_count`, `fields`, `changes` | Case and alert updates. `changes` holds the allow-listed status and resolve reason and the assignee address. |
+| `response_action.comment_sha256`, `comment_chars` | A case or alert comment is logged as a SHA-256 and length only. |
+| `response_action.reason`, `reason_sha256` | The stated reason, on one line with hidden characters escaped, at most 500 characters, and its SHA-256. Unlike script runs the reason text is logged, because it is the justification the audit trail needs. |
+| `response_action.request_sha256`, `approval_method`, `approval_sha256` | As for script runs. Approval text is never logged. |
+| `response_action.action_id`, `action_tool`, `status_counts` | XSIAM action id, and for status reads the originating tool and a count per status. |
+| `response_action.alert_outcomes` | Per alert: `updated`, `rejected`, `unknown` or `not_sent`. |
+| `response_action.error_type` | Exception type of a failed call. |
+
+XSIAM reply bodies, case names, endpoint names, users and credentials are never
+logged.
 
 ## Local Structured Logs
 

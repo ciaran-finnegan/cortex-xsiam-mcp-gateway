@@ -1,0 +1,32 @@
+{
+  "tags": [
+    {"key": "status", "value": "untested-example-adapt-before-use"}
+  ],
+  "cluster": "cortex-gateway",
+  "serviceName": "cortex-gateway",
+  "taskDefinition": "cortex-gateway",
+  "desiredCount": 1,
+  "launchType": "FARGATE",
+  "platformVersion": "1.4.0",
+  "deploymentConfiguration": {
+    "minimumHealthyPercent": 0,
+    "maximumPercent": 100,
+    "deploymentCircuitBreaker": {"enable": true, "rollback": true}
+  },
+  "healthCheckGracePeriodSeconds": 60,
+  "enableExecuteCommand": false,
+  "networkConfiguration": {
+    "awsvpcConfiguration": {
+      "subnets": ["subnet-0123456789abcdef0", "subnet-0fedcba9876543210"],
+      "securityGroups": ["sg-0123456789abcdef0"],
+      "assignPublicIp": "DISABLED"
+    }
+  },
+  "loadBalancers": [
+    {
+      "targetGroupArn": "arn:aws:elasticloadbalancing:us-east-1:123456789012:targetgroup/cortex-gateway/0123456789abcdef",
+      "containerName": "gateway",
+      "containerPort": 8080
+    }
+  ]
+}

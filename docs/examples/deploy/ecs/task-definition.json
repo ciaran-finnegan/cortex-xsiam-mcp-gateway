@@ -1,0 +1,107 @@
+{
+  "tags": [
+    {"key": "status", "value": "untested-example-adapt-before-use"}
+  ],
+  "family": "cortex-gateway",
+  "networkMode": "awsvpc",
+  "requiresCompatibilities": ["FARGATE"],
+  "cpu": "512",
+  "memory": "1024",
+  "runtimePlatform": {
+    "operatingSystemFamily": "LINUX",
+    "cpuArchitecture": "X86_64"
+  },
+  "executionRoleArn": "arn:aws:iam::123456789012:role/cortex-gateway-execution",
+  "taskRoleArn": "arn:aws:iam::123456789012:role/cortex-gateway-task",
+  "volumes": [
+    {
+      "name": "state",
+      "efsVolumeConfiguration": {
+        "fileSystemId": "fs-0123456789abcdef0",
+        "rootDirectory": "/",
+        "transitEncryption": "ENABLED",
+        "authorizationConfig": {
+          "accessPointId": "fsap-0123456789abcdef0",
+          "iam": "ENABLED"
+        }
+      }
+    },
+    {
+      "name": "tmp"
+    }
+  ],
+  "containerDefinitions": [
+    {
+      "name": "gateway",
+      "image": "123456789012.dkr.ecr.us-east-1.amazonaws.com/cortex-xsiam-mcp-gateway:0.2.0a1",
+      "essential": true,
+      "user": "mcpuser",
+      "readonlyRootFilesystem": true,
+      "stopTimeout": 30,
+      "linuxParameters": {
+        "capabilities": {"drop": ["ALL"]}
+      },
+      "portMappings": [
+        {"containerPort": 8080, "protocol": "tcp"}
+      ],
+      "mountPoints": [
+        {"sourceVolume": "state", "containerPath": "/var/lib/cortex-mcp", "readOnly": false},
+        {"sourceVolume": "tmp", "containerPath": "/tmp", "readOnly": false}
+      ],
+      "environment": [
+        {"name": "MCP_TRANSPORT", "value": "streamable-http"},
+        {"name": "MCP_HOST", "value": "0.0.0.0"},
+        {"name": "MCP_PORT", "value": "8080"},
+        {"name": "MCP_PATH", "value": "/api/v1/stream/mcp"},
+        {"name": "MCP_IDENTITY_AUTH_MODE", "value": "entra"},
+        {"name": "ENTRA_TENANT_ID", "value": "00000000-0000-0000-0000-000000000000"},
+        {"name": "ENTRA_AUDIENCE", "value": "api://your-mcp-app-registration"},
+        {"name": "CORTEX_MCP_PAPI_URL", "value": "https://api-your-tenant.example.test"},
+        {"name": "RAW_XQL_PRIVILEGED_GROUPS", "value": "Security,Admin"},
+        {"name": "ENGAGEMENT_STORE_DIR", "value": "/var/lib/cortex-mcp/engagements"},
+        {"name": "LOG_LEVEL", "value": "INFO"},
+        {"name": "AUDIT_LOG_ENABLED", "value": "true"},
+        {"name": "AUDIT_LOG_XSIAM_HTTP_COLLECTOR_ENABLED", "value": "true"},
+        {"name": "AUDIT_LOG_XSIAM_HTTP_COLLECTOR_URL", "value": "https://api-your-tenant.example.test/logs/v1/event"}
+      ],
+      "secrets": [
+        {
+          "name": "CORTEX_MCP_PAPI_AUTH_HEADER",
+          "valueFrom": "arn:aws:secretsmanager:us-east-1:123456789012:secret:cortex-gateway/xsiam-AbCdEf:api_key::"
+        },
+        {
+          "name": "CORTEX_MCP_PAPI_AUTH_ID",
+          "valueFrom": "arn:aws:secretsmanager:us-east-1:123456789012:secret:cortex-gateway/xsiam-AbCdEf:api_key_id::"
+        },
+        {
+          "name": "DATASET_QUERY_CURSOR_SECRET",
+          "valueFrom": "arn:aws:secretsmanager:us-east-1:123456789012:secret:cortex-gateway/cursor-GhIjKl"
+        },
+        {
+          "name": "AUDIT_LOG_XSIAM_HTTP_COLLECTOR_API_KEY",
+          "valueFrom": "arn:aws:secretsmanager:us-east-1:123456789012:secret:cortex-gateway/audit-MnOpQr"
+        }
+      ],
+      "healthCheck": {
+        "command": [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/ping/', timeout=3)"
+        ],
+        "interval": 30,
+        "timeout": 5,
+        "retries": 3,
+        "startPeriod": 30
+      },
+      "logConfiguration": {
+        "logDriver": "awslogs",
+        "options": {
+          "awslogs-group": "/cortex-gateway/gateway",
+          "awslogs-region": "us-east-1",
+          "awslogs-stream-prefix": "gateway"
+        }
+      }
+    }
+  ]
+}

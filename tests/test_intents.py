@@ -52,6 +52,10 @@ def _isolated(monkeypatch):
         "INTENT_PROVIDER_API_KEY",
         "INTENT_PROVIDER_AUTH_HEADER",
         "INTENT_PROVIDER_EXTRA_BODY",
+        "INTENT_PROVIDER_KIND",
+        "INTENT_BEDROCK_REGION",
+        "INTENT_BEDROCK_ROLE_ARN",
+        "INTENT_BEDROCK_SESSION_NAME",
         "INTENT_KEEP_LITERALS",
         "INTENT_SESSION_GAP_MINUTES",
     ):
@@ -838,6 +842,8 @@ def _imports_of(path):
 
 
 def test_no_gateway_or_learner_code_imports_the_pilot():
+    # The skill proposals stage calls the same provider, so it lives in this package and is held to the same rule.
+    assert (SRC / "intents" / "proposals.py").is_file()
     for path in SRC.rglob("*.py"):
         if SRC / "intents" in path.parents:
             continue
@@ -849,6 +855,7 @@ def test_the_gateway_and_the_learner_load_no_provider_code():
         "import sys, main, learner.__main__\n"
         "from usecase import learner\n"
         "loaded = sorted(name for name in sys.modules if name == 'intents' or name.startswith('intents.'))\n"
+        "assert 'intents.proposals' not in sys.modules and 'intents.provider' not in sys.modules\n"
         "print(loaded)\n"
     )
     result = subprocess.run(
@@ -868,7 +875,7 @@ def test_the_gateway_and_the_learner_load_no_provider_code():
 def test_no_tool_or_resource_serves_labels():
     for path in (SRC / "usecase" / "builtin_components").rglob("*.py"):
         text = path.read_text(encoding="utf-8")
-        assert "labels.json" not in text and "intents/" not in text, path
+        assert "labels.json" not in text and "intents/" not in text and "proposals" not in text, path
     # And the pilot registers nothing with an MCP server.
     for path in (SRC / "intents").rglob("*.py"):
         assert not [name for name in _imports_of(path) if name.startswith(("fastmcp", "mcp", "service"))], path
@@ -1105,6 +1112,72 @@ async def test_a_dry_run_writes_the_prompts_and_sends_nothing(pack, intent_audit
     assert "web01.example.com" in prompt["user"]
     assert USER not in prompt["user"]
     assert not (pack / "intents" / "labels.json").exists()
+
+
+@pytest.mark.asyncio
+async def test_a_dry_run_with_bedrock_configured_builds_no_client(pack, intent_audit, monkeypatch):
+    await _build_sessions(monkeypatch, _two_step_rows())
+    monkeypatch.setenv("INTENT_PROVIDER_KIND", "bedrock")
+    monkeypatch.setenv("INTENT_PROVIDER_MODEL", "au.anthropic.claude-opus-5-5")
+    monkeypatch.setenv("INTENT_BEDROCK_ROLE_ARN", "arn:aws:iam::111122223333:role/example-bedrock-invoke")
+
+    def must_not_connect(*args, **kwargs):
+        raise AssertionError("a dry run must not create an AWS session")
+
+    monkeypatch.setattr(intent_provider.boto3, "Session", must_not_connect)
+
+    report = await run_label(dry_run=True)
+
+    assert report["dry_run"] is True
+    assert (pack / "intents" / "dry_run.json").exists()
+    assert not (pack / "intents" / "labels.json").exists()
+
+
+@pytest.mark.asyncio
+async def test_a_bedrock_run_is_audited_like_any_other(pack, intent_audit, monkeypatch):
+    from botocore.stub import ANY, Stubber
+
+    await _build_sessions(monkeypatch, _two_step_rows())
+    intent_audit.clear()
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "synthetic-access-key")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "synthetic-secret")
+    client = intent_provider.boto3.Session(region_name="ap-southeast-2").client("bedrock-runtime")
+    stubber = Stubber(client)
+    stubber.add_response(
+        "converse",
+        {
+            "output": {"message": {"role": "assistant", "content": [{"text": json.dumps(GOOD_REPLY)}]}},
+            "stopReason": "end_turn",
+            "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
+            "metrics": {"latencyMs": 1},
+        },
+        {
+            "modelId": "au.anthropic.claude-opus-5-5",
+            "system": ANY,
+            "messages": ANY,
+            "inferenceConfig": {"maxTokens": 4096},
+        },
+    )
+    provider = intent_provider.BedrockConverseProvider(
+        model="au.anthropic.claude-opus-5-5",
+        region="ap-southeast-2",
+        role_arn="",
+        session_name="cortex-xsiam-intents",
+        inference_config={"maxTokens": 4096},
+        timeout_seconds=30.0,
+        client_factory=lambda: client,
+    )
+
+    with stubber:
+        report = await run_label(provider=provider)
+
+    assert report["labelled"] == 1
+    stubber.assert_no_pending_responses()
+    send = next(event["details"] for event in intent_audit if event["operation"] == "intents_label_send")
+    assert send["provider_host"] == "bedrock-runtime.ap-southeast-2.amazonaws.com"
+    assert send["model"] == "au.anthropic.claude-opus-5-5"
+    assert re.fullmatch(r"[0-9a-f]{64}", send["prompt_sha256"])
+    assert "synthetic" not in json.dumps(intent_audit)
 
 
 @pytest.mark.asyncio
