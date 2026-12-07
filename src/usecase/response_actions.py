@@ -961,8 +961,10 @@ async def _hash_context(attempt: _Attempt, case: str | None, values: list[str]) 
             found[sha.lower()] = {
                 "file_name": script_run._visible(script_run._short_text(row.get("file_name"), 255) or "not reported"),
                 "wildfire_verdict": script_run._visible(
-                    script_run._short_text(row.get("file_wildfire_verdict"), 64) or "not reported"
-                ),
+                    script_run._short_text(row.get(HASH_VERDICT_FIELD), 64) or "not reported"
+                )
+                if HASH_VERDICT_FIELD in row
+                else _field_absent(HASH_VERDICT_FIELD, "case file artifact"),
             }
     return fetcher, found
 
@@ -1303,8 +1305,21 @@ def _nested(item: dict[str, Any], dotted: str) -> Any:
     return value
 
 
+# Preview fields read from XSIAM replies whose names are taken from the API reference but have not
+# been confirmed on a tenant. When the field is absent from the reply the preview says so, rather
+# than "none reported", so a wrong name is visible to the analyst and in the log.
+ALERT_HOSTS_FIELD = "asset_names"
+HASH_VERDICT_FIELD = "file_wildfire_verdict"
+FIELD_ABSENT = "not in the XSIAM reply"
+
+
+def _field_absent(field_name: str, where: str) -> str:
+    logger.warning("Response action preview: field %s is absent from the XSIAM %s reply", field_name, where)
+    return f"{FIELD_ABSENT} (field {field_name} missing)"
+
+
 def _alert_view(item: dict[str, Any]) -> dict[str, Any]:
-    hosts_raw = item.get("asset_names")
+    hosts_raw = item.get(ALERT_HOSTS_FIELD)
     hosts = [
         script_run._visible(text)
         for text in (script_run._short_text(host, 255) for host in (hosts_raw if isinstance(hosts_raw, list) else []))
@@ -1323,11 +1338,12 @@ def _alert_view(item: dict[str, Any]) -> dict[str, Any]:
         "assigned_to": text(item.get("assigned_to_pretty") or item.get("assigned_to"), 254, "unassigned"),
         "hosts": hosts[:MAX_USERS_SHOWN],
         "hosts_omitted": max(len(hosts) - MAX_USERS_SHOWN, 0),
+        **({} if ALERT_HOSTS_FIELD in item else {"hosts_note": _field_absent(ALERT_HOSTS_FIELD, "issue search")}),
     }
 
 
 def _display_alert(alert: dict[str, Any]) -> str:
-    hosts = ", ".join(alert["hosts"]) or "none reported"
+    hosts = ", ".join(alert["hosts"]) or alert.get("hosts_note") or "none reported"
     if alert["hosts_omitted"]:
         hosts += f" and {alert['hosts_omitted']} more"
     return (

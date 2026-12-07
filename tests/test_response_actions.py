@@ -69,6 +69,8 @@ class ActionFetcher:
         self.statuses = {ENDPOINT: "COMPLETED_SUCCESSFULLY"}
         self.alert_name = "Synthetic beacon alert"
         self.unknown_alerts = set()
+        # Field names to leave out of replies, as a tenant that names them differently would.
+        self.missing_fields = set()
 
     def paths(self):
         return [path for path, _ in self.requests]
@@ -129,7 +131,17 @@ class ActionFetcher:
                     },
                     "file_artifacts": {
                         "total_count": 1,
-                        "data": [{"file_name": "beacon.exe", "file_sha256": SHA, "file_wildfire_verdict": "MALWARE"}],
+                        "data": [
+                            {
+                                key: value
+                                for key, value in {
+                                    "file_name": "beacon.exe",
+                                    "file_sha256": SHA,
+                                    "file_wildfire_verdict": "MALWARE",
+                                }.items()
+                                if key not in self.missing_fields
+                            }
+                        ],
                     },
                 }
             }
@@ -141,12 +153,16 @@ class ActionFetcher:
                     "TOTAL_COUNT": len(wanted),
                     "DATA": [
                         {
-                            "id": item,
-                            "name": self.alert_name,
-                            "severity": "HIGH",
-                            "status": {"progress": "New", "resolution_reason": None},
-                            "assigned_to": None,
-                            "asset_names": ["wks-0001.example.test"],
+                            key: value
+                            for key, value in {
+                                "id": item,
+                                "name": self.alert_name,
+                                "severity": "HIGH",
+                                "status": {"progress": "New", "resolution_reason": None},
+                                "assigned_to": None,
+                                "asset_names": [] if "asset_names:empty" in self.missing_fields else ["wks-0001.example.test"],
+                            }.items()
+                            if key not in self.missing_fields
                         }
                         for item in wanted
                         if item not in self.unknown_alerts
@@ -1373,6 +1389,43 @@ async def test_alert_preview_shows_name_severity_host_and_current_status(fetcher
     assert prompt.count("\nApprove this alert update?") == 1
     assert "\\u202e" in prompt
     assert result["content_trust"] == "untrusted_data"
+
+
+@pytest.mark.asyncio
+async def test_alert_preview_says_when_the_hosts_field_is_missing(fetcher, caplog):
+    # asset_names is taken from the API reference, not confirmed on a tenant. If the reply lacks it,
+    # the analyst sees that, rather than an empty-looking "none reported".
+    fetcher.missing_fields = {"asset_names"}
+
+    with caplog.at_level("WARNING", logger=response_actions.__name__):
+        result = await tools.update_alert(_ctx(), alert_ids=["77001"], status="In Progress", reason=REASON)
+
+    alert = result["alerts"][0]
+    assert alert["hosts"] == [] and alert["hosts_note"] == "not in the XSIAM reply (field asset_names missing)"
+    assert "hosts: not in the XSIAM reply (field asset_names missing)" in result["approval"]["prompt"]
+    assert "asset_names is absent" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_alert_preview_with_an_empty_hosts_field_says_none_reported(fetcher):
+    fetcher.missing_fields = {"asset_names:empty"}
+
+    result = await tools.update_alert(_ctx(), alert_ids=["77001"], status="In Progress", reason=REASON)
+
+    assert "hosts_note" not in result["alerts"][0]
+    assert "hosts: none reported" in result["approval"]["prompt"]
+
+
+@pytest.mark.asyncio
+async def test_hash_preview_says_when_the_verdict_field_is_missing(fetcher):
+    fetcher.missing_fields = {"file_wildfire_verdict"}
+
+    result = await tools.block_hash(_ctx(), hashes=[SHA], reason=REASON, case_id=CASE_ID)
+
+    view = result["hashes"][0]
+    assert view["file_name"] == "beacon.exe"
+    assert view["wildfire_verdict"] == "not in the XSIAM reply (field file_wildfire_verdict missing)"
+    assert 'WildFire verdict "not in the XSIAM reply' in result["approval"]["prompt"]
 
 
 @pytest.mark.asyncio

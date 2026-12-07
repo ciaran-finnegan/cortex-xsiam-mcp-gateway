@@ -904,6 +904,10 @@ WildFire verdict by hash alone, so the tools take an optional `case_id`: the
 approval prompt then shows each file's name and WildFire verdict from that
 case's file artifacts (`incidents/get_incident_extra_data`), and says
 `not found` plainly for a hash the case does not hold or when no case is given.
+The verdict field name (`file_wildfire_verdict`) comes from the API reference
+and has not been confirmed on a tenant. If a file artifact lacks that field the
+preview says `not in the XSIAM reply (field file_wildfire_verdict missing)` and
+the gateway logs a warning, rather than showing an empty verdict.
 
 ### Endpoint scan
 
@@ -952,6 +956,14 @@ sets status, resolution reason (`status_resolution_reason`) and comment
 (`status_resolution_comment`) only. The gateway sends one request per alert in
 order and stops at the first failure; each alert is reported as `updated`,
 `rejected`, `unknown` or `not_sent`.
+
+The hosts field name (`asset_names`) comes from the API reference and has not
+been confirmed on a tenant. If an alert lacks that field the preview says
+`hosts: not in the XSIAM reply (field asset_names missing)` (and `hosts_note`
+in the returned alert) and the gateway logs a warning; an empty list still
+reads `none reported`. To confirm both names read-only, call `update_alert`
+and `block_hash` (with a `case_id`) without approval: the first call returns
+the preview and writes nothing.
 
 ## XSIAM Credential Broker
 

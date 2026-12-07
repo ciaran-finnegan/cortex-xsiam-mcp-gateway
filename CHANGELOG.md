@@ -44,6 +44,10 @@ This project follows a lightweight changelog format until stable releases begin.
   exactly one entry; startup fails and calls are refused
   (`credential_unavailable`) otherwise. **Existing deployments with response
   actions on must add the marker** (#118).
+- Response action previews now say `not in the XSIAM reply (field ... missing)`
+  and log a warning when `asset_names` (alerts) or `file_wildfire_verdict`
+  (hash file artifacts) is absent from the reply, so an unconfirmed field
+  name that is wrong is visible instead of reading as "none reported" (#118).
 - Fix: `block_hash` / `allow_hash` without a `case_id` build the write
   credential before the daily reservation and the `approved` audit event, so a
   credential failure is refused (`credential_unavailable`) without consuming
