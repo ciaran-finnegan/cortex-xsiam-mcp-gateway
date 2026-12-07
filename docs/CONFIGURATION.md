@@ -100,7 +100,7 @@ export OUTPUT_REDACTION_POLICY='[
 | Key | Required | Meaning |
 | --- | --- | --- |
 | `datasets` | yes | Dataset names or `*` / `?` globs. |
-| `fields` | yes | Field names or globs. A name also covers its dotted sub-fields, and a dotted name such as `contact.email` also covers the `contact` column that holds it. |
+| `fields` | yes | Field names or globs. A name also covers its dotted sub-fields, and a dotted name such as `contact.email` also covers the `contact` column that holds it. A glob may appear only after the last dot (`user.*`, not `*.email`), because the parent part names the column that is redacted whole. |
 | `exempt_groups` | no | Groups that see the fields of this rule. Exact group names, as in dataset policy. |
 
 A field in a matching dataset is redacted for a principal unless one of the
@@ -112,8 +112,9 @@ rule applies to a principal on a dataset, the raw-record fields `_raw_log`,
 whether or not the rule names them, because they carry every field's value.
 
 The policy is validated at startup. A malformed value stops the server: bad
-JSON, not a list, an unknown key, an empty `datasets` or `fields` list, or a
-name with characters other than letters, digits, `_`, `.`, `-`, `*` and `?`. If
+JSON, not a list, an unknown key, an empty `datasets` or `fields` list, a
+name with characters other than letters, digits, `_`, `.`, `-`, `*` and `?`, or
+a field pattern with a glob before its last dot. If
 the value becomes unreadable at run time, every call that returns or tests row
 values is refused. No tool reads or changes the policy.
 
@@ -126,7 +127,11 @@ What a principal subject to a rule gets:
 | Helpers built on typed plans: `entity_activity`, `dataset_health`, `resolve_entity`, `firewall_traffic`, `firewall_verdict`, `threat_intel_lookup` | The same rules. A helper whose own plan filters, sorts, groups or measures on a redacted field is refused; projected values in samples and summaries are replaced. `provenance.redaction` lists the redacted fields per dataset. |
 | `coverage_gap` | Refused (rule `generated_query`) when any rule applies to the caller on either dataset, because its joined output is derived from host fields. |
 | `execute_xql_query`, `validate_xql` with `probe` | Refused (rule `raw_xql`) when any rule applies to the caller on a dataset the query reads. Refused (rule `raw_xql_unresolved_dataset`) when the caller is subject to any rule and the query's datasets cannot all be named: a top-level pipeline or a subquery (in a `join`, a `union` or an `in (...)` filter) that starts from no dataset clause, so reads the tenant's default query target, even when another part of the query names a dataset; `preset`, `datamodel`, `call`, `cold_dataset`; or a dataset that is not a plain name. `validate_xql` static checks still run; only the probe, which reports whether a row matched, is refused. |
-| `get_issues`, `get_cases`, `get_case_details`, `get_alert_playbook_run` | Refused (rule `api_records`) when a rule applies to the caller on `alerts`, `issues`, `cases` or `incidents`, because these API records cannot be redacted field by field. |
+| `get_cases`, `get_case_details` | Refused (rule `api_records`) when a rule applies to the caller on `cases`, `incidents`, `alerts` or `issues`. These API records cannot be redacted field by field, and case descriptions are generated from alerts and usually name the host and user. |
+| `get_issues`, `get_alert_playbook_run` | Refused (rule `api_records`) when a rule applies to the caller on `alerts` or `issues`. |
+| Response actions `update_case`; `update_alert`; `block_hash` and `allow_hash` with a `case_id` | Refused (rule `api_records`) under the same rules as `get_cases` (for `update_case` and the hash tools with a `case_id`) and `get_issues` (for `update_alert`), before anything is read from XSIAM. Each reads the case or alert it changes and shows it in its first, unapproved call. The feature's own switch and groups are checked first, so a caller who may not use the tool learns nothing about the policy. `block_hash` and `allow_hash` without a `case_id` read no case. |
+| `isolate_endpoint`, `unisolate_endpoint`, `quarantine_file`, `restore_file`, `scan_endpoint` | Not covered: their previews show endpoint names and users from the endpoint API, like `get_filtered_endpoints`. Control them with `TOOL_ACCESS_POLICY` and each feature's groups. |
+| Any tool the gateway has not classified, such as an operator's custom or remote component tool | Refused (rule `unclassified_tool`) for a principal subject to any rule, because nobody has said whether it returns redacted values. Every built-in and bundled OpenAPI tool is classified in `TOOL_REDACTION_CLASSES` in `src/usecase/output_redaction.py`, and a test fails when one is not. |
 
 A continuation cursor is bound to the redaction policy as well as the dataset
 policy, so changing the redaction policy invalidates outstanding cursors, and

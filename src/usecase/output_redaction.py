@@ -27,9 +27,11 @@ How it is enforced, so that it cannot be walked around through the gateway:
 - Server-built queries that read several datasets (``run_generated_xql``, used by
   ``coverage_gap``) return derived columns that cannot be traced to one field, so they are
   refused when any rule applies to the caller on any dataset they read.
-- Tools that return records from the case and issue APIs rather than from a dataset are refused
+- Tools that return records from the case, issue and alert APIs rather than from a dataset,
+  including the response actions that read a case or alert to preview a change, are refused
   when any rule applies to the caller on the datasets those records mirror (see
-  ``API_RECORD_SOURCES``).
+  ``API_RECORD_SOURCES``). Every tool is classified in ``TOOL_REDACTION_CLASSES``; a tool that is
+  not is refused for a principal subject to any rule.
 
 The gateway fails closed: a policy that cannot be parsed at request time refuses every
 row-returning call. Start-up refuses a malformed policy (``validate_output_redaction_policy``).
@@ -60,13 +62,95 @@ POLICY_SETTING = "OUTPUT_REDACTION_POLICY"
 # Fields that hold a whole record. Redacted wherever any rule applies to the caller on the dataset.
 RAW_RECORD_FIELDS: tuple[str, ...] = ("_raw_log", "raw_log", "_raw_json", "raw_json", "_raw")
 
-# Tools that return case or issue API records instead of dataset rows, and the datasets those
-# records mirror. A rule that applies to the caller on any of them refuses the tool.
+# How each tool's output is treated for a principal subject to any rule. Every tool the gateway can
+# register is listed, with every feature switched on (tests/test_output_redaction.py checks this). A
+# tool that is not listed, such as an operator's custom or remote component, is refused for a
+# principal subject to any rule: nobody has said whether it returns redacted values.
+TOOL_TYPED = "typed"  # redaction is enforced inside the tool
+TOOL_NO_RECORDS = "no_records"  # returns no dataset rows or tenant API records
+TOOL_API_RECORDS = "api_records"  # returns API records that mirror datasets; refused under a matching rule
+TOOL_UNCOVERED = "documented_uncovered"  # returns records redaction cannot cover; documented, gated by tool policy
+
+TOOL_REDACTION_CLASSES: dict[str, str] = {
+    # Typed plans, raw XQL gates and helpers built on run_plan.
+    "query_dataset": TOOL_TYPED,
+    "continue_dataset_query": TOOL_TYPED,
+    "search_logs": TOOL_TYPED,
+    "discover_log_fields": TOOL_TYPED,
+    "execute_xql_query": TOOL_TYPED,
+    "validate_xql": TOOL_TYPED,
+    "entity_activity": TOOL_TYPED,
+    "dataset_health": TOOL_TYPED,
+    "resolve_entity": TOOL_TYPED,
+    "firewall_traffic": TOOL_TYPED,
+    "firewall_verdict": TOOL_TYPED,
+    "threat_intel_lookup": TOOL_TYPED,
+    "coverage_gap": TOOL_TYPED,
+    # Guidance, catalogue, quota, engagement, learning and action status.
+    "get_dataset_query_guidance": TOOL_NO_RECORDS,
+    "get_log_search_guidance": TOOL_NO_RECORDS,
+    "get_xql_help": TOOL_NO_RECORDS,
+    "get_xql_query_quota": TOOL_NO_RECORDS,
+    "list_log_datasets": TOOL_NO_RECORDS,
+    "find_datasets": TOOL_NO_RECORDS,
+    "set_engagement": TOOL_NO_RECORDS,
+    "get_engagement": TOOL_NO_RECORDS,
+    "record_fact": TOOL_NO_RECORDS,
+    "get_engagement_log": TOOL_NO_RECORDS,
+    "get_learned_facts": TOOL_NO_RECORDS,
+    "learning_digest": TOOL_NO_RECORDS,
+    "revert_learned": TOOL_NO_RECORDS,
+    "list_endpoint_scripts": TOOL_NO_RECORDS,
+    "get_endpoint_action_status": TOOL_NO_RECORDS,
+    "get_tenant_info": TOOL_NO_RECORDS,
+    # Case, issue and alert API records.
+    "get_issues": TOOL_API_RECORDS,
+    "get_cases": TOOL_API_RECORDS,
+    "get_case_details": TOOL_API_RECORDS,
+    "get_alert_playbook_run": TOOL_API_RECORDS,
+    "update_case": TOOL_API_RECORDS,
+    "update_alert": TOOL_API_RECORDS,
+    "block_hash": TOOL_API_RECORDS,
+    "allow_hash": TOOL_API_RECORDS,
+    # Endpoint, asset and script records that are not dataset rows. Documented as not covered;
+    # control them with TOOL_ACCESS_POLICY and each feature's own groups.
+    "run_endpoint_script": TOOL_UNCOVERED,
+    "get_endpoint_script_run": TOOL_UNCOVERED,
+    "retrieve_endpoint_files": TOOL_UNCOVERED,
+    "isolate_endpoint": TOOL_UNCOVERED,
+    "unisolate_endpoint": TOOL_UNCOVERED,
+    "quarantine_file": TOOL_UNCOVERED,
+    "restore_file": TOOL_UNCOVERED,
+    "scan_endpoint": TOOL_UNCOVERED,
+    "get_filtered_endpoints": TOOL_UNCOVERED,
+    "get_assets": TOOL_UNCOVERED,
+    "get_asset_by_id": TOOL_UNCOVERED,
+    "get_assessment_profile_results": TOOL_UNCOVERED,
+    "get_vulnerabilities": TOOL_UNCOVERED,
+}
+
+# Case records carry alert-derived text (descriptions name hosts and users), so a rule on any of
+# these datasets refuses a tool that returns case records.
+_CASE_RECORD_DATASETS: tuple[str, ...] = ("cases", "incidents", "alerts", "issues")
+_ALERT_RECORD_DATASETS: tuple[str, ...] = ("alerts", "issues")
+
+# The datasets each api_records tool's records mirror. A rule that applies to the caller on any
+# of them refuses the tool before it runs, so nothing is read from XSIAM, not even a preview.
 API_RECORD_SOURCES: dict[str, tuple[str, ...]] = {
-    "get_issues": ("alerts", "issues"),
-    "get_cases": ("cases", "incidents"),
-    "get_case_details": ("cases", "incidents", "alerts"),
-    "get_alert_playbook_run": ("alerts",),
+    "get_issues": _ALERT_RECORD_DATASETS,
+    "get_cases": _CASE_RECORD_DATASETS,
+    "get_case_details": _CASE_RECORD_DATASETS,
+    "get_alert_playbook_run": _ALERT_RECORD_DATASETS,
+    # Both read the record they change and show it in the approval preview.
+    "update_case": _CASE_RECORD_DATASETS,
+    "update_alert": _ALERT_RECORD_DATASETS,
+}
+
+# Tools that read case records only when called with this argument: block_hash and allow_hash
+# show the case's file artifacts (file names and verdicts) for a given case_id.
+API_RECORD_ARGUMENT_SOURCES: dict[str, tuple[str, tuple[str, ...]]] = {
+    "block_hash": ("case_id", _CASE_RECORD_DATASETS),
+    "allow_hash": ("case_id", _CASE_RECORD_DATASETS),
 }
 
 # Refusal rules. Only these labels reach the audit event.
@@ -82,6 +166,7 @@ REFUSAL_RULES = frozenset(
         "raw_xql_unresolved_dataset",
         "generated_query",
         "api_records",
+        "unclassified_tool",
         "policy_invalid",
     }
 )
@@ -228,7 +313,14 @@ def _patterns(value: Any, index: int, key: str) -> tuple[str, ...]:
             raise OutputRedactionPolicyError(
                 f"{POLICY_SETTING} rule {index} {key} entries must be names or * and ? globs"
             )
-        patterns.append(item.strip().lower())
+        pattern = item.strip().lower()
+        if key == "fields" and any(char in segment for segment in pattern.split(".")[:-1] for char in "*?"):
+            # "*.email" would also match every parent column ("*"), redacting the whole dataset.
+            raise OutputRedactionPolicyError(
+                f"{POLICY_SETTING} rule {index} fields entry {pattern!r} has a glob before its last dot; "
+                "name the parent column literally, for example user.*"
+            )
+        patterns.append(pattern)
     return tuple(dict.fromkeys(patterns))
 
 
@@ -539,11 +631,34 @@ def ensure_generated_query_unredacted(principal: MCPContext, datasets: tuple[str
             )
 
 
-def ensure_api_records_unredacted(principal: MCPContext, tool_name: str) -> None:
-    """Refuse a case or issue API tool when a rule applies to the caller on the datasets it mirrors."""
-    sources = API_RECORD_SOURCES.get(tool_name)
-    if not sources:
+def ensure_api_records_unredacted(
+    principal: MCPContext, tool_name: str, arguments: dict[str, Any] | None = None
+) -> None:
+    """Refuse a tool whose output redaction cannot cover for this caller. Call after tool authorisation.
+
+    An ``api_records`` tool is refused when a rule applies to the caller on the datasets its records
+    mirror. A tool missing from ``TOOL_REDACTION_CLASSES`` is refused for a caller subject to any
+    rule. Typed, no-records and documented-uncovered tools pass here.
+    """
+    tool_class = TOOL_REDACTION_CLASSES.get(tool_name)
+    if tool_class is None:
+        if subject_to_any_rule(principal):
+            _refuse(
+                "unclassified_tool",
+                f"{_safe_tool_name(tool_name)} is not allowed for the caller: output redaction applies to the caller, "
+                "and this tool has not been classified for redaction, so the gateway cannot tell whether it returns "
+                "redacted values.",
+            )
         return
+    if tool_class != TOOL_API_RECORDS:
+        return
+    sources = API_RECORD_SOURCES.get(tool_name, ())
+    conditional = API_RECORD_ARGUMENT_SOURCES.get(tool_name)
+    if conditional is not None:
+        argument, conditional_sources = conditional
+        value = (arguments or {}).get(argument)
+        if value is not None and value != "":
+            sources = conditional_sources
     for dataset in sources:
         if dataset_redaction(principal, dataset) is not None:
             _refuse(
@@ -583,11 +698,10 @@ def reset_call_state(token) -> None:
 
 
 def _state() -> _CallState:
+    """This call's holder. Outside a tool call (the learner, a direct call) a throwaway one, so no
+    holder is left in the context to collect counts and refusals from later, unrelated calls."""
     state = _call_state.get()
-    if state is None:
-        state = _CallState()
-        _call_state.set(state)
-    return state
+    return state if state is not None else _CallState()
 
 
 def _record_redaction(dataset: str, stats: RedactionStats) -> None:
@@ -628,3 +742,7 @@ def current_audit_summary() -> dict[str, Any] | None:
 
 def _safe_name(value: Any) -> str:
     return value if isinstance(value, str) and SAFE_IDENTIFIER_RE.match(value) else "<invalid>"
+
+
+def _safe_tool_name(value: Any) -> str:
+    return value if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", value) else "This tool"

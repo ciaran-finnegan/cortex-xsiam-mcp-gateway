@@ -447,6 +447,11 @@ async def _raw(query, groups=("Security",)):
         (f"dataset = {OTHER} | union {HR} | limit 5", "raw_xql"),
         (f"dataset = {OTHER} | union (dataset = {HR}) | limit 5", "raw_xql"),
         (f"dataset = {OTHER} // harmless\n | union {HR.upper()} | limit 5", "raw_xql"),
+        # A string with an escaped quote, or a triple-quoted string holding a quote, ends where XQL ends it.
+        (f'dataset = {OTHER} | filter actor = "a\\" b" | union {HR} | limit 5', "raw_xql"),
+        (f'dataset = {OTHER} | filter actor = """a " b""" | union {HR} | limit 5', "raw_xql"),
+        (f"dataset = {OTHER}\n| union\n{HR}\n| limit 5", "raw_xql"),
+        (f"dataset\n=\n{HR} | limit 5", "raw_xql"),
         ("fields employee_id | limit 5", "raw_xql_unresolved_dataset"),
         ('call "acme_saved_query" | limit 5', "raw_xql_unresolved_dataset"),
         ("preset = xdr_process | limit 5", "raw_xql_unresolved_dataset"),
@@ -626,6 +631,14 @@ async def test_server_built_join_is_refused_when_any_dataset_it_reads_is_redacte
 # --- Case and issue API tools ---
 
 
+def _middleware_context(tool, groups, arguments=None):
+    return SimpleNamespace(message=SimpleNamespace(name=tool, arguments=arguments or {}), fastmcp_context=fake_context(groups=groups))
+
+
+async def _ok_next(*, context):
+    return ToolResult(structured_content={"success": True})
+
+
 @pytest.mark.asyncio
 async def test_case_and_issue_api_tools_are_refused_under_a_matching_rule(monkeypatch):
     from service.cortex_mcp.tool_policy_middleware import ToolPolicyMiddleware
@@ -633,20 +646,153 @@ async def test_case_and_issue_api_tools_are_refused_under_a_matching_rule(monkey
     monkeypatch.setattr(get_config(), "output_redaction_policy", '[{"datasets": ["alerts"], "fields": ["user_name"], "exempt_groups": ["HR"]}]')
     monkeypatch.setattr(get_config(), "tool_access_policy", '{"Analyst": ["*"], "HR": ["*"]}')
 
-    async def call_next(*, context):
-        return ToolResult(structured_content={"success": True})
-
-    def middleware_context(tool, groups):
-        return SimpleNamespace(message=SimpleNamespace(name=tool, arguments={}), fastmcp_context=fake_context(groups=groups))
-
-    for tool in ("get_issues", "get_case_details", "get_alert_playbook_run"):
+    # Case records carry alert-derived text (descriptions name hosts and users), so get_cases is
+    # refused under a rule on alerts too.
+    for tool in ("get_issues", "get_cases", "get_case_details", "get_alert_playbook_run"):
         with pytest.raises(RedactionRefusal) as refused:
-            await ToolPolicyMiddleware().on_call_tool(middleware_context(tool, ("Analyst",)), call_next)
+            await ToolPolicyMiddleware().on_call_tool(_middleware_context(tool, ("Analyst",)), _ok_next)
         assert refused.value.rule == "api_records"
 
-    allowed = await ToolPolicyMiddleware().on_call_tool(middleware_context("get_cases", ("Analyst",)), call_next)
-    exempt = await ToolPolicyMiddleware().on_call_tool(middleware_context("get_issues", ("HR",)), call_next)
-    assert allowed.structured_content["success"] is True and exempt.structured_content["success"] is True
+    exempt = await ToolPolicyMiddleware().on_call_tool(_middleware_context("get_issues", ("HR",)), _ok_next)
+    unrelated = await ToolPolicyMiddleware().on_call_tool(_middleware_context("query_dataset", ("Analyst",)), _ok_next)
+    assert exempt.structured_content["success"] is True and unrelated.structured_content["success"] is True
+
+
+@pytest.fixture
+def incident_response_scope():
+    # Response actions are exposed only in incident_response; ToolAuditMiddleware enters the scope in a real call.
+    from usecase import engagement
+
+    token = engagement._active_scope.set(engagement.EngagementScope(mode="incident_response", case_id="IR-7"))
+    yield
+    engagement._active_scope.reset(token)
+
+
+def _enable_every_response_action(monkeypatch, groups="Analyst,HR"):
+    from usecase.tool_policy import RESPONSE_ACTION_FEATURES
+
+    for feature in RESPONSE_ACTION_FEATURES:
+        monkeypatch.setattr(get_config(), f"{feature}_enabled", True)
+        monkeypatch.setattr(get_config(), f"{feature}_groups", groups)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rule_dataset", ["cases", "alerts"])
+async def test_response_actions_that_read_case_or_alert_records_are_refused_under_a_matching_rule(
+    monkeypatch, incident_response_scope, rule_dataset
+):
+    # update_case and update_alert read the record they change, and block_hash or allow_hash with a
+    # case_id read the case's file artifacts; each shows them in the first, unapproved call.
+    from service.cortex_mcp.tool_policy_middleware import ToolPolicyMiddleware
+
+    _enable_every_response_action(monkeypatch)
+    monkeypatch.setattr(
+        get_config(), "output_redaction_policy", json.dumps([{"datasets": [rule_dataset], "fields": ["user_name"], "exempt_groups": ["HR"]}])
+    )
+    monkeypatch.setattr(get_config(), "tool_access_policy", '{"Analyst": ["*"], "HR": ["*"]}')
+    calls = [("update_case", {"case_id": "7", "reason": "triage"}), ("block_hash", {"hashes": ["a" * 64], "case_id": "7"}),
+             ("allow_hash", {"hashes": ["a" * 64], "case_id": "7"})]
+    if rule_dataset == "alerts":
+        calls.append(("update_alert", {"alert_ids": [7], "reason": "triage"}))
+
+    for tool, arguments in calls:
+        with pytest.raises(RedactionRefusal) as refused:
+            await ToolPolicyMiddleware().on_call_tool(_middleware_context(tool, ("Analyst",), arguments), _ok_next)
+        assert refused.value.rule == "api_records", tool
+        exempt = await ToolPolicyMiddleware().on_call_tool(_middleware_context(tool, ("HR",), arguments), _ok_next)
+        assert exempt.structured_content["success"] is True
+
+    # Without a case_id the hash tools read no case, and the endpoint tools are documented as not covered.
+    for tool, arguments in [("block_hash", {"hashes": ["a" * 64]}), ("allow_hash", {"hashes": ["a" * 64], "case_id": None}),
+                            ("isolate_endpoint", {"endpoint_ids": ["e1"]}), ("get_endpoint_action_status", {"action_id": 1})]:
+        allowed = await ToolPolicyMiddleware().on_call_tool(_middleware_context(tool, ("Analyst",), arguments), _ok_next)
+        assert allowed.structured_content["success"] is True, tool
+
+
+@pytest.mark.asyncio
+async def test_an_unauthorised_caller_is_refused_by_tool_policy_before_redaction_is_considered(
+    monkeypatch, incident_response_scope
+):
+    from service.cortex_mcp.tool_policy_middleware import ToolPolicyMiddleware
+    from usecase.log_policy import ToolAuthorizationError
+
+    _enable_every_response_action(monkeypatch, groups="HR")
+    monkeypatch.setattr(get_config(), "output_redaction_policy", '[{"datasets": ["cases"], "fields": ["user_name"]}]')
+    monkeypatch.setattr(get_config(), "tool_access_policy", '{"Analyst": ["*"], "HR": ["*"]}')
+
+    # Analyst holds a * grant but is not in CASE_UPDATE_GROUPS: the feature gate refuses first.
+    with pytest.raises(ToolAuthorizationError):
+        await ToolPolicyMiddleware().on_call_tool(_middleware_context("update_case", ("Analyst",), {"case_id": "7"}), _ok_next)
+
+
+@pytest.mark.asyncio
+async def test_an_unclassified_tool_is_refused_only_for_a_caller_subject_to_a_rule(monkeypatch):
+    from service.cortex_mcp.tool_policy_middleware import ToolPolicyMiddleware
+
+    monkeypatch.setattr(get_config(), "tool_access_policy", '{"Analyst": ["*"], "HR": ["*"]}')
+    # An operator's custom or remote component tool nobody has classified.
+    with pytest.raises(RedactionRefusal) as refused:
+        await ToolPolicyMiddleware().on_call_tool(_middleware_context("acme_custom_lookup", ("Analyst",)), _ok_next)
+    assert refused.value.rule == "unclassified_tool"
+
+    # A principal exempt from every rule is not subject to redaction, so the tool runs for it.
+    monkeypatch.setattr(get_config(), "output_redaction_policy", '[{"datasets": ["acme_hr_*"], "fields": ["salary"], "exempt_groups": ["HR"]}]')
+    exempt = await ToolPolicyMiddleware().on_call_tool(_middleware_context("acme_custom_lookup", ("HR",)), _ok_next)
+    assert exempt.structured_content["success"] is True
+
+    monkeypatch.setattr(get_config(), "output_redaction_policy", "")
+    unset = await ToolPolicyMiddleware().on_call_tool(_middleware_context("acme_custom_lookup", ("Analyst",)), _ok_next)
+    assert unset.structured_content["success"] is True
+
+
+@pytest.mark.asyncio
+async def test_every_tool_the_gateway_can_register_is_classified_for_redaction(monkeypatch):
+    # With every feature switched on, each built-in tool and each bundled OpenAPI tool must be
+    # classified, so a new tool that reads tenant records cannot pass redaction unconsidered.
+    import httpx
+    from fastmcp import FastMCP
+
+    from pkg.util import bundle_openapi_from_folders
+    from usecase.module_util import discover_and_register_modules
+
+    _enable_every_response_action(monkeypatch)
+    monkeypatch.setattr(get_config(), "script_run_enabled", True)
+    monkeypatch.setattr(get_config(), "file_retrieval_enabled", True)
+    server = FastMCP()
+    discover_and_register_modules(server)
+    names = {tool.name for tool in await server.list_tools(run_middleware=False)}
+    async with httpx.AsyncClient(base_url="https://xsiam.example.test") as client:
+        openapi = FastMCP.from_openapi(bundle_openapi_from_folders(), client)
+        names |= {tool.name for tool in await openapi.list_tools(run_middleware=False)}
+
+    assert {"query_dataset", "update_case", "block_hash", "run_endpoint_script", "get_filtered_endpoints"} <= names
+    unclassified = names - set(output_redaction.TOOL_REDACTION_CLASSES)
+    assert unclassified == set(), f"classify these tools in TOOL_REDACTION_CLASSES: {sorted(unclassified)}"
+    stale = set(output_redaction.TOOL_REDACTION_CLASSES) - names
+    assert stale == set(), f"no longer registered: {sorted(stale)}"
+    api_tools = {name for name, kind in output_redaction.TOOL_REDACTION_CLASSES.items() if kind == output_redaction.TOOL_API_RECORDS}
+    assert api_tools == set(output_redaction.API_RECORD_SOURCES) | set(output_redaction.API_RECORD_ARGUMENT_SOURCES)
+
+
+def test_a_glob_before_the_last_dot_of_a_field_pattern_is_refused():
+    # "*.email" would also match every parent column, so the whole dataset would be redacted.
+    for pattern in ("*.email", "user*.email", "a?.b.c"):
+        with pytest.raises(OutputRedactionPolicyError):
+            parse_output_redaction_policy(json.dumps([{"datasets": ["acme_hr_*"], "fields": [pattern]}]))
+    rules = parse_output_redaction_policy(json.dumps([{"datasets": ["acme_hr_*"], "fields": ["user.*", "contact.email"]}]))
+    assert rules[0].fields == ("user.*", "contact.email")
+
+
+def test_no_audit_holder_is_left_behind_by_a_refusal_outside_a_tool_call():
+    output_redaction.reset_call_state(output_redaction.open_call_state())
+    token = output_redaction._call_state.set(None)
+    try:
+        with pytest.raises(RedactionRefusal):
+            output_redaction._refuse("api_records", "refused outside a call")
+        assert output_redaction._call_state.get() is None
+        assert output_redaction.current_audit_summary() is None
+    finally:
+        output_redaction._call_state.reset(token)
 
 
 # --- Audit ---
@@ -704,6 +850,43 @@ async def test_audit_event_records_redaction_counts_and_refusals_without_values(
     for event in (redacted, refused):
         serialized = json.dumps(event["output_redaction"])
         assert "salary" not in serialized and "120000" not in serialized
+
+
+@pytest.mark.asyncio
+async def test_an_api_records_refusal_in_the_policy_middleware_reaches_the_audit_event(monkeypatch):
+    # The audit middleware opens the per-call holder before the policy middleware runs, so a refusal
+    # raised there lands in this call's end event.
+    from service.cortex_mcp import audit_middleware
+    from service.cortex_mcp.tool_policy_middleware import ToolPolicyMiddleware
+
+    events = []
+
+    async def capture(event):
+        events.append(json.loads(json.dumps(event, default=str)))
+
+    monkeypatch.setattr(get_config(), "identity_auth_mode", "none")
+    monkeypatch.setattr(get_config(), "xsiam_credential_broker_enabled", False)
+    monkeypatch.setattr(get_config(), "output_redaction_policy", '[{"datasets": ["alerts"], "fields": ["user_name"]}]')
+    monkeypatch.setattr(get_config(), "tool_access_policy", '{"Analyst": ["*"]}')
+    monkeypatch.setattr(audit_middleware, "emit_audit_event", capture)
+    reached = []
+
+    async def tool(*, context):
+        reached.append(context.message.name)
+        return ToolResult(structured_content={"success": True})
+
+    async def policy_then_tool(*, context):
+        return await ToolPolicyMiddleware().on_call_tool(context, tool)
+
+    middleware_context = SimpleNamespace(message=SimpleNamespace(name="get_cases", arguments={}), fastmcp_context=fake_context(groups=("Analyst",)))
+    with pytest.raises(RedactionRefusal):
+        await audit_middleware.ToolAuditMiddleware().on_call_tool(middleware_context, policy_then_tool)
+
+    end = next(event for event in reversed(events) if event["phase"] == "end")
+    assert reached == []
+    assert end["outcome"] == "denied"
+    assert end["output_redaction"]["refusals"] == [{"rule": "api_records", "dataset": "alerts"}]
+    assert "user_name" not in json.dumps(end["output_redaction"])
 
 
 def test_audit_summary_is_rebuilt_through_an_allowlist():

@@ -24,8 +24,11 @@ class ToolPolicyMiddleware(Middleware):
     ) -> ToolResult:
         principal = resolve_mcp_context(context.fastmcp_context)
         ensure_tool_authorized(principal, context.message.name)
-        # Case and issue API records cannot be redacted field by field; refuse them under a matching rule.
-        ensure_api_records_unredacted(principal, context.message.name)
+        # After authorisation, so an unauthorised caller learns nothing about the redaction policy.
+        # Case, issue and alert API records cannot be redacted field by field: refuse them under a
+        # matching rule, and refuse any unclassified tool for a caller subject to any rule.
+        arguments = context.message.arguments if isinstance(context.message.arguments, dict) else None
+        ensure_api_records_unredacted(principal, context.message.name, arguments)
         return await call_next(context=context)
 
     async def on_list_tools(

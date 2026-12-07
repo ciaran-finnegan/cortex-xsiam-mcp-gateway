@@ -166,8 +166,14 @@ measuring it, or renaming it in raw XQL. So for a principal subject to a rule:
   does not show in the byte count or in which rows fit;
 - raw XQL and the `validate_xql` probe are refused on any dataset with a rule
   for the caller, and on any query whose datasets cannot all be named;
-- server-built joins (`coverage_gap`) and the case and issue API tools are
-  refused, because their output cannot be traced to one field;
+- server-built joins (`coverage_gap`) and the case, issue and alert API tools
+  are refused, because their output cannot be traced to one field. That
+  includes the response actions that read a case or alert to preview a change
+  (`update_case`, `update_alert`, and `block_hash` or `allow_hash` with a
+  `case_id`);
+- every tool is classified for redaction, and a tool that is not, such as an
+  operator's custom or remote component tool, is refused for a principal
+  subject to any rule;
 - raw-record fields (`_raw_log` and similar) are redacted on any dataset with a
   rule for the caller;
 - continuation cursors bind the redaction policy, and a continued plan is
@@ -192,7 +198,18 @@ What it does not protect against:
   principal's own engagement log, which other principals cannot read;
 - endpoint script output, retrieved files, and the OpenAPI asset and
   vulnerability tools are not dataset rows and are not covered; control them
-  with `TOOL_ACCESS_POLICY`.
+  with `TOOL_ACCESS_POLICY`;
+- the endpoint response actions (`isolate_endpoint`, `unisolate_endpoint`,
+  `quarantine_file`, `restore_file`, `scan_endpoint`) show endpoint names and
+  users from the endpoint API in their previews, as `get_filtered_endpoints`
+  does; control them with `TOOL_ACCESS_POLICY` and each feature's groups;
+- the engagement result cache under the tenant pack stores an exempt caller's
+  unredacted results keyed by case, not by principal. It is not served to
+  agents today; any future use that serves it must key on the caller's
+  applicable rules;
+- the intent pilot keeps literal values of the types its settings list in the
+  query text it sends to the configured model, whatever the redaction policy
+  says.
 
 ## Audit Logging
 
