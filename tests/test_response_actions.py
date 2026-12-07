@@ -750,6 +750,39 @@ async def test_a_failed_pre_submission_audit_releases_the_reservation(monkeypatc
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["block_hash", "allow_hash"])
+async def test_a_credential_failure_keeps_the_daily_count_and_audits_a_refusal(monkeypatch, fetcher, audit_events, name):
+    # Without a case_id the hash tools read nothing before approval, so the write credential is
+    # first built after approval. A failure there must not consume the daily count or leave an
+    # "approved" event with no closing event.
+    call, arguments = CALLS[name]
+    feature = "hash_blocklist" if name == "block_hash" else "hash_allowlist"
+    monkeypatch.setattr(get_config(), f"{feature}_daily_max_actions", 1)
+    broken = {"on": True}
+
+    async def profile_fetcher(ctx, profile_name):
+        if broken["on"]:
+            raise RuntimeError("secret store unavailable")
+        return fetcher
+
+    monkeypatch.setattr(response_actions, "get_fetcher_for_profile", profile_fetcher)
+    ctx = _ctx()
+
+    result = await _approved(call, ctx, **arguments)
+
+    assert result["rule"] == "credential_unavailable" and result["executed"] is False
+    assert "RuntimeError" in result["message"] and "secret store" not in result["message"]
+    assert [event["decision"] for event in audit_events][-1] == "refused"
+    assert "approved" not in [event["decision"] for event in audit_events]
+    assert response_actions._daily == {}
+    assert fetcher.writes() == []
+
+    broken["on"] = False
+    assert (await _approved(call, ctx, **arguments))["success"] is True
+    assert len(fetcher.writes()) == 1
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("undo", "containment"),
     [

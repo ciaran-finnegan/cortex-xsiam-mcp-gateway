@@ -1369,6 +1369,18 @@ async def _execute(
     )
     attempt.details["request_sha256"] = request_sha256
     await _require_approval(attempt, owner, request_sha256, request, approval_text)
+    # The write credential is built before the daily reservation and the pre-call audit event, so
+    # a credential failure neither consumes the daily count nor leaves an "approved" event with no
+    # closing event. Nothing has been sent, so the refusal is audited and the count is untouched.
+    if fetcher is None:
+        try:
+            fetcher = await _fetcher(attempt.ctx)
+        except Exception as e:
+            attempt.details["error_type"] = type(e).__name__
+            await attempt.refuse(
+                "credential_unavailable",
+                f"the response action credential could not be used ({script_run._failure(e)}); nothing was sent",
+            )
     # Check and reserve in one step, with no await in between, so concurrent approved calls from
     # one principal cannot all pass the check before any of them counts.
     day_key = reserved_key(request.feature, owner)
@@ -1382,8 +1394,6 @@ async def _execute(
     except BaseException:
         _release(*day_key)
         raise
-    if fetcher is None:
-        fetcher = await _fetcher(attempt.ctx)
     if per_alert is not None:
         return await _submit_alerts(attempt, request, fetcher, per_alert)
 
