@@ -105,13 +105,13 @@ They apply to a deployment review as much as to a code review.
 
 ## 6. Endpoint actions
 
-Script runs and file retrieval change state on, or copy files off, production
-endpoints. If neither is needed, confirm they are off and skip the rest of this
-group.
+Script runs, file retrieval and response actions change state on, or copy
+files off, production endpoints, or change case and alert records. If none is
+needed, confirm they are off and skip the rest of this group.
 
 | # | Check | Met by | How to verify |
 | --- | --- | --- | --- |
-| 6.1 | The features are off unless needed. | `SCRIPT_RUN_ENABLED=false`, `FILE_RETRIEVAL_ENABLED=false` (defaults) | Test: `test_script_run.py::test_disabled_feature_refuses_direct_calls_and_sends_nothing`, `test_triage_tools.py::test_disabled_refuses_direct_calls_and_sends_nothing`. Check: `tools/list` has none of the three script tools or `retrieve_endpoint_files`. |
+| 6.1 | The script, file retrieval and response action features are off unless needed. | `SCRIPT_RUN_ENABLED=false`, `FILE_RETRIEVAL_ENABLED=false` and every response action `*_ENABLED=false` (defaults) | Test: `test_script_run.py::test_disabled_feature_refuses_direct_calls_and_sends_nothing`, `test_triage_tools.py::test_disabled_refuses_direct_calls_and_sends_nothing`. Check: `tools/list` has none of the three script tools or `retrieve_endpoint_files`. |
 | 6.2 | A `*` tool grant is not enough: an explicit group is required. | `SCRIPT_RUN_GROUPS`, `FILE_RETRIEVAL_GROUPS` (no wildcard) | Tests: `test_script_run.py::test_wildcard_tool_grant_alone_cannot_run_or_read`, `::test_script_run_groups_has_no_wildcard`, `::test_empty_script_run_groups_grants_nobody`, `test_triage_tools.py::test_caller_outside_the_groups_is_refused`. |
 | 6.3 | Only reviewed scripts run, at the reviewed version. | `SCRIPT_RUN_ALLOWED_SCRIPTS` (object form pins `modification_date`) | Tests: `test_script_run.py::test_empty_or_invalid_allow_list_runs_nothing`, `::test_an_invalid_pin_is_an_invalid_allow_list`. The gateway trusts XSIAM's `is_high_risk` flag and compares dates, not content ([Security Model](SECURITY_MODEL.md#known-gaps)). |
 | 6.4 | Every run and retrieval needs the analyst's approval, bound to the exact request. | `SCRIPT_RUN_ELICITATION_ENABLED=true` | Tests: `test_script_run.py::test_an_approval_on_the_first_call_is_not_used`, `test_triage_tools.py::test_approval_is_bound_to_the_exact_request`, `::test_declined_elicitation_is_final`, `::test_a_script_run_approval_does_not_match_a_file_retrieval`. |
@@ -122,6 +122,7 @@ group.
 | 6.9 | These actions use their own XSIAM key. | `XSIAM_CREDENTIAL_BROKER_ENABLED`, `XSIAM_CREDENTIAL_PROFILES` | Query-only groups map to a key that cannot run scripts or retrieve files. Check the key's role in XSIAM. |
 | 6.10 | Playbook war-room text is granted only to groups that may read it. | `get_alert_playbook_run` with `include_war_room=true` | War-room entries can hold pasted credentials. Check the group list for the tool. |
 | 6.11 | Every attempt is audited. | `cortex_xsiam_mcp.script_run` and `cortex_xsiam_mcp.triage` events | Make a refused attempt in a test tenant and find the event. A call that tool policy denies first gives only the tool invocation event with `outcome=denied`. |
+| 6.12 | Response actions are off, or on only deliberately. | `ENDPOINT_ISOLATION_ENABLED`, `ENDPOINT_RELEASE_ENABLED`, `FILE_QUARANTINE_ENABLED`, `FILE_RESTORE_ENABLED`, `HASH_BLOCKLIST_ENABLED`, `HASH_ALLOWLIST_ENABLED`, `ENDPOINT_SCAN_ENABLED`, `CASE_UPDATE_ENABLED`, `ALERT_UPDATE_ENABLED` are false unless needed. If any is true: `RESPONSE_ACTION_CREDENTIAL_PROFILE` names a dedicated key, `AUDIT_LOG_FAIL_CLOSED=true`, the feature's `*_GROUPS` is set, and `RESPONSE_ACTION_DENIED_ENDPOINT_NAMES` lists protected hosts. | Tests: `test_response_actions.py::test_every_feature_is_off_by_default_with_no_groups`, `::test_nothing_is_registered_or_described_when_every_feature_is_off`, `::test_actions_need_audit_on_and_fail_closed`, `::test_star_grant_without_a_feature_group_is_refused`, `::test_deny_list_refuses_isolation`. |
 
 ## 7. Credential handling
 

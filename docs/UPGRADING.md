@@ -135,6 +135,7 @@ No new setting is needed to start the gateway. These new settings matter:
 | `MCP_API_KEYS` | Needed only for `MCP_IDENTITY_AUTH_MODE=api_key`. A malformed value stops the start. |
 | `SCRIPT_RUN_ENABLED` and `SCRIPT_RUN_*` | Off by default. When on, an invalid allow-list or directory stops the start. |
 | `FILE_RETRIEVAL_ENABLED` and `FILE_RETRIEVAL_*` | Off by default. When on, `FILE_RETRIEVAL_RESULTS_DIR` is required. |
+| `RESPONSE_ACTION_CREDENTIAL_PROFILE`, `RESPONSE_ACTION_DENIED_ENDPOINT_NAMES` and the response action `*_ENABLED` settings | Off by default. Turning one on needs a separate write-capable credential profile, `AUDIT_LOG_ENABLED=true` and `AUDIT_LOG_FAIL_CLOSED=true`, or the start fails. Leave them off unless the deployment needs containment. |
 | `DATASET_CATALOGUE_OVERLAY_PATH`, `DATASET_HEALTH_EXPECTED_SOURCES` | Optional. An invalid overlay stops the start. |
 | `COST_GUARD_*`, `XQL_TIMEOUT_CEILING_SECONDS`, `XQL_TIMEOUT_APPROVED_CEILING_SECONDS`, `XQL_START_RETRY_ATTEMPTS`, `XQL_START_RETRY_BACKOFF_SECONDS`, `XQL_ENUM_FIELDS` | New, with defaults that change behaviour (see below). |
 | `LEARNING_*`, `LEARNER_*` | New. `LEARNING_ENABLED` defaults to `true`, but nothing happens without `TENANT_PACK_DIR`. |
@@ -154,7 +155,9 @@ the new tool names to every group that should use them, or a group cannot call
 `set_engagement` and the helpers. A `*` grant picks up every new tool that is
 registered, including the always-registered `get_case_details` and
 `get_alert_playbook_run`, which the default `SOC` and `Tier1` lists do not
-include.
+include. This includes any response action you enable; a `*` grant alone does
+not let a caller use one (the feature's own `*_GROUPS` setting must also name
+the group), but grant those tools only by explicit group.
 
 ### Tools added
 
@@ -169,6 +172,7 @@ All grants are through `TOOL_ACCESS_POLICY`.
 | `get_case_details`, `get_alert_playbook_run` | Read-only triage, always registered. |
 | `list_endpoint_scripts`, `run_endpoint_script`, `get_endpoint_script_run` | Off unless `SCRIPT_RUN_ENABLED=true`. Also need `SCRIPT_RUN_GROUPS`. |
 | `retrieve_endpoint_files` | Off unless `FILE_RETRIEVAL_ENABLED=true`. Also needs `FILE_RETRIEVAL_GROUPS`. |
+| `isolate_endpoint`, `unisolate_endpoint`, `quarantine_file`, `restore_file`, `block_hash`, `allow_hash`, `scan_endpoint`, `update_case`, `update_alert`, `get_endpoint_action_status` | Response actions. Each is off by default and not registered until its own setting is true: `ENDPOINT_ISOLATION_ENABLED`, `ENDPOINT_RELEASE_ENABLED`, `FILE_QUARANTINE_ENABLED`, `FILE_RESTORE_ENABLED`, `HASH_BLOCKLIST_ENABLED`, `HASH_ALLOWLIST_ENABLED`, `ENDPOINT_SCAN_ENABLED`, `CASE_UPDATE_ENABLED`, `ALERT_UPDATE_ENABLED`. Each also needs its own `*_GROUPS` setting. `get_endpoint_action_status` is registered when isolation, release, quarantine, restore or scan is on. All need `RESPONSE_ACTION_CREDENTIAL_PROFILE` and `AUDIT_LOG_FAIL_CLOSED=true`; without both they are refused. |
 
 `list_log_datasets` gains `offset` paging. The `batch` command and the
 `python -m learner` and `python -m intents` processes are new entry points, not
