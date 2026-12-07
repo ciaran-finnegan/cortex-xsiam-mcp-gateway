@@ -962,8 +962,9 @@ been confirmed on a tenant. If an alert lacks that field the preview says
 `hosts: not in the XSIAM reply (field asset_names missing)` (and `hosts_note`
 in the returned alert) and the gateway logs a warning; an empty list still
 reads `none reported`. To confirm both names read-only, call `update_alert`
-and `block_hash` (with a `case_id`) without approval: the first call returns
-the preview and writes nothing.
+and `block_hash` (with a `case_id`) and decline the approval prompt (or, for a
+client without elicitation, stop after the first call, which returns the
+preview with `approval_required`): nothing is written.
 
 ## XSIAM Credential Broker
 
