@@ -408,7 +408,13 @@ async def test_status_tool_is_refused_when_no_action_feature_is_on(monkeypatch, 
         ("audit_log_xsiam_http_collector_api_key", ""),
     ],
 )
-async def test_actions_need_audit_on_and_fail_closed(monkeypatch, fetcher, setting, value):
+@pytest.mark.parametrize("opt_out", [False, True])
+async def test_actions_need_audit_on_and_fail_closed(monkeypatch, fetcher, setting, value, opt_out):
+    # The process-log opt-out relaxes only the collector requirement, never the base audit settings.
+    if opt_out and not setting.startswith("audit_log_xsiam_http_collector"):
+        monkeypatch.setattr(get_config(), "response_action_allow_process_log_audit", True)
+    elif opt_out:
+        pytest.skip("the opt-out is meant to relax the collector requirement")
     monkeypatch.setattr(get_config(), setting, value)
 
     with pytest.raises(response_actions.ResponseActionSettingsError, match=setting.upper()):

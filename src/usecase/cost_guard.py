@@ -150,7 +150,8 @@ APPROVAL_ARGUMENT_DESCRIPTION = (
     "Only for a query the cost guard refused with rule approval_required: the analyst's own typed approval, "
     "passed verbatim. Never write or paraphrase an approval yourself. The gateway stores only its SHA-256 and "
     "counts approved units against a daily cap. When the client supports elicitation the gateway asks the analyst "
-    "directly and ignores this argument: only an accepted prompt approves."
+    "directly and ignores this argument for a cost approval: only an accepted prompt approves. "
+    "A typed approval can still raise the query timeout ceiling, so never write one."
 )
 _TIMEFRAME_KEYS = {
     "from": "from_ms",

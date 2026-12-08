@@ -129,7 +129,7 @@ addition to the tool invocation events. See the cost guard section of
 | `outcome` | `denied` or `approved`; for elicitation `accepted`, `declined`, `cancelled`, `timeout`, or `error`. |
 | `tool` | Tool that submitted the query. |
 | `principal.id`, `principal.groups` | As in tool invocation events. |
-| `cost_guard.rule` | Refusal rule: `approval_required`, `approval_declined`, `approval_cap`, `reserve`, or `long_running_slots`. |
+| `cost_guard.rule` | Refusal rule: `approval_required`, `approval_declined`, `approval_cancelled`, `approval_cap`, `reserve`, or `long_running_slots`. |
 | `cost_guard.mode`, `cost_guard.policy_source` | Engagement mode and whether the threshold came from the mode policy or settings. |
 | `cost_guard.estimate_class`, `estimate_low_units`, `estimate_high_units` | Estimate band. |
 | `cost_guard.datasets`, `cost_guard.window_ms` | Datasets referenced and the effective window. |

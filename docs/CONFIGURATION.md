@@ -1010,7 +1010,9 @@ AUDIT_LOG_XSIAM_HTTP_COLLECTOR_ENABLED=true
 AUDIT_LOG_XSIAM_HTTP_COLLECTOR_URL=https://api-tenant.example.com/logs/v1/event
 # AUDIT_LOG_XSIAM_HTTP_COLLECTOR_API_KEY: inject at start.
 XSIAM_CREDENTIAL_BROKER_ENABLED=true
-XSIAM_CREDENTIAL_PROFILES='{"Security": {"api_key_env": "XSIAM_RESPONDER_KEY", "api_key_id_env": "XSIAM_RESPONDER_KEY_ID", "profile_name": "responder", "write_capable": true}}'
+# The write key sits under a group key no principal holds, so no member of Security gets it for
+# an ordinary read. Security has its own read-only profile.
+XSIAM_CREDENTIAL_PROFILES='{"Security": {"api_key_env": "XSIAM_READ_KEY", "api_key_id_env": "XSIAM_READ_KEY_ID", "profile_name": "security-read", "priority": 10}, "_response-writer": {"api_key_env": "XSIAM_RESPONDER_KEY", "api_key_id_env": "XSIAM_RESPONDER_KEY_ID", "profile_name": "responder", "write_capable": true, "priority": 90}}'
 RESPONSE_ACTION_CREDENTIAL_PROFILE=responder
 RESPONSE_ACTION_DENIED_ENDPOINT_NAMES='["dc*"]'
 ENDPOINT_ISOLATION_ENABLED=true
@@ -1365,8 +1367,13 @@ role and pair of roles. To enable one:
   every member of the group for ordinary reads, and with broadest-key-first
   priorities to members of other roles too. Do not reuse `admin` or `tier2` as
   the write profile.
-- Response actions also need `AUDIT_LOG_ENABLED=true` and
-  `AUDIT_LOG_FAIL_CLOSED=true`; see [Response actions](#response-actions).
+- Mark that profile `"write_capable": true`. Startup refuses a response action
+  whose profile is not marked, and the whole gateway then fails to start.
+- Response actions also need `AUDIT_LOG_ENABLED=true`,
+  `AUDIT_LOG_FAIL_CLOSED=true` and the collector export
+  (`AUDIT_LOG_XSIAM_HTTP_COLLECTOR_ENABLED=true` with its URL and key), with
+  `RESPONSE_ACTION_ALLOW_PROCESS_LOG_AUDIT` left `false`; see
+  [Response actions](#response-actions).
 
 ## Example `.env`
 
