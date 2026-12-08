@@ -5,8 +5,9 @@ import logging
 from types import SimpleNamespace
 
 import pytest
+from pydantic import ValidationError
 
-from config.config import get_config
+from config.config import Settings, get_config
 from entities.exceptions import PAPIAuthenticationError, PAPIConnectionError
 from entities.MCPContext import MCPContext
 from usecase import dataset_list_cache, helper_runtime, xql_validation
@@ -199,12 +200,114 @@ async def test_a_reply_with_no_dataset_list_is_a_failed_listing_not_an_empty_ten
 
 
 @pytest.mark.asyncio
-async def test_a_tenant_that_really_has_no_datasets_is_cached_as_empty(xsiam):
+async def test_an_empty_dataset_list_is_returned_but_never_cached(xsiam):
     xsiam.names = []
 
     assert await _names(("Security",)) == ([], "xsiam_api", None)
-    assert await _names(("Security",)) == ([], "xsiam_api", None)
+    assert dataset_list_cache._cache == {}
+    # A transient empty reply must not hide every dataset for the TTL: the next call asks again.
+    xsiam.names = ["acme_auth_raw"]
+    assert await _names(("Security",)) == (["acme_auth_raw"], "xsiam_api", None)
+    assert len(xsiam.requests) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_reply_whose_items_all_lack_a_name_falls_back_to_policy_names_and_is_not_cached(xsiam, monkeypatch):
+    replies = [{"reply": [{"Renamed Field": "acme_auth_raw"}, {"Type": "CUSTOM"}]}] * 3
+    real_send = xsiam.send_request
+
+    async def send(path, data):
+        if replies:
+            xsiam.requests.append(path)
+            return replies.pop(0)
+        return await real_send(path, data)
+
+    monkeypatch.setattr(xsiam, "send_request", send)
+    principal = _ctx(("Security",)).request_context.lifespan_context
+
+    names, source, warning = await _names(("Tier1",))
+    listed = json.loads(await logs.list_log_datasets(_ctx(("Tier1",))))
+    validated = await xql_validation._tenant_dataset_names(_ctx(("Security",)), principal)
+
+    assert (names, source) == (["acme_auth_raw", "acme_firewall_raw"], "dataset_policy_fallback")
+    assert warning
+    assert listed["source"] == "dataset_policy_fallback"
+    assert validated is None
+    assert dataset_list_cache._cache == {}
+    assert (await _names(("Tier1",)))[1] == "xsiam_api"
+    assert len(xsiam.requests) == 4
+
+
+@pytest.mark.asyncio
+async def test_a_cache_hit_still_builds_the_fetcher_so_audit_keeps_the_credential_profile(xsiam):
+    ctx = _ctx()
+    principal = ctx.request_context.lifespan_context
+    calls = []
+
+    async def counting_factory(ctx):
+        calls.append(ctx)
+        return await xsiam.get_fetcher(ctx)
+
+    _, first = await dataset_list_cache.get_dataset_records(ctx, principal, counting_factory)
+    _, second = await dataset_list_cache.get_dataset_records(ctx, principal, counting_factory)
+
+    assert (first, second) == (False, True)
+    assert len(calls) == 2
     assert len(xsiam.requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_another_tenant_url_does_not_share_an_entry(xsiam, monkeypatch):
+    await _names()
+    monkeypatch.setattr(get_config(), "papi_url_env_key", "https://api-other-tenant.example.test")
+    await _names()
+    await _names()
+
+    assert len(xsiam.requests) == 2
+    assert len({key[0] for key in dataset_list_cache._cache}) == 2
+
+
+@pytest.mark.asyncio
+async def test_nested_values_in_cached_records_cannot_be_mutated_by_a_caller(xsiam, monkeypatch):
+    real_send = xsiam.send_request
+
+    async def send(path, data):
+        reply = await real_send(path, data)
+        for item in reply["reply"]:
+            item["Type"] = {"kind": "CUSTOM", "tags": ["a"]}
+        return reply
+
+    monkeypatch.setattr(xsiam, "send_request", send)
+    ctx = _ctx()
+    principal = ctx.request_context.lifespan_context
+
+    fresh, _ = await dataset_list_cache.get_dataset_records(ctx, principal, xsiam.get_fetcher)
+    fresh[0]["type"]["kind"] = "tampered-fresh"
+    hit, _ = await dataset_list_cache.get_dataset_records(ctx, principal, xsiam.get_fetcher)
+    hit[0]["type"]["tags"].append("tampered-hit")
+    again, cached = await dataset_list_cache.get_dataset_records(ctx, principal, xsiam.get_fetcher)
+
+    assert cached is True
+    assert again[0]["type"] == {"kind": "CUSTOM", "tags": ["a"]}
+
+
+def test_ttl_has_an_upper_bound():
+    assert Settings.model_fields["dataset_list_cache_ttl_seconds"].default == 300
+    Settings(_env_file=None, DATASET_LIST_CACHE_TTL_SECONDS=3600)
+    for value in (-1, 3601):
+        with pytest.raises(ValidationError):
+            Settings(_env_file=None, DATASET_LIST_CACHE_TTL_SECONDS=value)
+
+
+@pytest.mark.asyncio
+async def test_validate_xql_does_not_swallow_an_invalid_credential_profile_setting(xsiam, monkeypatch):
+    monkeypatch.setattr(get_config(), "xsiam_credential_broker_enabled", True)
+    monkeypatch.setattr(get_config(), "xsiam_credential_profiles", "{not json")
+    ctx = _ctx()
+
+    with pytest.raises(ValueError, match="XSIAM_CREDENTIAL_PROFILES"):
+        await xql_validation._tenant_dataset_names(ctx, ctx.request_context.lifespan_context)
+    assert xsiam.requests == []
 
 
 @pytest.mark.asyncio
@@ -215,7 +318,7 @@ async def test_credential_profiles_do_not_share_an_entry(xsiam, broker):
     await _names(("Security",))
 
     assert len(xsiam.requests) == 2
-    assert {key[0] for key in dataset_list_cache._cache} == {"tier1-readonly", "security-readonly"}
+    assert {key[1] for key in dataset_list_cache._cache} == {"tier1-readonly", "security-readonly"}
 
 
 @pytest.mark.asyncio
@@ -327,9 +430,55 @@ async def test_key_and_fingerprint_stay_out_of_logs_and_cache(xsiam, broker, cap
     await _names(("Security",))
     listing = await logs.list_log_datasets(_ctx(("Security",)))
 
-    (profile, fingerprint), = dataset_list_cache._cache
+    (_tenant, profile, fingerprint), = dataset_list_cache._cache
     assert profile == "security-readonly"
     assert "synthetic-security-key" not in json.dumps(list(dataset_list_cache._cache))
     assert "synthetic-security-key" not in caplog.text
     assert fingerprint not in caplog.text
     assert fingerprint not in listing
+
+
+@pytest.mark.asyncio
+async def test_a_cached_list_log_datasets_call_still_records_the_credential_profile_in_audit(monkeypatch):
+    from fastmcp import Client
+
+    from service.cortex_mcp import audit_middleware
+    from service.cortex_mcp.server import create_mcp_server
+    from usecase import fetcher as fetcher_module
+
+    config = get_config()
+    monkeypatch.setattr(config, "identity_auth_mode", "none")
+    monkeypatch.setattr(config, "log_search_default_groups", "Security")
+    monkeypatch.setattr(config, "tool_access_policy", '{"Security":["*"]}')
+    monkeypatch.setattr(config, "log_search_dataset_policy", '{"Security":["*"]}')
+    monkeypatch.setattr(config, "papi_url_env_key", "https://api-unit-test.example.test")
+    monkeypatch.setattr(config, "dataset_list_cache_ttl_seconds", 300)
+    monkeypatch.setattr(config, "xsiam_credential_broker_enabled", True)
+    monkeypatch.setattr(config, "xsiam_credential_profiles", PROFILES)
+    monkeypatch.setenv("ACME_SEC_KEY", "synthetic-security-key")
+    monkeypatch.setenv("ACME_SEC_KEY_ID", "12")
+    events, requests = [], []
+
+    async def capture(event):
+        events.append(event)
+
+    async def send_request(self, path, method="POST", data=None, headers=None, omit_papi_prefix=False, stream=False):
+        requests.append((path, self.api_key))
+        return {"reply": [{"Dataset Name": "acme_auth_raw", "Type": "CUSTOM"}]}
+
+    monkeypatch.setattr(audit_middleware, "emit_audit_event", capture)
+    monkeypatch.setattr(fetcher_module.Fetcher, "send_request", send_request)
+    server = create_mcp_server("synthetic-server-key", "1")
+    logs.LogsModule(server).register_tools()
+
+    async with Client(server) as client:
+        first = await client.call_tool("list_log_datasets", {})
+        second = await client.call_tool("list_log_datasets", {})
+
+    assert json.loads(first.content[0].text)["source"] == json.loads(second.content[0].text)["source"] == "xsiam_api"
+    assert requests == [("/xql/get_datasets", "synthetic-security-key")]
+    ends = [event for event in events if event["phase"] == "end" and event.get("tool") == "list_log_datasets"]
+    assert len(ends) == 2
+    for end in ends:
+        assert end["result"]["xsiam_credential_profile"] == {"profile_name": "security-readonly", "matched_group": "Security"}
+    assert "synthetic-security-key" not in json.dumps(events)

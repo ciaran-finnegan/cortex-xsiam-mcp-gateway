@@ -75,7 +75,7 @@
       built-in catalogue plus an operator overlay, validated at startup.
 - [x] Cache the tenant dataset list for `list_log_datasets`, `find_datasets`,
       `validate_xql` and the investigation helpers: one short-lived cache per
-      process, keyed by credential profile and key fingerprint
+      process, keyed by tenant, credential profile and key fingerprint
       (`DATASET_LIST_CACHE_TTL_SECONDS`).
 - [ ] Add streaming XQL result retrieval.
 - [ ] Add policy tests for common enterprise roles.

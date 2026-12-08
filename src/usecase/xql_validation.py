@@ -33,7 +33,7 @@ from entities.MCPContext import MCPContext
 from usecase import dataset_list_cache
 from usecase.cost_guard import CostGuardRefusal
 from usecase.credential_broker import CredentialBrokerError, select_xsiam_credentials
-from usecase.dataset_list_cache import get_dataset_records
+from usecase.dataset_list_cache import DatasetListUnavailable, get_dataset_records
 from usecase.dataset_query import QueryTimeframe
 from usecase.fetcher import get_fetcher
 from usecase.log_policy import (
@@ -682,7 +682,8 @@ async def _tenant_dataset_names(ctx, principal: MCPContext) -> frozenset[str] | 
     """Dataset names from the get_datasets API, through the shared dataset list cache. get_datasets spends no query quota."""
     try:
         records, _cached = await get_dataset_records(ctx, principal, get_fetcher)
-    except (PAPIClientError, CredentialBrokerError, ValueError):
+    except (PAPIClientError, CredentialBrokerError, DatasetListUnavailable):
+        # A broker configuration ValueError is not swallowed: it raises, as it did before the cache.
         return None
     return frozenset(record["dataset_name"] for record in records if isinstance(record["dataset_name"], str))
 
