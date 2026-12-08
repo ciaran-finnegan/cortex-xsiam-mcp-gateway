@@ -441,4 +441,10 @@ def _groups_hash(groups: tuple[str, ...]) -> str:
 
 
 def _policy_hash() -> str:
-    return hashlib.sha256(get_config().log_search_dataset_policy.encode()).hexdigest()
+    # The output redaction policy is bound too, so a cursor issued before a rule changed stops working.
+    # An unset redaction policy leaves the hash, and so every cursor, as it was before redaction existed.
+    material = get_config().log_search_dataset_policy
+    redaction = (get_config().output_redaction_policy or "").strip()
+    if redaction:
+        material += "\n" + redaction
+    return hashlib.sha256(material.encode()).hexdigest()

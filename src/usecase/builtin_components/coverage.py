@@ -23,6 +23,7 @@ from usecase.helper_runtime import (
     HelperRun,
     HelperUpstreamError,
     discovered_field_names,
+    redaction_refusal_response,
     refusal_response,
     run_generated_xql,
     upstream_error_response,
@@ -31,6 +32,7 @@ from usecase.helper_runtime import (
 )
 from usecase.identity import resolve_mcp_context
 from usecase.log_policy import DatasetAuthorizationError, ensure_dataset_authorized
+from usecase.output_redaction import RedactionRefusal
 from usecase.xql_builder import field_reference, format_xql_value, validate_identifier
 
 logger = logging.getLogger(__name__)
@@ -169,6 +171,8 @@ async def coverage_gap(
         return response
     except CostGuardRefusal as e:
         return refusal_response(e, run)
+    except RedactionRefusal as e:
+        return redaction_refusal_response(e, run)
     except HelperUpstreamError as e:
         return upstream_error_response(e, run)
     except (ValueError, DatasetAuthorizationError) as e:

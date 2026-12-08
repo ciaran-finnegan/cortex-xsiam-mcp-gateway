@@ -4,6 +4,47 @@ This project follows a lightweight changelog format until stable releases begin.
 
 ## Unreleased
 
+- Added an example enterprise role policy, `docs/examples/enterprise-role-policy.env`
+  (Tier 1, Tier 2 responder, hunter, platform admin, auditor and a service
+  principal), a role table in `docs/CONFIGURATION.md`, and
+  `tests/test_enterprise_role_policies.py`. The suite loads the example file and
+  asserts each role's tools, datasets, raw XQL, script and file retrieval gates,
+  engagement-mode narrowing, the no-group and unknown-group cases, the union for
+  principals in two roles, and credential profile selection, so a change that
+  widens a role fails a test. The example leaves script runs, file retrieval
+  and every response action feature off. The suite also builds the server with
+  all response actions on and asserts that no role or pair of roles, including
+  the `*` role, reaches one without a feature group, and pins that a feature
+  group and a `*` grant held through different groups together unlock the tool.
+  No policy code or default changed.
+- `list_log_datasets`, `find_datasets`, `validate_xql` and the investigation
+  helpers now share one per-process cache of the tenant dataset list, so
+  repeated calls within its lifetime make one `get_datasets` request.
+  `DATASET_LIST_CACHE_TTL_SECONDS` (default `300`, at most `3600`, `0` disables)
+  sets its lifetime; at most 16 lists are kept. Entries are keyed by tenant,
+  credential profile and a one-way fingerprint of the key used, never by
+  principal, so profiles never share a list and a rotated key misses. The
+  broker is checked before every lookup, dataset policy still filters per
+  principal, and failed or forbidden fetches and empty lists are not cached. A
+  reply whose items all lack a dataset name is treated as a failed listing, so
+  tools fall back to the policy names.
+  `validate_xql` previously kept its own list for an hour keyed by tenant and
+  profile; it now uses the shared cache.
+- Field-level output redaction (`OUTPUT_REDACTION_POLICY`), off by default: a
+  JSON list of `{datasets, fields, exempt_groups}` rules, validated at startup.
+  For a principal outside a rule's exempt groups, typed queries and helpers
+  return a redacted field as `"[REDACTED]"` and refuse it in a filter, sort,
+  group-by, metric, metric alias, time bucket or continuation key; raw-record
+  fields are redacted too. Raw XQL and the `validate_xql` probe are refused on
+  affected datasets and on queries whose datasets cannot be named;
+  `coverage_gap` and the case, issue and alert API tools are refused under a
+  matching rule, including the response actions that read a case or alert to
+  preview a change (`update_case`, `update_alert`, and `block_hash` or
+  `allow_hash` with a `case_id`); `get_cases` is refused under a rule on
+  alerts too. Every tool is classified for redaction, and an unclassified
+  tool is refused for a principal subject to any rule. Continuation cursors
+  bind the redaction policy. Audit events carry an
+  `output_redaction` summary of datasets, counts and refusal rules, never values.
 - Cost guard fixes found in a full day of use through several stdio gateways on one case:
   - Gateway processes that share a case each measure a query's cost from their
     own last quota reading, so each books the other's spend and the case can

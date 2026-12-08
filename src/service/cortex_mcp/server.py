@@ -14,6 +14,7 @@ from service.cortex_mcp.learning_middleware import LearningMiddleware
 from service.cortex_mcp.tool_policy_middleware import ToolPolicyMiddleware
 from usecase.engagement import validate_engagement_settings
 from usecase.identity import parse_csv
+from usecase.output_redaction import validate_output_redaction_policy
 from usecase.response_actions import (
     any_feature_enabled,
     validate_response_action_settings,
@@ -143,6 +144,8 @@ def create_mcp_server(api_key: str | None = None, api_key_id: str | None = None)
     validate_script_run_settings()
     validate_file_retrieval_settings()
     validate_response_action_settings()
+    # Fail closed at start-up on a malformed output redaction policy, for every entry point.
+    validate_output_redaction_policy()
     instructions = SERVER_INSTRUCTIONS
     if get_config().script_run_enabled:
         instructions = f"{instructions}\n\n{SCRIPT_RUN_INSTRUCTIONS}"

@@ -1,6 +1,7 @@
 import hashlib
 import json
 import logging
+import re
 import time
 import uuid
 from collections.abc import Iterator
@@ -22,6 +23,7 @@ from usecase.engagement import (
 
 logger = logging.getLogger("cortex_xsiam_mcp.audit")
 
+_AUDIT_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]{0,254}\Z")
 SENSITIVE_ARGUMENT_MARKERS = ("api_key", "authorization", "bearer", "credential", "password", "secret", "token")
 
 
@@ -146,6 +148,7 @@ def create_tool_audit_event(
     xql_error_class: str | None = None,
     xql_upstream_error: dict[str, Any] | None = None,
     xql_start_attempts: list[dict[str, Any]] | None = None,
+    output_redaction: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     config = get_config()
     event: dict[str, Any] = {
@@ -187,12 +190,44 @@ def create_tool_audit_event(
         event["xql_upstream_error"] = {
             key: xql_upstream_error.get(key) for key in ("status", "attempts", "reference", "phase", "submitted")
         }
+    if output_redaction:
+        # Built by usecase.output_redaction from a per-call holder, never from tool output, and copied again
+        # here through an allowlist: dataset names, counts and refusal rules. Never field names or values.
+        event["output_redaction"] = _output_redaction_summary(output_redaction)
     if xql_start_attempts:
         # One entry per start_xql_query attempt, successful or not, so a retried start is visible.
         event["xql_start_attempts"] = [
             {"outcome": item.get("outcome"), "status": item.get("status")} for item in xql_start_attempts[:20]
         ]
     return event
+
+
+def _output_redaction_summary(summary: dict[str, Any]) -> dict[str, Any]:
+    from usecase.output_redaction import REFUSAL_RULES
+
+    def name(value: Any) -> str:
+        return value if isinstance(value, str) and _AUDIT_NAME_RE.match(value) else "<invalid>"
+
+    def count(value: Any) -> int:
+        return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
+
+    result: dict[str, Any] = {
+        "applied": summary.get("applied") is True,
+        "datasets": [name(item) for item in (summary.get("datasets") or [])[:32]],
+        "fields_redacted": count(summary.get("fields_redacted")),
+        "values_redacted": count(summary.get("values_redacted")),
+    }
+    refusals = []
+    for item in (summary.get("refusals") or [])[:20]:
+        if not isinstance(item, dict):
+            continue
+        entry = {"rule": item.get("rule") if item.get("rule") in REFUSAL_RULES else "unknown"}
+        if item.get("dataset") is not None:
+            entry["dataset"] = name(item.get("dataset"))
+        refusals.append(entry)
+    if refusals:
+        result["refusals"] = refusals
+    return result
 
 
 def create_cost_guard_audit_event(
