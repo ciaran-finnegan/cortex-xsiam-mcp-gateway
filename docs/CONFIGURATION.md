@@ -1251,14 +1251,25 @@ by setting it to zero.
 is a copyable policy for six common roles. It sets `TOOL_ACCESS_POLICY`,
 `LOG_SEARCH_DATASET_POLICY`, `RAW_XQL_PRIVILEGED_GROUPS`, `SCRIPT_RUN_GROUPS`,
 `FILE_RETRIEVAL_GROUPS` and `XSIAM_CREDENTIAL_PROFILES`, with synthetic group
-names to replace with your own. The example turns on `SCRIPT_RUN_ENABLED` and
-`FILE_RETRIEVAL_ENABLED` so the gates can be shown; both stay off by default and
-need the settings in their own sections before startup succeeds.
+names to replace with your own. It leaves `SCRIPT_RUN_ENABLED` and
+`FILE_RETRIEVAL_ENABLED` off, as they are by default: set them to `true` to give
+`SOC-Tier2` those tools, after the settings in their own sections. It sets no
+response action feature.
+
+- Use it with an identity mode that supplies groups. Leave
+  `LOG_SEARCH_DEFAULT_GROUPS` empty and never set it to one of these roles: with
+  `MCP_IDENTITY_AUTH_MODE=none` every caller would get that role.
+- The policies replace the defaults whole, including the `learner` group's
+  grants. If you run the learner, add its entries as described in
+  [Learner principal and quota](LEARNING.md#learner-principal-and-quota);
+  without them nightly recalibration and the history backfill fail closed.
+- The file uses python-dotenv's multi-line quoted values, which
+  `docker --env-file` does not accept; put each JSON value on one line for it.
 
 | Role (group) | Used for | Tools | Datasets | Raw XQL | Script runs and file retrieval |
 | --- | --- | --- | --- | --- | --- |
 | `SOC-Tier1` | First-line triage with typed queries | Triage set (24) | Short list (5) | No | No |
-| `SOC-Tier2` | Incident response on endpoints | Triage set plus asset reads and endpoint tools (33) | Wider list (10) | No | Yes |
+| `SOC-Tier2` | Incident response on endpoints | Triage set plus asset reads and endpoint tools (33) | Wider list (10) | No | Yes, once switched on |
 | `SOC-Hunter` | Hypothesis-driven hunting | Triage set plus asset reads and vulnerabilities (29) | Hunting list (14) | No | No |
 | `Platform-Admin` | Gateway and detection engineering | All, except the endpoint tools that need a gate group | All | Yes | No |
 | `GRC-Auditor` | Read-only review of cases and the caller's own engagement log | Case and engagement reads (6) | None | No | No |
@@ -1279,18 +1290,50 @@ checks each cell of this table, along with:
 - `run_endpoint_script`, `get_endpoint_script_run` and `retrieve_endpoint_files`
   need a group in `SCRIPT_RUN_GROUPS` or `FILE_RETRIEVAL_GROUPS`. `Platform-Admin`
   holds `*` and is still refused; only `SOC-Tier2` can use them, and only in
-  `incident_response` or `threat_hunt`.
+  `incident_response` or `threat_hunt`. The suite switches both features on to
+  test this.
 - A principal with no group, or only groups the policy does not name, gets
   nothing, including credentials. Group names are case-sensitive.
 - A principal in two roles gets the union of both roles' tools and datasets and
   nothing more. For credentials the lowest `priority` number wins, so the
   example gives the broadest key the lowest number.
-- Adding `*` to a low-privilege role, or adding a role to a gate group, changes
-  the tools the role can reach and fails the suite.
+- Adding `*` to a low-privilege role changes the tools the role can reach and
+  fails the suite. Adding a role to a gate group is caught by the test that pins
+  the gate groups; a gate group alone grants nothing without the tool grant,
+  and the two together widen the role and fail the suite.
 
-`GRC-Auditor` can read only its own engagement log: `get_engagement_log` returns
-the caller's cases and no one else's. To change a role, edit the example file
-and update the expectations in the test in the same pull request.
+`GRC-Auditor` holds `get_engagement_log`, which returns only the caller's own
+cases (tested in `tests/test_engagement.py`,
+`test_case_store_resumes_scope_in_a_new_session_and_is_principal_scoped`). The
+role has no `set_engagement` or `record_fact`, so its own log stays empty:
+reviewing other people's activity needs the audit log, not this tool. To change
+a role, edit the example file and update the expectations in the test in the
+same pull request.
+
+### Response actions and these roles
+
+The example leaves all nine response action features off (`isolate_endpoint`,
+`unisolate_endpoint`, `quarantine_file`, `restore_file`, `block_hash`,
+`allow_hash`, `scan_endpoint`, `update_case`, `update_alert`, and
+`get_endpoint_action_status` with them). A `*` tool grant never reaches them:
+with every feature on and no `<FEATURE>_GROUPS` set, `Platform-Admin` is refused
+with rule `group_required` in every mode, and the suite asserts that for every
+role and pair of roles. To enable one:
+
+- Name only the responder group in `<FEATURE>_GROUPS`, and add the tool names
+  to that same group's list in `TOOL_ACCESS_POLICY`. The tool grant and the
+  feature group are checked separately and may come from different groups: if
+  `<FEATURE>_GROUPS=SOC-Tier2` and Tier 2's list does not name the tool, a
+  principal in both `SOC-Tier2` and `Platform-Admin` can use it although
+  neither role can alone. The suite pins this.
+- Put the write-capable key under a group key no principal holds, for example
+  `_response-writer`, and point `RESPONSE_ACTION_CREDENTIAL_PROFILE` at its
+  `profile_name`. Under a real group, the broker would hand that write key to
+  every member of the group for ordinary reads, and with broadest-key-first
+  priorities to members of other roles too. Do not reuse `admin` or `tier2` as
+  the write profile.
+- Response actions also need `AUDIT_LOG_ENABLED=true` and
+  `AUDIT_LOG_FAIL_CLOSED=true`; see [Response actions](#response-actions).
 
 ## Example `.env`
 

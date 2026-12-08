@@ -2,8 +2,8 @@
 
 The role set is the example file ``docs/examples/enterprise-role-policy.env``. It is parsed here
 and applied to the gateway's real settings, so these tests exercise the real tool policy,
-dataset policy, raw XQL, script and file retrieval gates, engagement-mode narrowing and credential
-broker code. The expectations below are the specification of each role: a change to the example
+dataset policy, raw XQL, script and file retrieval gates, response action gates, engagement-mode
+narrowing and credential broker code. The expectations below are the specification of each role: a change to the example
 file or to the policy code that widens a role must fail one of them.
 """
 
@@ -31,7 +31,14 @@ from usecase.log_policy import (
     ensure_dataset_authorized,
     ensure_raw_xql_authorized,
 )
-from usecase.tool_policy import authorize_tool, ensure_tool_authorized, get_tool_policy
+from usecase.tool_policy import (
+    ACTION_STATUS_FEATURES,
+    ACTION_STATUS_TOOL,
+    RESPONSE_ACTION_FEATURES,
+    authorize_tool,
+    ensure_tool_authorized,
+    get_tool_policy,
+)
 
 REPO = Path(__file__).resolve().parents[1]
 EXAMPLE_POLICY = REPO / "docs" / "examples" / "enterprise-role-policy.env"
@@ -66,6 +73,17 @@ UNIVERSE = frozenset(
         "set_engagement", "threat_intel_lookup", "validate_xql",
     }
 )
+
+# Response action tools. They are registered only when their feature is on, a "*" grant is not
+# enough for any of them, and the example leaves every feature off.
+RESPONSE_TOOLS = frozenset(
+    {tool for tools in RESPONSE_ACTION_FEATURES.values() for tool in tools} | {ACTION_STATUS_TOOL}
+)
+# Every tool name the authorization checks below are asked about.
+KNOWN_TOOLS = UNIVERSE | RESPONSE_TOOLS
+# The write-capable key for response actions sits under a group key no principal holds.
+WRITE_PROFILE_GROUP = "_response-writer"
+WRITE_PROFILE = "response-writer"
 
 RAW_XQL_TOOL = "execute_xql_query"
 SCRIPT_TOOLS = frozenset({"list_endpoint_scripts", "run_endpoint_script", "get_endpoint_script_run"})
@@ -169,6 +187,9 @@ def role_policy(monkeypatch, tmp_path):
     """Apply the example file to the real settings, plus fixed test settings that are not policy."""
     _apply(monkeypatch, EXAMPLE)
     config = get_config()
+    # The example ships both endpoint features off; the gate tests need them on.
+    monkeypatch.setattr(config, "script_run_enabled", True)
+    monkeypatch.setattr(config, "file_retrieval_enabled", True)
     monkeypatch.setattr(config, "identity_auth_mode", "none")
     monkeypatch.setattr(config, "engagement_store_dir", "")
     monkeypatch.setattr(config, "engagement_mode_policy", "")
@@ -207,7 +228,7 @@ def expected_tools(roles: tuple[str, ...], mode: str) -> frozenset[str]:
 
 def effective_tools(groups: tuple[str, ...], mode: str) -> frozenset[str]:
     principal = _principal(*groups, mode=mode)
-    return frozenset(tool for tool in UNIVERSE if authorize_tool(principal, tool).allowed)
+    return frozenset(tool for tool in KNOWN_TOOLS if authorize_tool(principal, tool).allowed)
 
 
 def effective_datasets(groups: tuple[str, ...]) -> frozenset[str]:
@@ -238,6 +259,21 @@ def test_example_file_sets_only_known_settings_and_valid_values():
         "SCRIPT_RUN_ENABLED", "SCRIPT_RUN_GROUPS", "FILE_RETRIEVAL_ENABLED", "FILE_RETRIEVAL_GROUPS",
         "XSIAM_CREDENTIAL_BROKER_ENABLED", "XSIAM_CREDENTIAL_PROFILES",
     }
+
+
+def test_the_example_leaves_every_endpoint_capability_off():
+    # A copyable role example must not switch on a capability the gateway keeps off by default.
+    switches = {name: value for name, value in EXAMPLE.items() if name.endswith("_ENABLED")}
+    assert switches == {
+        "SCRIPT_RUN_ENABLED": "false",
+        "FILE_RETRIEVAL_ENABLED": "false",
+        "XSIAM_CREDENTIAL_BROKER_ENABLED": "true",
+    }
+    for feature in RESPONSE_ACTION_FEATURES:
+        assert f"{feature.upper()}_ENABLED" not in EXAMPLE
+        assert f"{feature.upper()}_GROUPS" not in EXAMPLE
+    assert "RESPONSE_ACTION_CREDENTIAL_PROFILE" not in EXAMPLE
+    assert "LOG_SEARCH_DEFAULT_GROUPS" not in EXAMPLE
 
 
 def test_example_file_defines_exactly_the_documented_roles():
@@ -279,6 +315,15 @@ async def test_known_tool_universe_matches_the_server(monkeypatch):
     assert registered == UNIVERSE, (sorted(registered - UNIVERSE), sorted(UNIVERSE - registered))
 
 
+@pytest.mark.asyncio
+async def test_known_tool_universe_with_every_response_action_on(response_features):
+    # A new response action tool fails here until someone decides which roles get it.
+    server = await initialize_mcp_server("test-key", "test-key-id", "https://api.example.test")
+    registered = {tool.name for tool in await server.list_tools(run_middleware=False)}
+    assert registered == KNOWN_TOOLS, (sorted(registered - KNOWN_TOOLS), sorted(KNOWN_TOOLS - registered))
+    assert len(RESPONSE_TOOLS) == 10
+
+
 # --- Tools, per role and engagement mode, through the authorization functions ---
 
 
@@ -293,7 +338,7 @@ def test_a_denied_tool_raises_and_an_allowed_tool_does_not(role):
     mode = "incident_response"
     principal = _principal(role, mode=mode)
     allowed = expected_tools((role,), mode)
-    for tool in sorted(UNIVERSE - allowed):
+    for tool in sorted(KNOWN_TOOLS - allowed):
         with pytest.raises(ToolAuthorizationError):
             ensure_tool_authorized(principal, tool)
     for tool in sorted(allowed):
@@ -532,7 +577,9 @@ def test_a_principal_in_two_roles_gets_the_union_and_nothing_more(pair, mode):
     combined = effective_tools(pair, mode)
     assert combined == expected_tools(pair, mode)
     separate = effective_tools((pair[0],), mode) | effective_tools((pair[1],), mode)
-    # Union, plus only what the combined groups unlock through a shared gate: nothing here.
+    # Union, plus only what the combined groups unlock through a shared gate: nothing in the
+    # example as shipped. A response action feature group can unlock more; see
+    # test_a_feature_group_and_the_wildcard_role_together_unlock_more_than_either_role.
     assert combined == separate
     assert effective_datasets(pair) == effective_datasets((pair[0],)) | effective_datasets((pair[1],))
     assert effective_datasets(pair) == expected_datasets(pair)
@@ -591,19 +638,115 @@ def test_a_wildcard_dataset_grant_on_a_low_privilege_role_is_caught(role, monkey
         ensure_raw_xql_authorized(_principal(role))
 
 
-@pytest.mark.parametrize("role", [TIER1, TIER2, HUNTER, AUDITOR, AUTOMATION])
-def test_adding_a_role_to_a_gate_group_is_caught(role, monkeypatch):
+@pytest.mark.parametrize("role", [TIER1, HUNTER, AUDITOR, AUTOMATION])
+def test_a_gate_group_alone_grants_nothing_without_the_tool_grant(role, monkeypatch):
+    # Adding a role to a gate group is caught by the pin in
+    # test_example_file_defines_exactly_the_documented_roles; on its own it widens nothing.
     monkeypatch.setattr(get_config(), "script_run_groups", f"{TIER2},{role}")
     monkeypatch.setattr(get_config(), "file_retrieval_groups", f"{TIER2},{role}")
     widened = effective_tools((role,), "incident_response")
-    if role == TIER2:
-        assert widened == expected_tools((role,), "incident_response")
-    elif GATED_TOOLS & GRANTS[role]:
-        assert widened != expected_tools((role,), "incident_response")
-    else:
-        # The gate group alone grants nothing without the tool policy grant.
-        assert widened == expected_tools((role,), "incident_response")
-        assert not widened & GATED_TOOLS
+    assert widened == expected_tools((role,), "incident_response")
+    assert not widened & GATED_TOOLS
+
+
+@pytest.mark.parametrize("role", [TIER1, HUNTER, AUDITOR, AUTOMATION])
+def test_a_gate_group_plus_the_tool_grant_widens_the_role_and_is_caught(role, monkeypatch):
+    monkeypatch.setattr(get_config(), "script_run_groups", f"{TIER2},{role}")
+    monkeypatch.setattr(get_config(), "file_retrieval_groups", f"{TIER2},{role}")
+    policy = {**TOOL_POLICY, role: [*TOOL_POLICY[role], *sorted(GATED_TOOLS)]}
+    monkeypatch.setattr(get_config(), "tool_access_policy", json.dumps(policy))
+    widened = effective_tools((role,), "incident_response")
+    assert widened != expected_tools((role,), "incident_response")
+    assert GATED_TOOLS <= widened
+
+
+# --- Response actions: off in the example, and a "*" grant never reaches them ---
+
+
+@pytest.fixture
+def response_features(monkeypatch):
+    """Every response action feature on with no feature groups, audit fail-closed, and the write key
+    under a group key no principal holds."""
+    config = get_config()
+    profiles = json.loads(EXAMPLE["XSIAM_CREDENTIAL_PROFILES"])
+    profiles[WRITE_PROFILE_GROUP] = {
+        "api_key_env": "XSIAM_KEY_WRITER",
+        "api_key_id_env": "XSIAM_KEY_ID_WRITER",
+        "profile_name": WRITE_PROFILE,
+        "priority": 90,
+    }
+    monkeypatch.setattr(config, "xsiam_credential_profiles", json.dumps(profiles))
+    monkeypatch.setenv("XSIAM_KEY_WRITER", "synthetic-key-writer")
+    monkeypatch.setenv("XSIAM_KEY_ID_WRITER", "synthetic-id-writer")
+    monkeypatch.setattr(config, "response_action_credential_profile", WRITE_PROFILE)
+    monkeypatch.setattr(config, "audit_log_enabled", True)
+    monkeypatch.setattr(config, "audit_log_fail_closed", True)
+    monkeypatch.setattr(config, "audit_log_xsiam_http_collector_enabled", False)
+    for feature in RESPONSE_ACTION_FEATURES:
+        monkeypatch.setattr(config, f"{feature}_enabled", True)
+        monkeypatch.setattr(config, f"{feature}_groups", "")
+
+
+def _unlocked_by(feature: str) -> frozenset[str]:
+    """The response tools a principal reaches when it may use this one feature."""
+    tools = set(RESPONSE_ACTION_FEATURES[feature])
+    if feature in ACTION_STATUS_FEATURES:
+        tools.add(ACTION_STATUS_TOOL)
+    return frozenset(tools)
+
+
+ROLES_AND_PAIRS = [(role,) for role in ROLES] + list(itertools.combinations(ROLES, 2))
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("groups", ROLES_AND_PAIRS, ids="+".join)
+def test_no_role_or_pair_reaches_a_response_action_with_no_feature_group_set(groups, mode, response_features):
+    reached = effective_tools(groups, mode)
+    assert reached == expected_tools(groups, mode)
+    assert not reached & RESPONSE_TOOLS
+    if ADMIN in groups:
+        # The "*" grant matches, and the feature gate refuses it in every mode.
+        principal = _principal(*groups, mode=mode)
+        for tool in sorted(RESPONSE_TOOLS):
+            assert authorize_tool(principal, tool).rule == "group_required", (groups, mode, tool)
+
+
+@pytest.mark.parametrize("feature", sorted(RESPONSE_ACTION_FEATURES))
+def test_naming_the_admin_role_in_a_feature_group_grants_its_tools_only_in_the_action_modes(feature, response_features, monkeypatch):
+    monkeypatch.setattr(get_config(), f"{feature}_groups", ADMIN)
+    for mode in MODES:
+        reached = effective_tools((ADMIN,), mode) & RESPONSE_TOOLS
+        assert reached == (_unlocked_by(feature) if mode in ACTION_MODES else frozenset()), (feature, mode)
+    for role in ROLES:
+        if role != ADMIN:
+            assert not effective_tools((role,), "incident_response") & RESPONSE_TOOLS, (feature, role)
+
+
+@pytest.mark.parametrize("feature", sorted(RESPONSE_ACTION_FEATURES))
+def test_naming_a_role_whose_list_lacks_the_tool_in_a_feature_group_grants_nothing(feature, response_features, monkeypatch):
+    monkeypatch.setattr(get_config(), f"{feature}_groups", TIER1)
+    for mode in MODES:
+        assert effective_tools((TIER1,), mode) == expected_tools((TIER1,), mode), (feature, mode)
+
+
+@pytest.mark.parametrize("feature", sorted(RESPONSE_ACTION_FEATURES))
+def test_a_feature_group_and_the_wildcard_role_together_unlock_more_than_either_role(feature, response_features, monkeypatch):
+    # Pinned and documented: the tool grant and the feature group may come from different groups.
+    # SOC-Tier2 is in the feature group but its list does not name the tool; Platform-Admin's "*"
+    # names it but it is not in the feature group. Either alone is refused; together they pass.
+    monkeypatch.setattr(get_config(), f"{feature}_groups", TIER2)
+    mode = "incident_response"
+    assert not effective_tools((TIER2,), mode) & RESPONSE_TOOLS
+    assert not effective_tools((ADMIN,), mode) & RESPONSE_TOOLS
+    combined = effective_tools((TIER2, ADMIN), mode)
+    assert combined & RESPONSE_TOOLS == _unlocked_by(feature)
+    assert combined > effective_tools((TIER2,), mode) | effective_tools((ADMIN,), mode)
+
+
+def test_the_write_profile_is_never_selected_for_a_role_principal(response_features):
+    # The write key sits under a group key no principal holds, so ordinary reads never use it.
+    for groups in ROLES_AND_PAIRS:
+        assert select_xsiam_credentials(_principal(*groups), {}).profile_name != WRITE_PROFILE, groups
 
 
 # --- Through the FastMCP server: tool listing and the call path ---
@@ -813,6 +956,48 @@ def test_a_role_whose_key_is_not_provisioned_fails_closed(monkeypatch):
     monkeypatch.delenv("XSIAM_KEY_TIER1")
     with pytest.raises(CredentialBrokerError):
         select_xsiam_credentials(_principal(TIER1), {"Authorization": "fallback"})
+
+
+@pytest.mark.asyncio
+async def test_the_call_path_submits_the_key_of_the_selected_role(monkeypatch):
+    # Below the broker: the real get_fetcher and Fetcher, with only the HTTP call replaced.
+    from usecase import fetcher as fetcher_module
+
+    submitted: list[tuple[str, str]] = []
+
+    async def send_request(self, path, method="POST", data=None, headers=None, omit_papi_prefix=False, stream=False):
+        submitted.append((path, self.api_key))
+        return {"reply": [{"Dataset Name": "xdr_data", "Type": "SYSTEM"}]}
+
+    async def ignore(event):
+        return None
+
+    monkeypatch.setattr(fetcher_module.Fetcher, "send_request", send_request)
+    monkeypatch.setattr(audit_middleware, "emit_audit_event", ignore)
+    monkeypatch.setattr(get_config(), "papi_url_env_key", "https://api-unit-test.example.test")
+
+    async def list_datasets(*groups: str):
+        monkeypatch.setattr(get_config(), "log_search_default_groups", ",".join(groups))
+        server = await initialize_mcp_server("test-key", "test-key-id", "https://api.example.test")
+        async with Client(server) as client:
+            return await client.call_tool("list_log_datasets", {}, raise_on_error=False)
+
+    tier1 = await list_datasets(TIER1)
+    assert json.loads(tier1.content[0].text)["source"] == "xsiam_api"
+    assert submitted == [("/xql/get_datasets", "synthetic-key-tier1")]
+
+    both = await list_datasets(TIER1, ADMIN)
+    assert json.loads(both.content[0].text)["source"] == "xsiam_api"
+    assert submitted[1:] == [("/xql/get_datasets", "synthetic-key-admin")]
+
+    # An unknown group is refused before any request; so is a role whose key is not provisioned,
+    # even with its list cached from the first call.
+    unknown = await list_datasets("Contractors")
+    assert "not allowed to invoke" in _error_text(unknown)
+    monkeypatch.delenv("XSIAM_KEY_TIER1")
+    unprovisioned = await list_datasets(TIER1)
+    assert "xdr_data" not in unprovisioned.content[0].text
+    assert len(submitted) == 2
 
 
 # --- The documentation table ---
