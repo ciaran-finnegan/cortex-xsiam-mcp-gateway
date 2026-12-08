@@ -1360,13 +1360,14 @@ role and pair of roles. To enable one:
   principal in both `SOC-Tier2` and `Platform-Admin` can use it although
   neither role can alone. The suite pins this.
 - Put the write-capable key under a group key no principal holds, for example
-  `_response-writer`, and point `RESPONSE_ACTION_CREDENTIAL_PROFILE` at its
-  `profile_name`. Under a real group, the broker would hand that write key to
+  `_response-writer`, mark that entry `"write_capable": true`, and point
+  `RESPONSE_ACTION_CREDENTIAL_PROFILE` at its `profile_name`. Under a real group, the broker would hand that write key to
   every member of the group for ordinary reads, and with broadest-key-first
   priorities to members of other roles too. Do not reuse `admin` or `tier2` as
   the write profile.
-- Response actions also need `AUDIT_LOG_ENABLED=true` and
-  `AUDIT_LOG_FAIL_CLOSED=true`; see [Response actions](#response-actions).
+- Response actions also need `AUDIT_LOG_ENABLED=true`,
+  `AUDIT_LOG_FAIL_CLOSED=true` and the XSIAM HTTP collector export; see
+  [Response actions](#response-actions).
 
 ## Example `.env`
 
