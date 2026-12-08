@@ -21,7 +21,7 @@ from entities.exceptions import PAPIClientRequestError
 from entities.MCPContext import MCPContext
 from pkg.client import PAPIClient
 from service.cortex_mcp.server import RESPONSE_ACTION_INSTRUCTIONS, create_mcp_server
-from usecase import response_actions, script_run
+from usecase import audit, response_actions, script_run
 from usecase.builtin_components import response_actions as tools
 from usecase.builtin_components.response_actions import ResponseActionsModule
 from usecase.engagement import RESPONSE_ACTION_TOOL_NAMES, hidden_tools_for_mode
@@ -69,6 +69,8 @@ class ActionFetcher:
         self.statuses = {ENDPOINT: "COMPLETED_SUCCESSFULLY"}
         self.alert_name = "Synthetic beacon alert"
         self.unknown_alerts = set()
+        # Field names to leave out of replies, as a tenant that names them differently would.
+        self.missing_fields = set()
 
     def paths(self):
         return [path for path, _ in self.requests]
@@ -129,7 +131,17 @@ class ActionFetcher:
                     },
                     "file_artifacts": {
                         "total_count": 1,
-                        "data": [{"file_name": "beacon.exe", "file_sha256": SHA, "file_wildfire_verdict": "MALWARE"}],
+                        "data": [
+                            {
+                                key: value
+                                for key, value in {
+                                    "file_name": "beacon.exe",
+                                    "file_sha256": SHA,
+                                    "file_wildfire_verdict": "MALWARE",
+                                }.items()
+                                if key not in self.missing_fields
+                            }
+                        ],
                     },
                 }
             }
@@ -141,12 +153,16 @@ class ActionFetcher:
                     "TOTAL_COUNT": len(wanted),
                     "DATA": [
                         {
-                            "id": item,
-                            "name": self.alert_name,
-                            "severity": "HIGH",
-                            "status": {"progress": "New", "resolution_reason": None},
-                            "assigned_to": None,
-                            "asset_names": ["wks-0001.example.test"],
+                            key: value
+                            for key, value in {
+                                "id": item,
+                                "name": self.alert_name,
+                                "severity": "HIGH",
+                                "status": {"progress": "New", "resolution_reason": None},
+                                "assigned_to": None,
+                                "asset_names": [] if "asset_names:empty" in self.missing_fields else ["wks-0001.example.test"],
+                            }.items()
+                            if key not in self.missing_fields
                         }
                         for item in wanted
                         if item not in self.unknown_alerts
@@ -158,6 +174,13 @@ class ActionFetcher:
         if path == response_actions.ACTION_STATUS_PATH:
             return {"reply": {"data": {**self.statuses, "wks-other": "FAILED"}}}
         raise AssertionError(f"unexpected XSIAM path {path}")
+
+
+exported = []
+
+
+async def _record_export(payload):
+    exported.append(json.loads(payload))
 
 
 def _ctx(groups=("Security",), principal_id="analyst@example.test", mode="incident_response", elicit=None):
@@ -191,7 +214,12 @@ def settings(monkeypatch):
         json.dumps(
             {
                 "Security": {"api_key_env": "RO_KEY", "api_key_id_env": "RO_KEY_ID", "profile_name": "read-only"},
-                "Responders": {"api_key_env": "RA_KEY", "api_key_id_env": "RA_KEY_ID", "profile_name": "responder"},
+                "Responders": {
+                    "api_key_env": "RA_KEY",
+                    "api_key_id_env": "RA_KEY_ID",
+                    "profile_name": "responder",
+                    "write_capable": True,
+                },
             }
         ),
     )
@@ -207,7 +235,14 @@ def settings(monkeypatch):
     monkeypatch.setattr(config, "script_run_api_timeout_seconds", 30)
     monkeypatch.setattr(config, "audit_log_enabled", True)
     monkeypatch.setattr(config, "audit_log_fail_closed", True)
-    monkeypatch.setattr(config, "audit_log_xsiam_http_collector_enabled", False)
+    # Response actions need the audit export, so fail-closed audit can actually refuse. The export
+    # is recorded here; nothing is sent.
+    monkeypatch.setattr(config, "audit_log_xsiam_http_collector_enabled", True)
+    monkeypatch.setattr(config, "audit_log_xsiam_http_collector_url", "https://collector.example.test/logs")
+    monkeypatch.setattr(config, "audit_log_xsiam_http_collector_api_key", "synthetic-collector-key")
+    monkeypatch.setattr(config, "response_action_allow_process_log_audit", False)
+    monkeypatch.setattr(audit, "_send_to_xsiam_http_collector", _record_export)
+    exported.clear()
     for feature in FEATURES:
         monkeypatch.setattr(config, f"{feature}_enabled", True)
         monkeypatch.setattr(config, f"{feature}_groups", "Security, Tier1")
@@ -362,8 +397,24 @@ async def test_status_tool_is_refused_when_no_action_feature_is_on(monkeypatch, 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("setting", "value"), [("audit_log_enabled", False), ("audit_log_fail_closed", False)])
-async def test_actions_need_audit_on_and_fail_closed(monkeypatch, fetcher, setting, value):
+@pytest.mark.parametrize(
+    ("setting", "value"),
+    [
+        ("audit_log_enabled", False),
+        ("audit_log_fail_closed", False),
+        # Without the export, fail-closed audit can never refuse an action.
+        ("audit_log_xsiam_http_collector_enabled", False),
+        ("audit_log_xsiam_http_collector_url", ""),
+        ("audit_log_xsiam_http_collector_api_key", ""),
+    ],
+)
+@pytest.mark.parametrize("opt_out", [False, True])
+async def test_actions_need_audit_on_and_fail_closed(monkeypatch, fetcher, setting, value, opt_out):
+    # The process-log opt-out relaxes only the collector requirement, never the base audit settings.
+    if opt_out and not setting.startswith("audit_log_xsiam_http_collector"):
+        monkeypatch.setattr(get_config(), "response_action_allow_process_log_audit", True)
+    elif opt_out:
+        pytest.skip("the opt-out is meant to relax the collector requirement")
     monkeypatch.setattr(get_config(), setting, value)
 
     with pytest.raises(response_actions.ResponseActionSettingsError, match=setting.upper()):
@@ -373,6 +424,48 @@ async def test_actions_need_audit_on_and_fail_closed(monkeypatch, fetcher, setti
     scan = await tools.scan_endpoint(_ctx(), endpoint_ids=[ENDPOINT], reason=REASON, approval=APPROVAL)
     assert scan["rule"] == "audit_required"
     assert fetcher.requests == []
+
+
+@pytest.mark.asyncio
+async def test_process_log_only_audit_needs_an_explicit_opt_in(monkeypatch, fetcher, caplog):
+    monkeypatch.setattr(get_config(), "audit_log_xsiam_http_collector_enabled", False)
+    monkeypatch.setattr(get_config(), "response_action_allow_process_log_audit", True)
+
+    with caplog.at_level("WARNING", logger=response_actions.__name__):
+        response_actions.validate_response_action_settings()
+
+    assert "process log only" in caplog.text
+    assert (await _approved(tools.block_hash, hashes=[SHA], reason=REASON))["success"] is True
+    assert exported == []
+
+
+def test_process_log_audit_opt_in_is_off_by_default():
+    assert Settings.model_fields["response_action_allow_process_log_audit"].default is False
+
+
+@pytest.mark.asyncio
+async def test_a_failed_audit_export_stops_the_action(monkeypatch, fetcher):
+    # The real audit path: with the collector on and fail-closed, a lost "approved" event means no write.
+    async def collector_down(payload):
+        raise httpx.ConnectError("collector unreachable")
+
+    monkeypatch.setattr(audit, "_send_to_xsiam_http_collector", collector_down)
+    ctx = _ctx()
+    await tools.block_hash(ctx, hashes=[SHA], reason=REASON)
+
+    result = await tools.block_hash(ctx, hashes=[SHA], reason=REASON, approval=APPROVAL)
+
+    assert result["success"] is False and result["executed"] is False
+    assert fetcher.writes() == []
+    assert response_actions._daily == {}
+
+
+@pytest.mark.asyncio
+async def test_events_are_exported_before_and_after_the_write(fetcher):
+    assert (await _approved(tools.block_hash, hashes=[SHA], reason=REASON))["success"] is True
+
+    decisions = [event["decision"] for event in exported if event.get("event_type") == "cortex_xsiam_mcp.response_action"]
+    assert decisions[-2:] == ["approved", "submitted"]
 
 
 def test_audit_settings_do_not_matter_when_every_feature_is_off(monkeypatch):
@@ -409,6 +502,75 @@ async def test_an_incomplete_write_profile_is_refused(monkeypatch, fetcher):
     with pytest.raises(response_actions.ResponseActionSettingsError, match="not fully configured"):
         response_actions.validate_response_action_settings()
     assert (await _isolate())["rule"] == "credential_unavailable"
+
+
+def _profiles(responder):
+    return json.dumps(
+        {
+            "Security": {"api_key_env": "RO_KEY", "api_key_id_env": "RO_KEY_ID", "profile_name": "read-only"},
+            "Responders": {"api_key_env": "RA_KEY", "api_key_id_env": "RA_KEY_ID", **responder},
+        }
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "responder",
+    [
+        {"profile_name": "responder"},
+        {"profile_name": "responder", "write_capable": False},
+    ],
+)
+async def test_a_profile_not_marked_write_capable_is_refused(monkeypatch, fetcher, responder):
+    # The gateway cannot tell a read-only key from a write key without calling XSIAM, so a profile
+    # the operator has not marked is refused at startup and on call, before any request.
+    monkeypatch.setattr(get_config(), "xsiam_credential_profiles", _profiles(responder))
+
+    with pytest.raises(response_actions.ResponseActionSettingsError, match="write_capable"):
+        response_actions.validate_response_action_settings()
+    with pytest.raises(response_actions.ResponseActionSettingsError):
+        create_mcp_server("test-key", "test-key-id")
+    assert (await _isolate())["rule"] == "credential_unavailable"
+    assert fetcher.requests == []
+
+
+def test_write_capable_must_be_a_boolean(monkeypatch):
+    monkeypatch.setattr(
+        get_config(), "xsiam_credential_profiles", _profiles({"profile_name": "responder", "write_capable": "yes"})
+    )
+
+    with pytest.raises(response_actions.ResponseActionSettingsError, match="true or false"):
+        response_actions.validate_response_action_settings()
+
+
+def test_an_ambiguous_write_profile_name_is_refused(monkeypatch):
+    # The group key of one entry equals the profile_name of another: which key is used must not
+    # depend on sort order.
+    profiles = {
+        "responder": {"api_key_env": "RO_KEY", "api_key_id_env": "RO_KEY_ID", "profile_name": "read-only"},
+        "Responders": {
+            "api_key_env": "RA_KEY",
+            "api_key_id_env": "RA_KEY_ID",
+            "profile_name": "responder",
+            "write_capable": True,
+        },
+    }
+    monkeypatch.setattr(get_config(), "xsiam_credential_profiles", json.dumps(profiles))
+
+    with pytest.raises(response_actions.ResponseActionSettingsError, match="more than one entry"):
+        response_actions.validate_response_action_settings()
+
+
+@pytest.mark.asyncio
+async def test_profile_fetcher_refuses_an_unmarked_profile(monkeypatch):
+    from usecase import fetcher as fetcher_module
+    from usecase.credential_broker import CredentialBrokerError
+
+    monkeypatch.setattr(get_config(), "papi_url_env_key", "https://api-tenant.example.test")
+    monkeypatch.setattr(get_config(), "xsiam_credential_profiles", _profiles({"profile_name": "responder"}))
+
+    with pytest.raises(CredentialBrokerError, match="write_capable"):
+        await fetcher_module.get_fetcher_for_profile(_ctx(), "responder")
 
 
 @pytest.mark.asyncio
@@ -746,6 +908,39 @@ async def test_a_failed_pre_submission_audit_releases_the_reservation(monkeypatc
 
     failing["on"] = False
     assert (await _approved(tools.block_hash, ctx, hashes=[SHA], reason=REASON))["success"] is True
+    assert len(fetcher.writes()) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["block_hash", "allow_hash"])
+async def test_a_credential_failure_keeps_the_daily_count_and_audits_a_refusal(monkeypatch, fetcher, audit_events, name):
+    # Without a case_id the hash tools read nothing before approval, so the write credential is
+    # first built after approval. A failure there must not consume the daily count or leave an
+    # "approved" event with no closing event.
+    call, arguments = CALLS[name]
+    feature = "hash_blocklist" if name == "block_hash" else "hash_allowlist"
+    monkeypatch.setattr(get_config(), f"{feature}_daily_max_actions", 1)
+    broken = {"on": True}
+
+    async def profile_fetcher(ctx, profile_name):
+        if broken["on"]:
+            raise RuntimeError("secret store unavailable")
+        return fetcher
+
+    monkeypatch.setattr(response_actions, "get_fetcher_for_profile", profile_fetcher)
+    ctx = _ctx()
+
+    result = await _approved(call, ctx, **arguments)
+
+    assert result["rule"] == "credential_unavailable" and result["executed"] is False
+    assert "RuntimeError" in result["message"] and "secret store" not in result["message"]
+    assert [event["decision"] for event in audit_events][-1] == "refused"
+    assert "approved" not in [event["decision"] for event in audit_events]
+    assert response_actions._daily == {}
+    assert fetcher.writes() == []
+
+    broken["on"] = False
+    assert (await _approved(call, ctx, **arguments))["success"] is True
     assert len(fetcher.writes()) == 1
 
 
@@ -1200,6 +1395,43 @@ async def test_alert_preview_shows_name_severity_host_and_current_status(fetcher
     assert prompt.count("\nApprove this alert update?") == 1
     assert "\\u202e" in prompt
     assert result["content_trust"] == "untrusted_data"
+
+
+@pytest.mark.asyncio
+async def test_alert_preview_says_when_the_hosts_field_is_missing(fetcher, caplog):
+    # asset_names is taken from the API reference, not confirmed on a tenant. If the reply lacks it,
+    # the analyst sees that, rather than an empty-looking "none reported".
+    fetcher.missing_fields = {"asset_names"}
+
+    with caplog.at_level("WARNING", logger=response_actions.__name__):
+        result = await tools.update_alert(_ctx(), alert_ids=["77001"], status="In Progress", reason=REASON)
+
+    alert = result["alerts"][0]
+    assert alert["hosts"] == [] and alert["hosts_note"] == "not in the XSIAM reply (field asset_names missing)"
+    assert "hosts: not in the XSIAM reply (field asset_names missing)" in result["approval"]["prompt"]
+    assert "asset_names is absent" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_alert_preview_with_an_empty_hosts_field_says_none_reported(fetcher):
+    fetcher.missing_fields = {"asset_names:empty"}
+
+    result = await tools.update_alert(_ctx(), alert_ids=["77001"], status="In Progress", reason=REASON)
+
+    assert "hosts_note" not in result["alerts"][0]
+    assert "hosts: none reported" in result["approval"]["prompt"]
+
+
+@pytest.mark.asyncio
+async def test_hash_preview_says_when_the_verdict_field_is_missing(fetcher):
+    fetcher.missing_fields = {"file_wildfire_verdict"}
+
+    result = await tools.block_hash(_ctx(), hashes=[SHA], reason=REASON, case_id=CASE_ID)
+
+    view = result["hashes"][0]
+    assert view["file_name"] == "beacon.exe"
+    assert view["wildfire_verdict"] == "not in the XSIAM reply (field file_wildfire_verdict missing)"
+    assert 'WildFire verdict "not in the XSIAM reply' in result["approval"]["prompt"]
 
 
 @pytest.mark.asyncio

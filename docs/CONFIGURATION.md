@@ -483,10 +483,12 @@ Rules, in order:
    submission is released without a debit.
 4. A query whose estimate exceeds the approval threshold needs approval. When
    the MCP client supports elicitation, the guard asks the analyst directly with
-   the estimate and alternatives. Otherwise, or when that prompt is cancelled,
-   the tool's `approval` argument must carry the analyst's own words; the
-   gateway stores only its SHA-256 and counts the approved units against a
-   per-principal daily cap. An explicit decline is final for that call.
+   the estimate and alternatives, and only an accepted prompt approves: a
+   cancelled, timed-out or failed prompt is refused (`approval_cancelled`) and
+   never falls back to the `approval` argument. Without elicitation, the tool's
+   `approval` argument must carry the analyst's own words; the gateway stores
+   only its SHA-256 and counts the approved units against a per-principal daily
+   cap. An explicit decline is final for that call.
 
 The approval threshold and reserve come from the current engagement mode's
 policy (`get_mode_policy`, set with `ENGAGEMENT_MODE_POLICY`); the settings
@@ -495,12 +497,12 @@ spend in the engagement session log plus the current query. Only queries that
 reach XSIAM are written to the engagement log: a refusal runs nothing, and a
 cache hit is a repeat of a query already logged under the same mode and case. An `approval` string is an accountability record, not proof
 that a human typed it; the cap bounds what an agent could approve for itself,
-and clients with elicitation never rely on it unless the prompt is cancelled.
+and clients with elicitation never rely on it.
 
 A refusal returns `success: false`, `error: "cost_guard"`, a `message` beginning
 "Query not allowed by the cost guard", the `rule` (`approval_required`,
-`approval_declined`, `approval_cap`, `reserve`, `long_running_slots`, `budget`
-or `budget_unknown`), the
+`approval_declined`, `approval_cancelled`, `approval_cap`, `reserve`,
+`long_running_slots`, `budget` or `budget_unknown`), the
 `estimate`, `remaining_units`, `reserve_units`, `approval_threshold_units`,
 `mode`, and deterministic `alternatives`, each with its own estimate: the last
 7 days and 24 hours of the window, a host filter when the engagement lists
@@ -951,9 +953,20 @@ holding:
 - `AUDIT_LOG_ENABLED=true` and `AUDIT_LOG_FAIL_CLOSED=true`. Every write emits
   an audit event before the XSIAM call and is not made if that event cannot be
   emitted; that guarantee needs fail-closed audit.
+- `AUDIT_LOG_XSIAM_HTTP_COLLECTOR_ENABLED=true` with
+  `AUDIT_LOG_XSIAM_HTTP_COLLECTOR_URL` and `AUDIT_LOG_XSIAM_HTTP_COLLECTOR_API_KEY`.
+  Fail-closed audit can only refuse a call when the export fails; the process
+  log never refuses a write, so without the collector the guarantee is empty.
+  `RESPONSE_ACTION_ALLOW_PROCESS_LOG_AUDIT=true` accepts process-log-only audit
+  instead (startup logs a warning).
 - `XSIAM_CREDENTIAL_BROKER_ENABLED=true` and
   `RESPONSE_ACTION_CREDENTIAL_PROFILE` set to the `profile_name` (or group key)
-  of a complete entry in `XSIAM_CREDENTIAL_PROFILES`. Every response action,
+  of a complete entry in `XSIAM_CREDENTIAL_PROFILES` marked
+  `"write_capable": true`. The gateway cannot tell a read-only key from a
+  write key without calling XSIAM, so it does not probe: an unmarked profile,
+  or a name that matches more than one entry, is refused. The marker is the
+  operator's statement that the key was provisioned with the response-action
+  permissions; a key that lacks them still fails at XSIAM. Every response action,
   including its lookups and status reads, uses that profile's key, whatever the
   caller's groups are; the read-only default key is never used. The key needs
   the response-action, case and issue permissions of the features you turn on,
@@ -961,7 +974,8 @@ holding:
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `RESPONSE_ACTION_CREDENTIAL_PROFILE` | empty | Name of the write-capable credential profile used by every response action. Required when any response feature is on. |
+| `RESPONSE_ACTION_CREDENTIAL_PROFILE` | empty | Name of the credential profile used by every response action; it must be marked `"write_capable": true` and match exactly one entry. Required when any response feature is on. |
+| `RESPONSE_ACTION_ALLOW_PROCESS_LOG_AUDIT` | `false` | Accept response actions audited only to the process log, without the XSIAM HTTP collector. Fail-closed audit cannot then stop an action whose event is lost. |
 | `RESPONSE_ACTION_DENIED_ENDPOINT_NAMES` | `[]` | JSON list of glob patterns matched case-insensitively against the endpoint name XSIAM reports, for example `["dc*", "*-dc-*"]` for domain controllers. A match, or an endpoint with no name while the list is not empty, refuses `isolate_endpoint`, `quarantine_file` and `restore_file`. Release is not blocked, so a denied endpoint can always be brought back. An invalid value refuses those tools and fails startup. |
 
 ### Every call
@@ -992,8 +1006,13 @@ Example for a `Security` group with every feature on:
 TOOL_ACCESS_POLICY='{"Security": ["*"]}'
 AUDIT_LOG_ENABLED=true
 AUDIT_LOG_FAIL_CLOSED=true
+AUDIT_LOG_XSIAM_HTTP_COLLECTOR_ENABLED=true
+AUDIT_LOG_XSIAM_HTTP_COLLECTOR_URL=https://api-tenant.example.com/logs/v1/event
+# AUDIT_LOG_XSIAM_HTTP_COLLECTOR_API_KEY: inject at start.
 XSIAM_CREDENTIAL_BROKER_ENABLED=true
-XSIAM_CREDENTIAL_PROFILES='{"Security": {"api_key_env": "XSIAM_RESPONDER_KEY", "api_key_id_env": "XSIAM_RESPONDER_KEY_ID", "profile_name": "responder"}}'
+# The write key sits under a group key no principal holds, so no member of Security gets it for
+# an ordinary read. Security has its own read-only profile.
+XSIAM_CREDENTIAL_PROFILES='{"Security": {"api_key_env": "XSIAM_READ_KEY", "api_key_id_env": "XSIAM_READ_KEY_ID", "profile_name": "security-read", "priority": 10}, "_response-writer": {"api_key_env": "XSIAM_RESPONDER_KEY", "api_key_id_env": "XSIAM_RESPONDER_KEY_ID", "profile_name": "responder", "write_capable": true, "priority": 90}}'
 RESPONSE_ACTION_CREDENTIAL_PROFILE=responder
 RESPONSE_ACTION_DENIED_ENDPOINT_NAMES='["dc*"]'
 ENDPOINT_ISOLATION_ENABLED=true
@@ -1072,6 +1091,10 @@ WildFire verdict by hash alone, so the tools take an optional `case_id`: the
 approval prompt then shows each file's name and WildFire verdict from that
 case's file artifacts (`incidents/get_incident_extra_data`), and says
 `not found` plainly for a hash the case does not hold or when no case is given.
+The verdict field name (`file_wildfire_verdict`) comes from the API reference
+and has not been confirmed on a tenant. If a file artifact lacks that field the
+preview says `not in the XSIAM reply (field file_wildfire_verdict missing)` and
+the gateway logs a warning, rather than showing an empty verdict.
 
 ### Endpoint scan
 
@@ -1121,6 +1144,15 @@ sets status, resolution reason (`status_resolution_reason`) and comment
 order and stops at the first failure; each alert is reported as `updated`,
 `rejected`, `unknown` or `not_sent`.
 
+The hosts field name (`asset_names`) comes from the API reference and has not
+been confirmed on a tenant. If an alert lacks that field the preview says
+`hosts: not in the XSIAM reply (field asset_names missing)` (and `hosts_note`
+in the returned alert) and the gateway logs a warning; an empty list still
+reads `none reported`. To confirm both names read-only, call `update_alert`
+and `block_hash` (with a `case_id`) and decline the approval prompt (or, for a
+client without elicitation, stop after the first call, which returns the
+preview with `approval_required`): nothing is written.
+
 ## XSIAM Credential Broker
 
 The gateway does not dynamically create per-user XSIAM API keys. Instead, set
@@ -1150,6 +1182,9 @@ line per variable in `.env.op`.
 If the broker is enabled and no profile matches the verified principal, tool
 execution fails closed. When several groups match, the lowest numeric
 `priority` wins; group claim order is not trusted as authorization policy.
+`write_capable` (boolean, default `false`) marks the profile provisioned for
+writes; only a marked profile can be named by
+`RESPONSE_ACTION_CREDENTIAL_PROFILE`.
 
 ## Audit Logging
 
@@ -1332,8 +1367,13 @@ role and pair of roles. To enable one:
   every member of the group for ordinary reads, and with broadest-key-first
   priorities to members of other roles too. Do not reuse `admin` or `tier2` as
   the write profile.
-- Response actions also need `AUDIT_LOG_ENABLED=true` and
-  `AUDIT_LOG_FAIL_CLOSED=true`; see [Response actions](#response-actions).
+- Mark that profile `"write_capable": true`. Startup refuses a response action
+  whose profile is not marked, and the whole gateway then fails to start.
+- Response actions also need `AUDIT_LOG_ENABLED=true`,
+  `AUDIT_LOG_FAIL_CLOSED=true` and the collector export
+  (`AUDIT_LOG_XSIAM_HTTP_COLLECTOR_ENABLED=true` with its URL and key), with
+  `RESPONSE_ACTION_ALLOW_PROCESS_LOG_AUDIT` left `false`; see
+  [Response actions](#response-actions).
 
 ## Example `.env`
 

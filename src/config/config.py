@@ -341,6 +341,12 @@ class Settings(BaseSettings):
     # profile_name of the XSIAM_CREDENTIAL_PROFILES entry every response action uses. Required when any
     # response action feature is on; the read-only default key is never used for these tools.
     response_action_credential_profile: str = Field("", validation_alias="RESPONSE_ACTION_CREDENTIAL_PROFILE")
+    # AUDIT_LOG_FAIL_CLOSED can only fail when events are exported to the XSIAM HTTP collector; the
+    # process log never refuses a write. Response actions therefore need the collector unless the
+    # operator explicitly accepts process-log-only audit here.
+    response_action_allow_process_log_audit: bool = Field(
+        False, validation_alias="RESPONSE_ACTION_ALLOW_PROCESS_LOG_AUDIT"
+    )
     # Endpoint names on this list are refused by isolate_endpoint, quarantine_file and restore_file.
     response_action_denied_endpoint_names: str = Field(
         "[]", validation_alias="RESPONSE_ACTION_DENIED_ENDPOINT_NAMES"

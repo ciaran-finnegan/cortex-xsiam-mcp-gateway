@@ -22,7 +22,7 @@ from config.config import Settings, get_config
 from entities.MCPContext import MCPContext
 from main import initialize_mcp_server
 from service.cortex_mcp import audit_middleware
-from usecase import xql_executor
+from usecase import audit, response_actions, xql_executor
 from usecase.credential_broker import CredentialBrokerError, select_xsiam_credentials
 from usecase.log_policy import (
     DatasetAuthorizationError,
@@ -665,8 +665,9 @@ def test_a_gate_group_plus_the_tool_grant_widens_the_role_and_is_caught(role, mo
 
 @pytest.fixture
 def response_features(monkeypatch):
-    """Every response action feature on with no feature groups, audit fail-closed, and the write key
-    under a group key no principal holds."""
+    """Every response action feature on with no feature groups, audit fail-closed with the collector
+    export on (stubbed, nothing is sent), and the marked write key under a group key no principal
+    holds. This models the recommended deployment, not the process-log opt-out."""
     config = get_config()
     profiles = json.loads(EXAMPLE["XSIAM_CREDENTIAL_PROFILES"])
     profiles[WRITE_PROFILE_GROUP] = {
@@ -674,6 +675,7 @@ def response_features(monkeypatch):
         "api_key_id_env": "XSIAM_KEY_ID_WRITER",
         "profile_name": WRITE_PROFILE,
         "priority": 90,
+        "write_capable": True,
     }
     monkeypatch.setattr(config, "xsiam_credential_profiles", json.dumps(profiles))
     monkeypatch.setenv("XSIAM_KEY_WRITER", "synthetic-key-writer")
@@ -681,10 +683,20 @@ def response_features(monkeypatch):
     monkeypatch.setattr(config, "response_action_credential_profile", WRITE_PROFILE)
     monkeypatch.setattr(config, "audit_log_enabled", True)
     monkeypatch.setattr(config, "audit_log_fail_closed", True)
-    monkeypatch.setattr(config, "audit_log_xsiam_http_collector_enabled", False)
+    monkeypatch.setattr(config, "audit_log_xsiam_http_collector_enabled", True)
+    monkeypatch.setattr(config, "audit_log_xsiam_http_collector_url", "https://collector.example.test/logs")
+    monkeypatch.setattr(config, "audit_log_xsiam_http_collector_api_key", "synthetic-collector-key")
+    monkeypatch.setattr(config, "response_action_allow_process_log_audit", False)
+    monkeypatch.setattr(audit, "_send_to_xsiam_http_collector", _discard_export)
     for feature in RESPONSE_ACTION_FEATURES:
         monkeypatch.setattr(config, f"{feature}_enabled", True)
         monkeypatch.setattr(config, f"{feature}_groups", "")
+    # A future startup requirement must fail here, not only in the server tests that use it.
+    response_actions.validate_response_action_settings()
+
+
+async def _discard_export(payload):
+    return None
 
 
 def _unlocked_by(feature: str) -> frozenset[str]:

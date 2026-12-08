@@ -1213,24 +1213,55 @@ async def test_denied_choice_counts_as_declined():
 
 
 @pytest.mark.asyncio
-async def test_cancelled_elicitation_falls_back_to_an_analyst_approval_argument(audit_events):
+@pytest.mark.parametrize("outcome", ["cancel", "timeout", "error"])
+async def test_cancelled_elicitation_never_falls_back_to_an_approval_argument(audit_events, outcome):
+    # With elicitation available only an accepted prompt approves; a typed argument, which the agent
+    # could have written itself, is never used, as for response actions.
     _observe(50.0)
 
-    async def cancel(message, response_type):
+    async def unanswered(message, response_type):
+        if outcome == "timeout":
+            raise TimeoutError
+        if outcome == "error":
+            raise RuntimeError("client went away")
         return CancelledElicitation()
 
     query = 'dataset = xdr_data | filter action_remote_ip = "192.0.2.10" | limit 5'
-    with pytest.raises(cost_guard.CostGuardRefusal) as refused:
-        await cost_guard.prepare_query(
-            _ctx(elicit=cancel), query, timeframe=_days(1), result_limit=5, timeout_seconds=60
-        )
+    for approval in (None, "analyst ok"):
+        with pytest.raises(cost_guard.CostGuardRefusal) as refused:
+            await cost_guard.prepare_query(
+                _ctx(elicit=unanswered),
+                query,
+                timeframe=_days(1),
+                result_limit=5,
+                timeout_seconds=60,
+                approval=approval,
+            )
+        payload = refused.value.payload
+        assert payload["rule"] == "approval_cancelled"
+        assert "only an accepted prompt" in payload["message"]
+        assert "approval argument is not used" in payload["approval"]["instruction"]
+
+    assert "approved" not in [event["decision"] for event in audit_events]
+    assert cost_guard._approved_units == {}
+
+
+@pytest.mark.asyncio
+async def test_accepted_elicitation_still_approves_after_a_cancelled_one(audit_events):
+    _observe(50.0)
+    answers = [CancelledElicitation(), AcceptedElicitation(data="approve")]
+
+    async def ask(message, response_type):
+        return answers.pop(0)
+
+    query = 'dataset = xdr_data | filter action_remote_ip = "192.0.2.10" | limit 5'
+    with pytest.raises(cost_guard.CostGuardRefusal):
+        await cost_guard.prepare_query(_ctx(elicit=ask), query, timeframe=_days(1), result_limit=5, timeout_seconds=60)
     ticket = await cost_guard.prepare_query(
-        _ctx(elicit=cancel), query, timeframe=_days(1), result_limit=5, timeout_seconds=60, approval="analyst ok"
+        _ctx(elicit=ask), query, timeframe=_days(1), result_limit=5, timeout_seconds=60
     )
 
-    assert refused.value.payload["rule"] == "approval_required"
-    assert "cancelled" in refused.value.payload["message"]
-    assert ticket.approval_method == "approval_argument"
+    assert ticket.approval_method == "elicitation"
 
 
 @pytest.mark.asyncio

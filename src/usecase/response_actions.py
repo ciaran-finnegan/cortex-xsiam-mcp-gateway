@@ -311,6 +311,20 @@ def audit_refusal() -> str | None:
         return "response actions need AUDIT_LOG_ENABLED=true"
     if not config.audit_log_fail_closed:
         return "response actions need AUDIT_LOG_FAIL_CLOSED=true, so an action is never made without its audit event"
+    # Fail-closed export can only fail when events go to the HTTP collector: the process log never
+    # refuses a write, so without the collector the check passes but cannot ever stop an action.
+    if not config.response_action_allow_process_log_audit:
+        if not config.audit_log_xsiam_http_collector_enabled:
+            return (
+                "response actions need AUDIT_LOG_XSIAM_HTTP_COLLECTOR_ENABLED=true, because fail-closed audit can "
+                "only refuse an action when its event cannot be exported (set RESPONSE_ACTION_ALLOW_PROCESS_LOG_AUDIT"
+                "=true to accept process-log-only audit)"
+            )
+        if not config.audit_log_xsiam_http_collector_url.strip() or not config.audit_log_xsiam_http_collector_api_key:
+            return (
+                "response actions need AUDIT_LOG_XSIAM_HTTP_COLLECTOR_URL and AUDIT_LOG_XSIAM_HTTP_COLLECTOR_API_KEY "
+                "for the audit export"
+            )
     return None
 
 
@@ -319,11 +333,11 @@ def credential_refusal() -> str | None:
     name = get_config().response_action_credential_profile.strip()
     if not name:
         return (
-            "response actions need RESPONSE_ACTION_CREDENTIAL_PROFILE, the name of a write-capable profile in "
-            "XSIAM_CREDENTIAL_PROFILES"
+            "response actions need RESPONSE_ACTION_CREDENTIAL_PROFILE, the name of a profile in "
+            'XSIAM_CREDENTIAL_PROFILES marked "write_capable": true'
         )
     try:
-        select_named_profile(name)
+        select_named_profile(name, require_write_capable=True)
     except (CredentialBrokerError, ValueError) as e:
         return f"RESPONSE_ACTION_CREDENTIAL_PROFILE cannot be used: {e}"
     return None
@@ -342,6 +356,11 @@ def validate_response_action_settings() -> None:
         problem = audit_refusal() or credential_refusal()
         if problem is not None:
             raise ResponseActionSettingsError(problem)
+        if config.response_action_allow_process_log_audit and not config.audit_log_xsiam_http_collector_enabled:
+            logger.warning(
+                "Response actions are audited to the process log only (RESPONSE_ACTION_ALLOW_PROCESS_LOG_AUDIT=true): "
+                "AUDIT_LOG_FAIL_CLOSED cannot refuse an action whose audit event is lost."
+            )
     if config.endpoint_isolation_enabled or config.file_quarantine_enabled or config.file_restore_enabled:
         denied_endpoint_patterns()
     if config.file_quarantine_enabled:
@@ -942,8 +961,10 @@ async def _hash_context(attempt: _Attempt, case: str | None, values: list[str]) 
             found[sha.lower()] = {
                 "file_name": script_run._visible(script_run._short_text(row.get("file_name"), 255) or "not reported"),
                 "wildfire_verdict": script_run._visible(
-                    script_run._short_text(row.get("file_wildfire_verdict"), 64) or "not reported"
-                ),
+                    script_run._short_text(row.get(HASH_VERDICT_FIELD), 64) or "not reported"
+                )
+                if HASH_VERDICT_FIELD in row
+                else _field_absent(HASH_VERDICT_FIELD, "case file artifact"),
             }
     return fetcher, found
 
@@ -1284,8 +1305,21 @@ def _nested(item: dict[str, Any], dotted: str) -> Any:
     return value
 
 
+# Preview fields read from XSIAM replies whose names are taken from the API reference but have not
+# been confirmed on a tenant. When the field is absent from the reply the preview says so, rather
+# than "none reported", so a wrong name is visible to the analyst and in the log.
+ALERT_HOSTS_FIELD = "asset_names"
+HASH_VERDICT_FIELD = "file_wildfire_verdict"
+FIELD_ABSENT = "not in the XSIAM reply"
+
+
+def _field_absent(field_name: str, where: str) -> str:
+    logger.warning("Response action preview: field %s is absent from the XSIAM %s reply", field_name, where)
+    return f"{FIELD_ABSENT} (field {field_name} missing)"
+
+
 def _alert_view(item: dict[str, Any]) -> dict[str, Any]:
-    hosts_raw = item.get("asset_names")
+    hosts_raw = item.get(ALERT_HOSTS_FIELD)
     hosts = [
         script_run._visible(text)
         for text in (script_run._short_text(host, 255) for host in (hosts_raw if isinstance(hosts_raw, list) else []))
@@ -1304,11 +1338,12 @@ def _alert_view(item: dict[str, Any]) -> dict[str, Any]:
         "assigned_to": text(item.get("assigned_to_pretty") or item.get("assigned_to"), 254, "unassigned"),
         "hosts": hosts[:MAX_USERS_SHOWN],
         "hosts_omitted": max(len(hosts) - MAX_USERS_SHOWN, 0),
+        **({} if ALERT_HOSTS_FIELD in item else {"hosts_note": _field_absent(ALERT_HOSTS_FIELD, "issue search")}),
     }
 
 
 def _display_alert(alert: dict[str, Any]) -> str:
-    hosts = ", ".join(alert["hosts"]) or "none reported"
+    hosts = ", ".join(alert["hosts"]) or alert.get("hosts_note") or "none reported"
     if alert["hosts_omitted"]:
         hosts += f" and {alert['hosts_omitted']} more"
     return (
@@ -1369,6 +1404,18 @@ async def _execute(
     )
     attempt.details["request_sha256"] = request_sha256
     await _require_approval(attempt, owner, request_sha256, request, approval_text)
+    # The write credential is built before the daily reservation and the pre-call audit event, so
+    # a credential failure neither consumes the daily count nor leaves an "approved" event with no
+    # closing event. Nothing has been sent, so the refusal is audited and the count is untouched.
+    if fetcher is None:
+        try:
+            fetcher = await _fetcher(attempt.ctx)
+        except Exception as e:
+            attempt.details["error_type"] = type(e).__name__
+            await attempt.refuse(
+                "credential_unavailable",
+                f"the response action credential could not be used ({script_run._failure(e)}); nothing was sent",
+            )
     # Check and reserve in one step, with no await in between, so concurrent approved calls from
     # one principal cannot all pass the check before any of them counts.
     day_key = reserved_key(request.feature, owner)
@@ -1382,8 +1429,6 @@ async def _execute(
     except BaseException:
         _release(*day_key)
         raise
-    if fetcher is None:
-        fetcher = await _fetcher(attempt.ctx)
     if per_alert is not None:
         return await _submit_alerts(attempt, request, fetcher, per_alert)
 
