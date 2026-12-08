@@ -56,6 +56,33 @@ def select_xsiam_credentials(context: MCPContext, fallback_headers: dict[str, st
     raise CredentialBrokerError(f"No XSIAM credential profile matches principal {context.principal_id}")
 
 
+def select_named_profile(profile_name: str) -> CredentialSelection:
+    """The credential profile whose profile_name (or group key) is ``profile_name``, regardless of the caller's groups.
+
+    Used for response actions, whose access is decided by their own feature groups, so their
+    writes always use the write-capable key the operator named and never the caller's default.
+    Raises CredentialBrokerError when the broker is off or the profile is missing or incomplete.
+    """
+    config = get_config()
+    if not config.xsiam_credential_broker_enabled:
+        raise CredentialBrokerError("the XSIAM credential broker is disabled (XSIAM_CREDENTIAL_BROKER_ENABLED=false)")
+    profiles = _parse_profiles(config.xsiam_credential_profiles)
+    for group, profile in sorted(profiles.items()):
+        if profile_name in (str(profile.get("profile_name")), group):
+            api_key = os.environ.get(str(profile["api_key_env"]), "")
+            api_key_id = os.environ.get(str(profile["api_key_id_env"]), "")
+            if not api_key or not api_key_id:
+                raise CredentialBrokerError(f"XSIAM credential profile {profile_name} is not fully configured")
+            return _record_selection(
+                CredentialSelection(
+                    {"Authorization": api_key, "X-XDR-AUTH-ID": api_key_id},
+                    str(profile.get("profile_name", group)),
+                    group,
+                )
+            )
+    raise CredentialBrokerError(f"No XSIAM credential profile is named {profile_name}")
+
+
 def get_current_credential_selection() -> CredentialSelection | None:
     return _current_selection.get()
 

@@ -279,3 +279,25 @@ def test_cost_guard_and_script_events_carry_the_batch_id():
 
     assert cost["batch"] == script["batch"] == {"id": "batch-x", "call_index": 3}
     assert "batch" not in outside
+
+
+@pytest.mark.parametrize(
+    "tool",
+    ["isolate_endpoint", "unisolate_endpoint", "block_hash", "allow_hash", "update_case", "update_alert",
+     "quarantine_file", "restore_file", "scan_endpoint", "run_endpoint_script", "retrieve_endpoint_files"],
+)
+def test_approval_gated_write_tools_are_refused_in_a_batch(tool):
+    # A call and its own typed approval in one batch must not be able to approve themselves.
+    text = json.dumps([
+        {"tool": tool, "args": {"reason": "x"}},
+        {"tool": tool, "args": {"reason": "x", "approval": "approved"}},
+    ])
+
+    with pytest.raises(BatchInputError, match="cannot run in a batch"):
+        parse_batch_input(text)
+
+
+def test_action_status_reads_are_allowed_in_a_batch():
+    calls = parse_batch_input(json.dumps([{"tool": "get_endpoint_action_status", "args": {"action_id": 1}}]))
+
+    assert calls[0].tool == "get_endpoint_action_status"

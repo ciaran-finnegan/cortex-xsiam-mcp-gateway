@@ -38,6 +38,7 @@ from usecase.helper_runtime import (
     HelperUpstreamError,
     allowed_dataset_names,
     execute_query,
+    redaction_refusal_response,
     refusal_response,
     run_plan,
     upstream_error_response,
@@ -48,6 +49,11 @@ from usecase.log_policy import (
     DatasetAuthorizationError,
     authorize_dataset,
     ensure_dataset_authorized,
+)
+from usecase.output_redaction import (
+    RedactionRefusal,
+    dataset_redaction,
+    redact_field_catalog,
 )
 from usecase.xql_builder import _validate_identifier
 from usecase.xql_discovery import (
@@ -133,7 +139,10 @@ async def _check_dataset(run: HelperRun, resolved: ResolvedDataset, window_hours
         "description": resolved.entry.description,
         "catalogue_source": resolved.source,
         "fields_observed": len(fields),
-        "fields": [{"name": item["name"], "type": item["type"]} for item in fields[:MAX_HEALTH_FIELDS]],
+        "fields": [
+            {"name": item["name"], "type": item["type"]}
+            for item in redact_field_catalog(fields[:MAX_HEALTH_FIELDS], dataset_redaction(run.principal, dataset))
+        ],
         "fields_truncated": len(fields) > MAX_HEALTH_FIELDS,
     }
     if observed is None:
@@ -189,6 +198,15 @@ async def _check_dataset(run: HelperRun, resolved: ResolvedDataset, window_hours
     return report
 
 
+EXPECTED_SOURCES_HOW_TO = (
+    "An operator sets DATASET_HEALTH_EXPECTED_SOURCES in the gateway's environment: a JSON object from engagement "
+    "mode to a list of dataset names or domain:<catalogue domain> entries, for example "
+    '{"incident_response": ["panw_ngfw_traffic_raw", "domain:authentication_identity"]}. '
+    "No tool can change it. If modes_with_expected_sources names another mode, the list exists there: "
+    "check the engagement mode with get_engagement."
+)
+
+
 class ExpectedSourcesError(ValueError):
     """Raised when DATASET_HEALTH_EXPECTED_SOURCES is not a valid mode-to-sources table."""
 
@@ -227,7 +245,25 @@ async def _expected_source_report(run: HelperRun, window_hours: int) -> dict[str
     whether or not the dataset exists.
     """
     mode = run.principal.mode
-    configured = get_expected_sources().get(mode, [])
+    table = get_expected_sources()
+    configured = table.get(mode, [])
+    if not configured:
+        # An empty report reads as "nothing is wrong". Say that nothing was checked, and why.
+        return {
+            "mode": mode,
+            "status": "not_configured",
+            "configured": 0,
+            "checked_entries": 0,
+            "truncated": False,
+            "summary": {},
+            "sources": [],
+            "detail": (
+                f"No expected log sources are configured for the {mode} engagement mode, so nothing was checked. "
+                "This is not a health result."
+            ),
+            "how_to_configure": EXPECTED_SOURCES_HOW_TO,
+            "modes_with_expected_sources": sorted(name for name, sources in table.items() if sources),
+        }
     entries = configured[:MAX_EXPECTED_SOURCES]
     catalogue = get_catalogue()
     names, listing_source, _warning = await allowed_dataset_names(run.ctx, run.principal)
@@ -285,6 +321,7 @@ async def _expected_source_report(run: HelperRun, window_hours: int) -> dict[str
         counts[row["status"]] = counts.get(row["status"], 0) + 1
     return {
         "mode": mode,
+        "status": "checked",
         "configured": len(configured),
         "checked_entries": len(entries),
         "truncated": len(configured) > len(entries),
@@ -329,15 +366,22 @@ async def dataset_health(
             if dataset or topic:
                 return {"success": False, "error": "check_expected takes no dataset or topic."}
             expected = await _expected_source_report(run, window_timeframe(window_hours).relative_ms // 3_600_000)
+            if expected["status"] == "not_configured":
+                guidance = (
+                    f"{expected['detail']} Do not report the log sources as healthy from this call. "
+                    "Use dataset_health with a dataset or topic to check sources one at a time."
+                )
+            else:
+                guidance = (
+                    "A missing source has no dataset in the tenant; check onboarding before drawing conclusions from "
+                    "what is searchable. Use dataset_health with a dataset for fields and samples."
+                )
             return {
                 "success": True,
                 "window_hours": window_timeframe(window_hours).relative_ms // 3_600_000,
                 "expected_sources": expected,
                 "provenance": run.provenance(),
-                "guidance": (
-                    "A missing source has no dataset in the tenant; check onboarding before drawing conclusions from "
-                    "what is searchable. Use dataset_health with a dataset for fields and samples."
-                ),
+                "guidance": guidance,
             }
         if dataset:
             _validate_identifier(dataset, "dataset")
@@ -373,6 +417,8 @@ async def dataset_health(
         return response
     except CostGuardRefusal as e:
         return refusal_response(e, run)
+    except RedactionRefusal as e:
+        return redaction_refusal_response(e, run)
     except ExpectedSourcesError as e:
         return {"success": False, "error": f"{e}; contact the gateway operator."}
     except HelperUpstreamError as e:

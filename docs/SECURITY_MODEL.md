@@ -83,7 +83,7 @@ sequenceDiagram
 | Tool policy | Decide which tools can be invoked. |
 | Dataset policy | Decide which XSIAM datasets can be queried. |
 | Credential policy | Select a pre-provisioned least-privilege XSIAM API credential. |
-| Output controls | Suppress unrequested fields and enforce row, field, cell, and byte budgets. Field-level role policy is a future layer. |
+| Output controls | Suppress unrequested fields, enforce row, field, cell, and byte budgets, and redact named fields per dataset and group (`OUTPUT_REDACTION_POLICY`). |
 | Audit | Record every tool invocation and policy outcome. |
 
 ## Dataset Policy
@@ -146,8 +146,70 @@ in the audit event. See [Investigation Helpers](INVESTIGATION_HELPERS.md).
 
 Continuation uses an encrypted keyset cursor instead of an offset. The cursor
 contains no plaintext plan, is time-limited, and is bound to principal, tenant,
-auth source, groups, and dataset-policy hash. Dataset authorization is checked
+auth source, groups, and a hash of the dataset policy and any output
+redaction policy. Dataset authorization is checked
 again on every continuation call.
+
+## Output Redaction
+
+`OUTPUT_REDACTION_POLICY` lets an operator name fields, per dataset, whose
+values a group must not see through the gateway. It is off unless configured
+([Configuration](CONFIGURATION.md#output-redaction)).
+
+Blanking a column on the way out is not enough: an agent that cannot see a
+value can still learn it by filtering on it, sorting by it, grouping on it,
+measuring it, or renaming it in raw XQL. So for a principal subject to a rule:
+
+- typed plans may project a redacted field, which comes back as
+  `"[REDACTED]"`, but may not filter, sort, group, measure, bin or seek on it.
+  The value is replaced before the response budget is applied, so its length
+  does not show in the byte count or in which rows fit;
+- raw XQL and the `validate_xql` probe are refused on any dataset with a rule
+  for the caller, and on any query whose datasets cannot all be named;
+- server-built joins (`coverage_gap`) and the case, issue and alert API tools
+  are refused, because their output cannot be traced to one field. That
+  includes the response actions that read a case or alert to preview a change
+  (`update_case`, `update_alert`, and `block_hash` or `allow_hash` with a
+  `case_id`);
+- every tool is classified for redaction, and a tool that is not, such as an
+  operator's custom or remote component tool, is refused for a principal
+  subject to any rule;
+- raw-record fields (`_raw_log` and similar) are redacted on any dataset with a
+  rule for the caller;
+- continuation cursors bind the redaction policy, and a continued plan is
+  checked again.
+
+What it does not protect against:
+
+- exempt groups see everything their dataset policy allows, and a member of an
+  exempt group is exempt from that rule whatever other groups they hold;
+- anyone with XSIAM console access, a direct XSIAM API key, or the gateway's
+  own XSIAM credentials reads the data without passing through the gateway;
+- field names and the number of matching rows remain visible; only values are
+  redacted;
+- a field that is not named in a rule but carries a redacted value in its text
+  (a message, a description, a JSON blob other than the raw-record fields) is
+  not redacted. Name such fields too, or deny the dataset;
+- the gateway knows no XDM or other alias for a field beyond letter case,
+  dotted sub-fields and the string-cast fields, which keep their name. A
+  dataset that exposes the same value under another name needs that name in
+  the rule;
+- values an exempt principal records with `record_fact` stay in that
+  principal's own engagement log, which other principals cannot read;
+- endpoint script output, retrieved files, and the OpenAPI asset and
+  vulnerability tools are not dataset rows and are not covered; control them
+  with `TOOL_ACCESS_POLICY`;
+- the endpoint response actions (`isolate_endpoint`, `unisolate_endpoint`,
+  `quarantine_file`, `restore_file`, `scan_endpoint`) show endpoint names and
+  users from the endpoint API in their previews, as `get_filtered_endpoints`
+  does; control them with `TOOL_ACCESS_POLICY` and each feature's groups;
+- the engagement result cache under the tenant pack stores an exempt caller's
+  unredacted results keyed by case, not by principal. It is not served to
+  agents today; any future use that serves it must key on the caller's
+  applicable rules;
+- the intent pilot keeps literal values of the types its settings list in the
+  query text it sends to the configured model, whatever the redaction policy
+  says.
 
 ## Audit Logging
 
@@ -229,7 +291,7 @@ listing:
 | Endpoint cap | An explicit, de-duplicated list of ids matching a strict pattern, within `SCRIPT_RUN_MAX_ENDPOINTS` (hard ceiling 200). No wildcard, no "all endpoints", and the only filter sent is the id list. |
 | Endpoint resolution | Every id is looked up in XSIAM before approval. An unknown id (`endpoint_unknown`) or a failed lookup (`endpoint_lookup_failed`) refuses the run. |
 | Engagement mode | Only `incident_response` and `threat_hunt`. The lock is fixed in code, so `ENGAGEMENT_MODE_POLICY` cannot expose the tools in `operations` or `unset`; it can still hide them. |
-| Human approval | Every run. Elicitation asks the analyst and shows the script and uid, every endpoint by name, id, and status, every parameter value in full, the timeout, and the reason. Nothing is shortened. Control, direction-override, and other hidden characters are written as visible escapes, so two different values never look the same. A declined prompt is final. Otherwise the analyst's typed `approval` argument is required and stored only as a SHA-256. |
+| Human approval | Every run. Elicitation asks the analyst and shows the script and uid, every endpoint by name, id, and status, every parameter value in full, the timeout, and the reason. Nothing is shortened. Control, direction-override, and other hidden characters are written as visible escapes, so two different values never look the same. A declined, cancelled, timed-out or failed prompt refuses the run; when the client supports elicitation only an accepted prompt approves and the typed argument is ignored. Without elicitation the analyst's typed `approval` argument is required and stored only as a SHA-256. |
 | Approval binding | A typed approval is accepted only for the exact request this process already refused with `approval_required` for the same principal, once, within 15 minutes. The request is the script uid and the `modification_date` XSIAM reported, the endpoint ids, the parameters, the timeout, and the reason; changing any of them needs a new approval. A first call that carries an approval is refused, so the details are always returned before an approval is used. |
 | Check before sending | After the approval and immediately before the send, the script is read again. A changed `modification_date`, a high-risk flag, a pin that no longer matches, or a failed lookup refuses the run; nothing is sent and nothing is counted. |
 | Daily caps | Runs and endpoints per principal per UTC day, counted when a run is submitted, whatever XSIAM then answers. With `SCRIPT_RUN_STATE_DIR` they hold across restarts. |
@@ -297,9 +359,11 @@ follows the endpoint script rules and reuses their code
 
 ### Approval without elicitation
 
-Approval follows the endpoint script design unchanged: elicitation when the
-client supports it, otherwise a typed `approval` argument accepted only on an
-identical second call, for the same principal, once, within 15 minutes.
+Approval follows the endpoint script design: when the client supports
+elicitation only an accepted prompt approves (a cancelled, timed-out or failed
+prompt refuses and never falls back to the typed argument); otherwise a typed
+`approval` argument is accepted only on an identical second call, for the same
+principal, once, within 15 minutes.
 
 Without elicitation the gateway cannot tell an analyst's typed approval from
 text the model wrote. The `approval` argument arrives through the same channel
@@ -335,6 +399,51 @@ Known limits:
 - full requested paths are audited, as the issue asked. They can include user
   names, unlike script runs, which audit parameter names and hashes only.
 
+## Response actions
+
+Off by default. `isolate_endpoint`, `unisolate_endpoint`, `quarantine_file`,
+`restore_file`, `block_hash`, `allow_hash`, `scan_endpoint`, `update_case` and
+`update_alert` change state in the tenant: they can cut a production host off
+the network, move or block files on every endpoint, or close cases. They follow
+the endpoint script and file retrieval design and reuse its approval store,
+elicitation and display code (`src/usecase/response_actions.py`). Settings are
+in [Configuration](CONFIGURATION.md#response-actions).
+
+| Rule | Control |
+| --- | --- |
+| Off by default | Nine features, each with its own `<FEATURE>_ENABLED`. Containment and its undo (isolate and release, quarantine and restore, block and allow) are separate features with separate groups. With a switch off its tools are not registered, not listed and refused on call. |
+| Explicit grant | A group in the feature's `<FEATURE>_GROUPS` as well as the `TOOL_ACCESS_POLICY` grant. `*` is not enough, and there is no wildcard group. Checked by the tool policy middleware and again inside each tool. |
+| Engagement mode | Only `incident_response` and `threat_hunt`, fixed in code like script runs. A mode policy can hide any of them further through `heavy_tools_hidden`; it can never expose them elsewhere. |
+| Credential | Every response action uses the profile named by `RESPONSE_ACTION_CREDENTIAL_PROFILE`, a write-capable key the operator provisions, whatever the caller's groups map to. Startup fails, and each call is refused, when the broker is off or that profile is missing or incomplete; the read-only default key is never used. |
+| Audit before the call | Startup fails, and each call is refused, unless `AUDIT_LOG_ENABLED=true` and `AUDIT_LOG_FAIL_CLOSED=true`. Each write emits an `approved` event immediately before the XSIAM call and is not made if that event cannot be emitted, then a `submitted` event with the outcome. |
+| Per-call caps | Endpoints per call (isolation and release default 1; quarantine and scan default 10), hashes (`HASH_BLOCKLIST_MAX_HASHES`, `HASH_ALLOWLIST_MAX_HASHES`), alerts (`ALERT_UPDATE_MAX_ALERTS`), one case. No tool sends XSIAM's "all endpoints" form: scans name endpoints, and restore always names one endpoint. |
+| Daily caps | `<FEATURE>_DAILY_MAX_ACTIONS` per principal per UTC day, in memory, checked and reserved in one step before the pre-call audit event, so concurrent calls cannot exceed it; released if that event fails. |
+| Validation | Endpoint ids are tokens, hashes must be SHA-256 (MD5 and SHA-1 refused), quarantine paths follow the file retrieval path rules and the endpoint's platform, case and alert ids are whole numbers, assignees are plain email addresses. Case and alert updates accept only allow-listed fields and values; severity, notes, teams and custom fields are never sent. |
+| Deny lists | `RESPONSE_ACTION_DENIED_ENDPOINT_NAMES` refuses isolation, quarantine and restore on matching endpoint names (for example domain controllers) and on nameless endpoints while the list is set; release is never blocked by it. Quarantine also refuses paths on the file retrieval deny list (hives, `ntds.dit`, key stores and the rest), so it cannot be used to break a host's credentials or directory. |
+| Approval preview | Isolation and release show each endpoint's name, platform, last-seen time, users and isolation state, and refuse an endpoint already in the requested state, one with a change pending, and one whose state is not recognised. Quarantine, restore and scan show each endpoint. `update_case` shows the case's current name, status, severity and assignee. `update_alert` reads each alert and shows name, severity, current status and hosts, refusing unknown ids. `block_hash` and `allow_hash` show each file's name and WildFire verdict from an optional case's file artifacts, and say `not found` plainly otherwise: XSIAM has no verdict lookup by hash alone. |
+| Human approval | Every call. When the client supports elicitation only an accepted prompt approves: a declined, cancelled, timed-out or failed prompt refuses and withdraws any pending approval, and the typed argument is ignored. Without elicitation a typed approval is accepted on an identical repeat call within 15 minutes, for the same principal, once. The request hash includes the tool name, the targets, the changes, any case shown and the reason, so an approval for one action can never be used for another. Every value shown is written on one line with hidden characters escaped. The [limits of approval without elicitation](#approval-without-elicitation) apply. |
+| Batch | Response action writes, `run_endpoint_script` and `retrieve_endpoint_files` are refused in `batch` input, so a batch cannot hold a call and its own approval. |
+| Untrusted data | Endpoint names, users, alert names, file names and case names come from the tenant. They are flattened and escaped in the prompt, returned with `content_trust: untrusted_data`, and never logged. A reason or comment containing instructions is sent to XSIAM as text and changes nothing about what the gateway does. |
+| Audit content | `cortex_xsiam_mcp.response_action` events carry ids, hashes, allow-listed values and the stated reason; never approval text, comment text, endpoint or alert names, users, or XSIAM reply bodies. See [Audit Logging](AUDIT_LOGGING.md#response-action-events). |
+| Outcomes | An XSIAM rejection reports nothing changed. A call whose answer is lost is reported as `unknown` and still counts against the daily cap. Hash list changes count as applied only on an explicit `true`. |
+| Status | `get_endpoint_action_status` reports only actions this process started for the same principal, and only for the endpoints of that action. Status values outside XSIAM's documented set are shown as `unknown`. |
+
+Known limits:
+
+- the reason text is audited, unlike script runs and file retrieval, which audit
+  its SHA-256 only. It is the analyst-facing justification and may contain
+  whatever the agent wrote;
+- action records and daily counts are in memory, so a restart clears them and N
+  gateway processes allow up to N times each daily cap;
+- the XSIAM reference does not list `is_isolated` values. The gateway recognises
+  `isolated`, `unisolated` and pending forms (with or without an `AGENT_`
+  prefix) and refuses anything else; check a live `get_endpoint` reply on a
+  new tenant;
+- `update_alert` sends one request per alert. A failure part way leaves earlier
+  alerts changed; the result and audit event say which;
+- `allow_hash` can let malware run everywhere. Enable `HASH_ALLOWLIST` only for
+  groups that would make that change in the console.
+
 ## Credential Policy
 
 The credential broker does not dynamically provision per-user API keys. It
@@ -344,8 +453,8 @@ execution fails closed.
 
 ## Known Gaps
 
-- Field-level role-based redaction is not implemented; output projection and
-  size minimization are implemented.
+- Field-level output redaction covers values returned through the gateway
+  only; see [Output Redaction](#output-redaction) for what it does not cover.
 - Large result streaming is not implemented.
 - Live enterprise validation is still required for each tenant-specific Entra,
   gateway, dataset, tool, credential, and audit-export configuration.

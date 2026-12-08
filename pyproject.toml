@@ -37,6 +37,7 @@ starlette = "^1.10.0"
 authlib = "^1.9.10"
 cryptography = "^50.0.2"
 pydantic-settings = "^2.16.3"
+boto3 = "^1.44.19"
 
 [tool.poetry.group.dev.dependencies]
 ruff = "^0.17.6"
@@ -56,6 +57,10 @@ target-version = ["py312"]
 
 [tool.ruff]
 fix = false
+
+[[tool.mypy.overrides]]
+module = ["boto3", "boto3.*", "botocore", "botocore.*"]
+ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]

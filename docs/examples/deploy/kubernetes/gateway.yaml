@@ -1,0 +1,204 @@
+# UNTESTED EXAMPLE. Adapt it before use; nobody has applied these manifests.
+# Explained in docs/DEPLOYMENT_EXAMPLES.md.
+#
+# Namespace, service account, settings, state volume, Deployment and Service for
+# one gateway pod. Apply networkpolicy.yaml and external-secret.yaml with it.
+#
+# Exactly one replica, and the Recreate strategy. The cost guard, the result
+# cache, approval totals, quota readings, session state and the gateway nonce
+# cache are per process. A rolling update would run two pods at once, and the
+# ReadWriteOnce volume could not follow the second one.
+#
+# No secret value is in this file. The Deployment reads four keys from the
+# Secret `cortex-gateway-secrets`, which external-secret.yaml fills from your
+# secret store.
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: cortex-gateway
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: cortex-gateway
+  namespace: cortex-gateway
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: cortex-gateway-settings
+  namespace: cortex-gateway
+data:
+  # Transport and identity. HTTP refuses to start with identity mode "none".
+  MCP_TRANSPORT: streamable-http
+  MCP_HOST: 0.0.0.0
+  MCP_PORT: "8080"
+  MCP_PATH: /api/v1/stream/mcp
+  MCP_IDENTITY_AUTH_MODE: entra
+  ENTRA_TENANT_ID: 00000000-0000-0000-0000-000000000000
+  ENTRA_AUDIENCE: api://your-mcp-app-registration
+  # LOG_SEARCH_DEFAULT_GROUPS stays unset: default groups are not authorization.
+
+  # XSIAM tenant. The URL names your tenant, so keep the real value out of git.
+  CORTEX_MCP_PAPI_URL: https://api-your-tenant.example.test
+
+  # Policy. The built-in defaults name the groups Admin, Security, SOC, Tier1
+  # and learner. Set LOG_SEARCH_DATASET_POLICY and TOOL_ACCESS_POLICY when your
+  # tokens carry other group or app role values.
+  RAW_XQL_PRIVILEGED_GROUPS: Security,Admin
+
+  # State on the volume. The gateway creates each directory with mode 0700.
+  ENGAGEMENT_STORE_DIR: /var/lib/cortex-mcp/engagements
+  # TENANT_PACK_DIR is unset: learning needs the separate learner process.
+  # SCRIPT_RUN_ENABLED and FILE_RETRIEVAL_ENABLED stay at their default, false.
+
+  # Audit: JSON lines on stderr (collected from the pod log) and the XSIAM collector.
+  LOG_LEVEL: INFO # a level above INFO drops the local audit lines
+  AUDIT_LOG_ENABLED: "true"
+  AUDIT_LOG_XSIAM_HTTP_COLLECTOR_ENABLED: "true"
+  AUDIT_LOG_XSIAM_HTTP_COLLECTOR_URL: https://api-your-tenant.example.test/logs/v1/event
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: cortex-gateway-state
+  namespace: cortex-gateway
+spec:
+  accessModes: ["ReadWriteOnce"]
+  # storageClassName: replace-with-your-class
+  resources:
+    requests:
+      storage: 1Gi # a guess, not a measurement
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cortex-gateway
+  namespace: cortex-gateway
+  labels:
+    app.kubernetes.io/name: cortex-gateway
+spec:
+  replicas: 1 # do not change; see the header
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: cortex-gateway
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: cortex-gateway
+    spec:
+      serviceAccountName: cortex-gateway
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        # The Dockerfile sets `USER mcpuser`, a name, and Kubernetes cannot check a
+        # name against runAsNonRoot. Set the numeric ids of mcpuser in your image:
+        #   docker run --rm --entrypoint id IMAGE -u mcpuser   (and -g)
+        # 999 is a guess for a system user in python:3.13-slim, not verified.
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: gateway
+          # Build it from the Dockerfile and push it to your registry. The project
+          # publishes no image.
+          image: registry.example.test/cortex-xsiam-mcp-gateway:0.2.0a1
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: mcp
+              containerPort: 8080
+          envFrom:
+            - configMapRef:
+                name: cortex-gateway-settings
+          env:
+            - name: CORTEX_MCP_PAPI_AUTH_HEADER
+              valueFrom:
+                secretKeyRef:
+                  name: cortex-gateway-secrets
+                  key: xsiam-api-key
+            - name: CORTEX_MCP_PAPI_AUTH_ID
+              valueFrom:
+                secretKeyRef:
+                  name: cortex-gateway-secrets
+                  key: xsiam-api-key-id
+            - name: DATASET_QUERY_CURSOR_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: cortex-gateway-secrets
+                  key: cursor-secret
+            - name: AUDIT_LOG_XSIAM_HTTP_COLLECTOR_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: cortex-gateway-secrets
+                  key: audit-collector-key
+          # /ping/ needs no identity and returns {"status": "ok"}. It shows that the
+          # process answers HTTP. It does not test XSIAM, the key or the identity setup.
+          startupProbe:
+            httpGet:
+              path: /ping/
+              port: mcp
+            periodSeconds: 5
+            failureThreshold: 12
+          readinessProbe:
+            httpGet:
+              path: /ping/
+              port: mcp
+            periodSeconds: 10
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /ping/
+              port: mcp
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 3
+          resources: # starting points, not measured
+            requests:
+              cpu: 250m
+              memory: 512Mi
+            limits:
+              memory: 1Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true # untested with this image; see the page
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: state
+              mountPath: /var/lib/cortex-mcp
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: state
+          persistentVolumeClaim:
+            claimName: cortex-gateway-state
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 64Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: cortex-gateway
+  namespace: cortex-gateway
+  labels:
+    app.kubernetes.io/name: cortex-gateway
+spec:
+  type: ClusterIP # TLS ends at the ingress or at the AI gateway in front of it
+  selector:
+    app.kubernetes.io/name: cortex-gateway
+  ports:
+    - name: mcp
+      port: 8080
+      targetPort: mcp
