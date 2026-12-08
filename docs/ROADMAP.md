@@ -78,7 +78,8 @@
       process, keyed by tenant, credential profile and key fingerprint
       (`DATASET_LIST_CACHE_TTL_SECONDS`).
 - [ ] Add streaming XQL result retrieval.
-- [ ] Add policy tests for common enterprise roles.
+- [x] Add policy tests for common enterprise roles: an example policy for six
+      roles in `docs/examples/` and a table-driven suite that loads it.
 - [x] Add deployment examples for container platforms: Docker Compose,
       Kubernetes and AWS ECS on Fargate, untested examples to adapt
       ([Deployment Examples](DEPLOYMENT_EXAMPLES.md)).

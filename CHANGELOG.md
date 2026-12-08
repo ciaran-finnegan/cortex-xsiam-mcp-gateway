@@ -4,6 +4,19 @@ This project follows a lightweight changelog format until stable releases begin.
 
 ## Unreleased
 
+- Added an example enterprise role policy, `docs/examples/enterprise-role-policy.env`
+  (Tier 1, Tier 2 responder, hunter, platform admin, auditor and a service
+  principal), a role table in `docs/CONFIGURATION.md`, and
+  `tests/test_enterprise_role_policies.py`. The suite loads the example file and
+  asserts each role's tools, datasets, raw XQL, script and file retrieval gates,
+  engagement-mode narrowing, the no-group and unknown-group cases, the union for
+  principals in two roles, and credential profile selection, so a change that
+  widens a role fails a test. The example leaves script runs, file retrieval
+  and every response action feature off. The suite also builds the server with
+  all response actions on and asserts that no role or pair of roles, including
+  the `*` role, reaches one without a feature group, and pins that a feature
+  group and a `*` grant held through different groups together unlock the tool.
+  No policy code or default changed.
 - `list_log_datasets`, `find_datasets`, `validate_xql` and the investigation
   helpers now share one per-process cache of the tenant dataset list, so
   repeated calls within its lifetime make one `get_datasets` request.
