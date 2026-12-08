@@ -41,6 +41,7 @@ from usecase.log_policy import (
     authorize_dataset,
     ensure_raw_xql_authorized,
 )
+from usecase.output_redaction import RedactionRefusal, ensure_raw_xql_unredacted
 from usecase.xql_builder import (
     SAFE_IDENTIFIER_RE,
     TERMINAL_LIMIT_RE,
@@ -815,6 +816,11 @@ async def _run_probe(
             "reason": "not_authorized",
             "message": "The probe runs raw XQL, so it needs the same privileged group and all-datasets grant as execute_xql_query.",
         }
+    try:
+        # The probe reports whether a row matched, so it is an oracle on any field the query tests.
+        ensure_raw_xql_unredacted(principal, query)
+    except RedactionRefusal as e:
+        return {"ran": False, "reason": "output_redaction", "rule": e.rule, "message": e.message}
     if has_config_timeframe:
         return {
             "ran": False,

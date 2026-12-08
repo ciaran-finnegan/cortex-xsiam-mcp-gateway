@@ -7,14 +7,18 @@
 ## Deploy And Operate
 
 * [Enterprise Deployment](ENTERPRISE_DEPLOYMENT.md)
+* [Reference Architectures](REFERENCE_ARCHITECTURES.md)
+* [Deployment Examples](DEPLOYMENT_EXAMPLES.md)
 * [Configuration](CONFIGURATION.md)
 * [Secrets And API Keys](SECRETS.md)
 * [Audit Logging](AUDIT_LOGGING.md)
 * [Learning](LEARNING.md)
+* [Upgrading](UPGRADING.md)
 
 ## Security
 
 * [Security Model](SECURITY_MODEL.md)
+* [Security Review Checklist](SECURITY_REVIEW_CHECKLIST.md)
 * [RBAC And Dataset Query Review](RBAC_AND_LOG_SEARCH_REVIEW.md)
 * [Security Policy](../SECURITY.md)
 * [Dependency Remediation](DEPENDENCY_REMEDIATION.md)

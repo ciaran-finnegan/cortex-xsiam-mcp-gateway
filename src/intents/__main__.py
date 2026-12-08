@@ -6,6 +6,7 @@ import sys
 
 from config.config import get_config
 from intents.labels import run_label
+from intents.proposals import run_propose
 from intents.review import run_review
 from intents.sessions import run_sessions
 from pkg.setup_logging import setup_logging
@@ -16,7 +17,10 @@ logger = logging.getLogger("cortex_xsiam_mcp.intents")
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m intents",
-        description="Pilot: label what the authors of past XQL queries were trying to achieve. Started by an operator.",
+        description=(
+            "Pilot: label what the authors of past XQL queries were trying to achieve, and propose skill step "
+            "changes scored by offline replay. Started by an operator."
+        ),
     )
     commands = parser.add_subparsers(dest="command", required=True)
     sessions = commands.add_parser("sessions", help="Read the query history into sessions. Calls no model.")
@@ -27,6 +31,13 @@ def main(argv: list[str] | None = None) -> int:
     label.add_argument("--min-steps", type=int, default=2, help="Skip sessions with fewer steps than this (default 2).")
     label.add_argument("--dry-run", action="store_true", help="Write the prompts to intents/dry_run.json and send nothing.")
     commands.add_parser("review", help="Write intents/review.csv and report precision from the verdicts in it.")
+    propose = commands.add_parser(
+        "propose",
+        help="Draft skill step changes with the configured provider, replay them offline and write scored candidates.",
+    )
+    propose.add_argument(
+        "--dry-run", action="store_true", help="Write the prompts to intents/proposals_dry_run.json and send nothing."
+    )
     args = parser.parse_args(argv)
     setup_logging(get_config())
     try:
@@ -34,6 +45,8 @@ def main(argv: list[str] | None = None) -> int:
             report = asyncio.run(run_sessions(args.days, args.max_units))
         elif args.command == "label":
             report = asyncio.run(run_label(args.max_sessions, args.min_steps, dry_run=args.dry_run))
+        elif args.command == "propose":
+            report = asyncio.run(run_propose(dry_run=args.dry_run))
         else:
             report = run_review()
     except Exception as e:

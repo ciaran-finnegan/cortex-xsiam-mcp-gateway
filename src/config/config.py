@@ -46,6 +46,8 @@ class Settings(BaseSettings):
         "Security,Admin",
         validation_alias="RAW_XQL_PRIVILEGED_GROUPS",
     )
+    # JSON list of {"datasets", "fields", "exempt_groups"} rules. Empty means no redaction.
+    output_redaction_policy: str = Field("", validation_alias="OUTPUT_REDACTION_POLICY")
     tool_access_policy: str = Field(
         (
             '{"Admin":["*"],"Security":["*"],'
@@ -212,7 +214,7 @@ class Settings(BaseSettings):
     cost_guard_dataset_tiers: str = Field(
         (
             '{"xdr_data":"heavy","xdr_*":"heavy","*_story":"heavy",'
-            '"amazon_aws_raw":"heavy","msft_azure_raw":"heavy","google_gcp_*":"heavy",'
+            '"auth_logs":"heavy","amazon_aws_raw":"heavy","msft_azure_raw":"heavy","google_gcp_*":"heavy",'
             '"panw_ngfw_traffic_raw":"medium","panw_ngfw_url_raw":"medium","msft_azure_flowlogs_raw":"medium",'
             '"xql_query_center_history":"light"}'
         ),
@@ -333,6 +335,67 @@ class Settings(BaseSettings):
     )
     file_retrieval_denied_paths: str = Field("[]", validation_alias="FILE_RETRIEVAL_DENIED_PATHS")
     file_retrieval_daily_max_actions: int = Field(10, ge=0, validation_alias="FILE_RETRIEVAL_DAILY_MAX_ACTIONS")
+
+    # --- Response Action Settings (usecase.response_actions) ---
+    # Each feature is off by default; when off its tools are not registered, not listed and refused.
+    # profile_name of the XSIAM_CREDENTIAL_PROFILES entry every response action uses. Required when any
+    # response action feature is on; the read-only default key is never used for these tools.
+    response_action_credential_profile: str = Field("", validation_alias="RESPONSE_ACTION_CREDENTIAL_PROFILE")
+    # Endpoint names on this list are refused by isolate_endpoint, quarantine_file and restore_file.
+    response_action_denied_endpoint_names: str = Field(
+        "[]", validation_alias="RESPONSE_ACTION_DENIED_ENDPOINT_NAMES"
+    )
+
+    endpoint_isolation_enabled: bool = Field(False, validation_alias="ENDPOINT_ISOLATION_ENABLED")
+    endpoint_isolation_groups: str = Field("", validation_alias="ENDPOINT_ISOLATION_GROUPS")
+    endpoint_isolation_max_endpoints: int = Field(1, ge=1, le=10, validation_alias="ENDPOINT_ISOLATION_MAX_ENDPOINTS")
+    endpoint_isolation_daily_max_actions: int = Field(
+        5, ge=0, validation_alias="ENDPOINT_ISOLATION_DAILY_MAX_ACTIONS"
+    )
+
+    endpoint_release_enabled: bool = Field(False, validation_alias="ENDPOINT_RELEASE_ENABLED")
+    endpoint_release_groups: str = Field("", validation_alias="ENDPOINT_RELEASE_GROUPS")
+    endpoint_release_max_endpoints: int = Field(1, ge=1, le=10, validation_alias="ENDPOINT_RELEASE_MAX_ENDPOINTS")
+    endpoint_release_daily_max_actions: int = Field(5, ge=0, validation_alias="ENDPOINT_RELEASE_DAILY_MAX_ACTIONS")
+
+    file_quarantine_enabled: bool = Field(False, validation_alias="FILE_QUARANTINE_ENABLED")
+    file_quarantine_groups: str = Field("", validation_alias="FILE_QUARANTINE_GROUPS")
+    file_quarantine_max_endpoints: int = Field(10, ge=1, le=100, validation_alias="FILE_QUARANTINE_MAX_ENDPOINTS")
+    file_quarantine_daily_max_actions: int = Field(10, ge=0, validation_alias="FILE_QUARANTINE_DAILY_MAX_ACTIONS")
+
+    file_restore_enabled: bool = Field(False, validation_alias="FILE_RESTORE_ENABLED")
+    file_restore_groups: str = Field("", validation_alias="FILE_RESTORE_GROUPS")
+    file_restore_daily_max_actions: int = Field(10, ge=0, validation_alias="FILE_RESTORE_DAILY_MAX_ACTIONS")
+
+    hash_blocklist_enabled: bool = Field(False, validation_alias="HASH_BLOCKLIST_ENABLED")
+    hash_blocklist_groups: str = Field("", validation_alias="HASH_BLOCKLIST_GROUPS")
+    hash_blocklist_max_hashes: int = Field(10, ge=1, le=100, validation_alias="HASH_BLOCKLIST_MAX_HASHES")
+    hash_blocklist_daily_max_actions: int = Field(10, ge=0, validation_alias="HASH_BLOCKLIST_DAILY_MAX_ACTIONS")
+
+    hash_allowlist_enabled: bool = Field(False, validation_alias="HASH_ALLOWLIST_ENABLED")
+    hash_allowlist_groups: str = Field("", validation_alias="HASH_ALLOWLIST_GROUPS")
+    hash_allowlist_max_hashes: int = Field(10, ge=1, le=100, validation_alias="HASH_ALLOWLIST_MAX_HASHES")
+    hash_allowlist_daily_max_actions: int = Field(10, ge=0, validation_alias="HASH_ALLOWLIST_DAILY_MAX_ACTIONS")
+
+    endpoint_scan_enabled: bool = Field(False, validation_alias="ENDPOINT_SCAN_ENABLED")
+    endpoint_scan_groups: str = Field("", validation_alias="ENDPOINT_SCAN_GROUPS")
+    endpoint_scan_max_endpoints: int = Field(10, ge=1, le=100, validation_alias="ENDPOINT_SCAN_MAX_ENDPOINTS")
+    endpoint_scan_daily_max_actions: int = Field(10, ge=0, validation_alias="ENDPOINT_SCAN_DAILY_MAX_ACTIONS")
+
+    case_update_enabled: bool = Field(False, validation_alias="CASE_UPDATE_ENABLED")
+    case_update_groups: str = Field("", validation_alias="CASE_UPDATE_GROUPS")
+    case_update_allowed_fields: str = Field("", validation_alias="CASE_UPDATE_ALLOWED_FIELDS")
+    case_update_allowed_statuses: str = Field("", validation_alias="CASE_UPDATE_ALLOWED_STATUSES")
+    case_update_allowed_resolve_reasons: str = Field("", validation_alias="CASE_UPDATE_ALLOWED_RESOLVE_REASONS")
+    case_update_daily_max_actions: int = Field(50, ge=0, validation_alias="CASE_UPDATE_DAILY_MAX_ACTIONS")
+
+    alert_update_enabled: bool = Field(False, validation_alias="ALERT_UPDATE_ENABLED")
+    alert_update_groups: str = Field("", validation_alias="ALERT_UPDATE_GROUPS")
+    alert_update_allowed_fields: str = Field("", validation_alias="ALERT_UPDATE_ALLOWED_FIELDS")
+    alert_update_allowed_statuses: str = Field("", validation_alias="ALERT_UPDATE_ALLOWED_STATUSES")
+    alert_update_allowed_resolve_reasons: str = Field("", validation_alias="ALERT_UPDATE_ALLOWED_RESOLVE_REASONS")
+    alert_update_max_alerts: int = Field(10, ge=1, le=100, validation_alias="ALERT_UPDATE_MAX_ALERTS")
+    alert_update_daily_max_actions: int = Field(50, ge=0, validation_alias="ALERT_UPDATE_DAILY_MAX_ACTIONS")
 
     # --- Tenant Pack and Learning Settings ---
     tenant_pack_dir: str = Field("", validation_alias="TENANT_PACK_DIR")

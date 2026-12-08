@@ -141,7 +141,6 @@ async def initialize_mcp_server(api_key: str, api_key_id: str, papi_url: str) ->
     # Fail closed at startup when an operator-supplied catalogue overlay is unreadable or invalid.
     # Module discovery tolerates per-module errors, so this check must happen here.
     get_catalogue()
-
     # Create MCP server instance with authentication
     mcp = create_mcp_server(api_key, api_key_id)
 

@@ -8,7 +8,7 @@ from config.config import get_config
 from entities.MCPContext import MCPContext
 from pkg.client import PAPIClient
 from pkg.util import get_papi_auth_headers, get_papi_url
-from usecase.credential_broker import select_xsiam_credentials
+from usecase.credential_broker import select_named_profile, select_xsiam_credentials
 from usecase.identity import resolve_mcp_context
 
 logger = logging.getLogger(__name__)
@@ -104,3 +104,20 @@ async def get_fetcher(ctx: Context) -> Fetcher:
     fetcher = Fetcher(url, api_key, xdr_id)
     await ctx.set_state("fetcher", fetcher, serializable=False)
     return fetcher
+
+
+async def get_fetcher_for_profile(ctx: Context, profile_name: str) -> Fetcher:
+    """A Fetcher using the named credential profile only. Never falls back to the default key.
+
+    Raises CredentialBrokerError when the broker is off or the profile is missing or incomplete.
+    """
+    config = get_config()
+    url = get_papi_url(config.papi_url_env_key)
+    selection = select_named_profile(profile_name)
+    logger.info("Creating new fetcher with credential profile %s", selection.profile_name)
+    await ctx.set_state(
+        "xsiam_credential_profile",
+        {"profile_name": selection.profile_name, "matched_group": selection.matched_group},
+        serializable=False,
+    )
+    return Fetcher(url, selection.auth_headers["Authorization"], selection.auth_headers["X-XDR-AUTH-ID"])

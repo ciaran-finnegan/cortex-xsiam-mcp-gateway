@@ -14,6 +14,106 @@ This project follows a lightweight changelog format until stable releases begin.
   filters per principal, and failed or forbidden fetches are not cached.
   `validate_xql` previously kept its own list for an hour keyed by tenant and
   profile; it now uses the shared cache.
+- Field-level output redaction (`OUTPUT_REDACTION_POLICY`), off by default: a
+  JSON list of `{datasets, fields, exempt_groups}` rules, validated at startup.
+  For a principal outside a rule's exempt groups, typed queries and helpers
+  return a redacted field as `"[REDACTED]"` and refuse it in a filter, sort,
+  group-by, metric, metric alias, time bucket or continuation key; raw-record
+  fields are redacted too. Raw XQL and the `validate_xql` probe are refused on
+  affected datasets and on queries whose datasets cannot be named;
+  `coverage_gap` and the case, issue and alert API tools are refused under a
+  matching rule, including the response actions that read a case or alert to
+  preview a change (`update_case`, `update_alert`, and `block_hash` or
+  `allow_hash` with a `case_id`); `get_cases` is refused under a rule on
+  alerts too. Every tool is classified for redaction, and an unclassified
+  tool is refused for a principal subject to any rule. Continuation cursors
+  bind the redaction policy. Audit events carry an
+  `output_redaction` summary of datasets, counts and refusal rules, never values.
+- Cost guard fixes found in a full day of use through several stdio gateways on one case:
+  - Gateway processes that share a case each measure a query's cost from their
+    own last quota reading, so each books the other's spend and the case can
+    record more than the tenant used (22.8 units against about 10). This is
+    now documented as a known limit under "Measured cost" in
+    `docs/CONFIGURATION.md`; it records too much, never too little. An older
+    overlapping reply handled after a newer one is left unmeasured and recorded
+    at its estimate, never at 0.
+  - Raw-record fields are recognised by name on every dataset (`raw_log`,
+    `_raw_log`, `_raw_json` and similar, not only `_raw_log`), and on a medium
+    or heavy dataset the raw-text penalty grows with the window. A 30-day regex
+    on `raw_log` in `cloud_audit_logs` is now heavy (2 to 9 units, approval
+    needed) instead of medium (up to 2.5); it measured 7.1.
+  - `auth_logs` is heavy, like `xdr_data`: pinned in the default
+    `COST_GUARD_DATASET_TIERS` and `very_high` in the catalogue. An
+    operator-set tier map is not changed by the new default.
+  - A `budget` refusal says which ledger the budget is counted on ("recorded
+    on this case across sessions", whenever a case is set and its spend is not
+    below the session's, or "recorded on this session") and gives recorded and
+    in-flight units separately (`recorded_units`, `inflight_units`). Rule
+    values are unchanged.
+  - `dataset_health(check_expected=true)` returns `status: "not_configured"`
+    with how to configure the list when the mode has no expected sources,
+    instead of an empty report.
+- Added documentation only: [Deployment Examples](docs/DEPLOYMENT_EXAMPLES.md)
+  with untested Docker Compose, Kubernetes and AWS ECS on Fargate examples under
+  `docs/examples/deploy/`, an [Upgrading](docs/UPGRADING.md) guide with the
+  behaviour changes since `v0.2.0-alpha.1`,
+  [Reference Architectures](docs/REFERENCE_ARCHITECTURES.md) for direct Entra,
+  an AI gateway and static API keys, and a
+  [Security Review Checklist](docs/SECURITY_REVIEW_CHECKLIST.md). No code or
+  workflow changed.
+- Response action tools, each feature off by default behind its own switch and
+  group list, with containment and undo switched separately:
+  `isolate_endpoint` (`ENDPOINT_ISOLATION_*`), `unisolate_endpoint`
+  (`ENDPOINT_RELEASE_*`), `quarantine_file` (`FILE_QUARANTINE_*`),
+  `restore_file` (`FILE_RESTORE_*`), `block_hash` (`HASH_BLOCKLIST_*`),
+  `allow_hash` (`HASH_ALLOWLIST_*`), `scan_endpoint` (`ENDPOINT_SCAN_*`),
+  `update_case` (`CASE_UPDATE_*`) and `update_alert` (`ALERT_UPDATE_*`), plus
+  `get_endpoint_action_status` to follow actions that return an action id.
+  Every call needs a `*`-proof group grant, `incident_response` or
+  `threat_hunt` mode, a reason and the analyst's approval, within per-call and
+  daily caps. Turning any feature on requires `AUDIT_LOG_FAIL_CLOSED=true` and a
+  write-capable `RESPONSE_ACTION_CREDENTIAL_PROFILE`; startup fails otherwise.
+  Approval previews read endpoints (name, platform, last seen, users, isolation
+  state), cases, alerts (name, severity, status, hosts) and, with a `case_id`,
+  hash file names and WildFire verdicts. `RESPONSE_ACTION_DENIED_ENDPOINT_NAMES`
+  refuses isolation, quarantine and restore on matching endpoints, and
+  quarantine refuses paths on the file retrieval deny list. Each write emits a
+  `cortex_xsiam_mcp.response_action` audit event before and after the XSIAM
+  call. The write tools are refused in `batch` input. The PAPI client now
+  reads a 204 reply as `{}`.
+- Security: when the client supports elicitation, a cancelled, timed-out or
+  failed approval prompt now refuses the request (`approval_cancelled`) for
+  endpoint scripts, file retrieval and response actions, instead of falling
+  back to a typed `approval` argument the model could write. `batch` input now
+  refuses `run_endpoint_script` and `retrieve_endpoint_files`.
+
+- `python -m intents propose`, phase 1 of the AI learner (#99): an operator-run
+  command that reads engagement manifests, mined step pairs, replay scores and the
+  intent pilot's session signals from the tenant pack, asks the configured provider
+  for skill step changes, refuses anything outside a closed schema of allowlisted
+  tool and argument names, replays each candidate with `replay_engagement` (no
+  XSIAM call) and writes scored candidates with evidence, model, prompt hash and
+  expiry to `intents/proposals/<run_id>.json`. Nothing is served or applied, and no
+  MCP tool or resource reads the candidates. A candidate passes only when it is no
+  worse than the recorded sequence on facts, units and cache misses across at least
+  `PROPOSAL_MIN_ENGAGEMENTS` (5) engagements and better by `PROPOSAL_MIN_MARGIN`
+  (0.1) on one of them; a step the cache cannot answer counts against it. Model
+  calls and prompt size are capped (`PROPOSAL_MAX_MODEL_CALLS`, 2;
+  `PROPOSAL_MAX_INPUT_CHARS`, 40000), `--dry-run` writes the prompts and sends
+  nothing, and every run, send, candidate and refusal is audited. It refuses
+  without calling the model when the result cache is off or too few engagements
+  are recorded.
+- The intent pilot can call Anthropic Claude on Amazon Bedrock:
+  `INTENT_PROVIDER_KIND=bedrock` uses the Converse API in `INTENT_BEDROCK_REGION`
+  (default `ap-southeast-2`) with credentials from the default chain, optionally
+  through `INTENT_BEDROCK_ROLE_ARN`, assumed on the first call and refreshed before
+  it expires. No static key is configured. Only Anthropic Claude model and
+  inference profile ids are accepted (for example `au.anthropic.claude-opus-5-5`);
+  `max_tokens` (default 4096) and sampling come from `INTENT_PROVIDER_EXTRA_BODY`.
+  Errors are reported by AWS error code, and audit events carry the Bedrock host,
+  model and prompt hash as before. `chat_completions` stays the default, so
+  existing settings are unchanged. Adds the `boto3` dependency. `docs/LEARNING.md`
+  describes a nightly ECS scheduled task.
 - `query_dataset` aggregates that group by a field which may hold an array
   (`alerts.host_name` and `alerts.user_name`, plus fields discovery recorded as
   arrays), or count, count_distinct, min or max it, now add

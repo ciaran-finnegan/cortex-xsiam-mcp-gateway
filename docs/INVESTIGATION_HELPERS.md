@@ -116,6 +116,15 @@ list for the current engagement mode and reports each source as `receiving`,
 `not_available`. The list is configuration only: no tool can read it in bulk or
 change it, and a malformed value is refused rather than ignored.
 
+The report's `status` is `checked` when the mode has a list. When it has none
+(the default, or a list that exists only for another mode) the status is
+`not_configured`: nothing was queried, `detail` says so, `how_to_configure`
+names the setting, and `modes_with_expected_sources` lists the modes that do
+have one, by name only. The tool's `guidance` then tells the agent not to
+report the log sources as healthy. Before this an unconfigured mode returned
+`configured: 0` with an empty `sources` list and the usual guidance, which read
+as a clean result.
+
 - **Policy.** A source the caller may not read is `not_available`, with the same
   text whether or not the dataset exists, and is never queried. A `domain:`
   entry covers only datasets the caller may read.

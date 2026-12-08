@@ -15,6 +15,18 @@ from typing import Any
 from fastmcp import Client, FastMCP
 
 from usecase.audit import batch_audit_scope
+from usecase.engagement import RESPONSE_ACTION_TOOL_NAMES
+
+# Tools that change tenant or endpoint state behind an analyst's approval. A batch is written in
+# advance and run without a person reading each refusal, so it could hold a call and its own typed
+# approval; these tools are refused in batch input. get_endpoint_action_status only reads.
+BATCH_REFUSED_TOOLS: frozenset[str] = frozenset(
+    {
+        "run_endpoint_script",
+        "retrieve_endpoint_files",
+        *(name for name in RESPONSE_ACTION_TOOL_NAMES if name != "get_endpoint_action_status"),
+    }
+)
 
 MAX_BATCH_CALLS = 100
 MAX_BATCH_INPUT_BYTES = 1_000_000
@@ -58,6 +70,10 @@ def parse_batch_input(text: str) -> list[BatchCall]:
             raise BatchInputError(f"Call {index} needs a tool name")
         if not isinstance(args, dict):
             raise BatchInputError(f"Call {index} args must be an object")
+        if tool.strip() in BATCH_REFUSED_TOOLS:
+            raise BatchInputError(
+                f"Call {index} uses {tool.strip()}, which needs an analyst's approval and cannot run in a batch"
+            )
         calls.append(BatchCall(tool=tool.strip(), args=args))
     return calls
 
