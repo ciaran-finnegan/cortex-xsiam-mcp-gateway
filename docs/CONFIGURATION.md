@@ -50,6 +50,36 @@ export LOG_SEARCH_DEFAULT_GROUPS="Security"
 
 Do not use default groups as a production authorization mechanism.
 
+### Tenant dataset list cache
+
+`list_log_datasets`, `find_datasets`, `validate_xql` and the investigation
+helpers share one per-process cache of the tenant dataset list (the XSIAM
+`get_datasets` reply), so repeated calls within the cache lifetime ask XSIAM
+once. Concurrent first calls may each ask; `get_datasets` spends no quota.
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `DATASET_LIST_CACHE_TTL_SECONDS` | `300` | How long a fetched dataset list is reused, at most `3600`. `0` disables the cache. A dataset created in the tenant can take this long to appear, and a deleted one this long to disappear from listings (dataset policy still applies, and a query on it fails at XSIAM). |
+
+- Entries are keyed by the XSIAM tenant, the credential profile and a one-way
+  fingerprint of the key the request uses, the same fingerprint the cost guard's result
+  cache uses. Principals on different profiles never share a list, and a
+  rotated key misses. The key is never stored, and the fingerprint is never
+  logged or returned.
+- The cache holds the unfiltered tenant list. Dataset policy is applied to it
+  per principal on every call, exactly as to a fresh reply.
+- The credential broker is asked before every lookup, so a principal it now
+  rejects is not served a cached list.
+- A failed, forbidden or malformed `get_datasets` reply is not cached; the
+  tool falls back as before and the next call asks again. A reply whose items
+  all lack a recognisable dataset name counts as a failed listing too, so tools
+  fall back to the policy dataset names instead of reporting no datasets.
+- An empty list is returned as the tenant's list but never cached, so a
+  transient empty reply cannot hide every dataset for the cache lifetime.
+- At most 16 lists are kept per process.
+- Tools still report `source: xsiam_api` for a cached list, since it came from
+  that API.
+
 ## Dataset Catalogue
 
 `find_datasets` searches an authored catalogue that describes what each dataset
@@ -83,6 +113,64 @@ clamps that stage to `DATASET_QUERY_MAX_ROWS` before execution, so a limit
 written inside a comment does not count. Prefer `query_dataset` for routine
 agent workflows because it requires an explicit dataset and compiles only
 allowlisted query operations.
+
+## Output Redaction
+
+`OUTPUT_REDACTION_POLICY` names fields, per dataset, whose values some groups
+must not see. It is a JSON list of rules. Empty or unset (the default) redacts
+nothing and changes no output.
+
+```bash
+export OUTPUT_REDACTION_POLICY='[
+  {"datasets": ["acme_hr_*"], "fields": ["salary", "home_*"], "exempt_groups": ["HR"]},
+  {"datasets": ["acme_hr_payroll"], "fields": ["bank_account"], "exempt_groups": ["Payroll"]}
+]'
+```
+
+| Key | Required | Meaning |
+| --- | --- | --- |
+| `datasets` | yes | Dataset names or `*` / `?` globs. |
+| `fields` | yes | Field names or globs. A name also covers its dotted sub-fields, and a dotted name such as `contact.email` also covers the `contact` column that holds it. A glob may appear only after the last dot (`user.*`, not `*.email`), because the parent part names the column that is redacted whole. |
+| `exempt_groups` | no | Groups that see the fields of this rule. Exact group names, as in dataset policy. |
+
+A field in a matching dataset is redacted for a principal unless one of the
+principal's groups is in that rule's `exempt_groups`. Exemption is per rule: in
+the example a principal in `HR` and `Analyst` sees `salary` but not
+`bank_account`. Dataset and field names match without regard to case. When any
+rule applies to a principal on a dataset, the raw-record fields `_raw_log`,
+`raw_log`, `_raw_json`, `raw_json` and `_raw` are redacted there as well,
+whether or not the rule names them, because they carry every field's value.
+
+The policy is validated at startup. A malformed value stops the server: bad
+JSON, not a list, an unknown key, an empty `datasets` or `fields` list, a
+name with characters other than letters, digits, `_`, `.`, `-`, `*` and `?`, or
+a field pattern with a glob before its last dot. If
+the value becomes unreadable at run time, every call that returns or tests row
+values is refused. No tool reads or changes the policy.
+
+What a principal subject to a rule gets:
+
+| Path | Behaviour |
+| --- | --- |
+| `query_dataset`, `continue_dataset_query`, `search_logs` | A redacted field in a filter, sort, group-by, metric, metric alias or time bucket is refused before the query runs, with error `output_redaction`, the rule (`filter`, `sort`, `group_by`, `metric`, `metric_alias` or `time_bucket`), the dataset and the field. Dry runs are refused the same way. A projected redacted field is returned as `"[REDACTED]"`, nulls included, and the response carries a `redaction` block naming the redacted fields and the number of values. |
+| `discover_log_fields`, `dataset_health` field lists | Field names stay visible. A redacted field is marked `"redacted": true` and its type is reported as `redacted`. |
+| Helpers built on typed plans: `entity_activity`, `dataset_health`, `resolve_entity`, `firewall_traffic`, `firewall_verdict`, `threat_intel_lookup` | The same rules. A helper whose own plan filters, sorts, groups or measures on a redacted field is refused; projected values in samples and summaries are replaced. `provenance.redaction` lists the redacted fields per dataset. |
+| `coverage_gap` | Refused (rule `generated_query`) when any rule applies to the caller on either dataset, because its joined output is derived from host fields. |
+| `execute_xql_query`, `validate_xql` with `probe` | Refused (rule `raw_xql`) when any rule applies to the caller on a dataset the query reads. Refused (rule `raw_xql_unresolved_dataset`) when the caller is subject to any rule and the query's datasets cannot all be named: a top-level pipeline or a subquery (in a `join`, a `union` or an `in (...)` filter) that starts from no dataset clause, so reads the tenant's default query target, even when another part of the query names a dataset; `preset`, `datamodel`, `call`, `cold_dataset`; or a dataset that is not a plain name. `validate_xql` static checks still run; only the probe, which reports whether a row matched, is refused. |
+| `get_cases`, `get_case_details` | Refused (rule `api_records`) when a rule applies to the caller on `cases`, `incidents`, `alerts` or `issues`. These API records cannot be redacted field by field, and case descriptions are generated from alerts and usually name the host and user. |
+| `get_issues`, `get_alert_playbook_run` | Refused (rule `api_records`) when a rule applies to the caller on `alerts` or `issues`. |
+| Response actions `update_case`; `update_alert`; `block_hash` and `allow_hash` with a `case_id` | Refused (rule `api_records`) under the same rules as `get_cases` (for `update_case` and the hash tools with a `case_id`) and `get_issues` (for `update_alert`), before anything is read from XSIAM. Each reads the case or alert it changes and shows it in its first, unapproved call. The feature's own switch and groups are checked first, so a caller who may not use the tool learns nothing about the policy. `block_hash` and `allow_hash` without a `case_id` read no case. |
+| `isolate_endpoint`, `unisolate_endpoint`, `quarantine_file`, `restore_file`, `scan_endpoint` | Not covered: their previews show endpoint names and users from the endpoint API, like `get_filtered_endpoints`. Control them with `TOOL_ACCESS_POLICY` and each feature's groups. |
+| Any tool the gateway has not classified, such as an operator's custom or remote component tool | Refused (rule `unclassified_tool`) for a principal subject to any rule, because nobody has said whether it returns redacted values. Every built-in and bundled OpenAPI tool is classified in `TOOL_REDACTION_CLASSES` in `src/usecase/output_redaction.py`, and a test fails when one is not. |
+
+A continuation cursor is bound to the redaction policy as well as the dataset
+policy, so changing the redaction policy invalidates outstanding cursors, and
+the continued plan is checked again on every call. The audit event of each call
+carries an `output_redaction` object with the datasets redacted, the number of
+fields and values redacted, and the rule and dataset of every refusal. It never
+holds field names or values. See
+[Security Model](SECURITY_MODEL.md#output-redaction) for what redaction does and
+does not protect against.
 
 ## Incoming Identity
 
@@ -1189,6 +1277,96 @@ by setting it to zero.
 | `PROPOSAL_MAX_MODEL_CALLS` | `2` | Model calls per run. 1 to 20. |
 | `PROPOSAL_MAX_INPUT_CHARS` | `40000` | Largest prompt (system and user text) per call. Engagements that do not fit are left out and counted. 4000 to 400000. |
 | `PROPOSAL_EXPIRY_DAYS` | `30` | Days until a stored candidate expires. 1 to 180. |
+
+## Example Role Policies
+
+[`docs/examples/enterprise-role-policy.env`](examples/enterprise-role-policy.env)
+is a copyable policy for six common roles. It sets `TOOL_ACCESS_POLICY`,
+`LOG_SEARCH_DATASET_POLICY`, `RAW_XQL_PRIVILEGED_GROUPS`, `SCRIPT_RUN_GROUPS`,
+`FILE_RETRIEVAL_GROUPS` and `XSIAM_CREDENTIAL_PROFILES`, with synthetic group
+names to replace with your own. It leaves `SCRIPT_RUN_ENABLED` and
+`FILE_RETRIEVAL_ENABLED` off, as they are by default: set them to `true` to give
+`SOC-Tier2` those tools, after the settings in their own sections. It sets no
+response action feature.
+
+- Use it with an identity mode that supplies groups. Leave
+  `LOG_SEARCH_DEFAULT_GROUPS` empty and never set it to one of these roles: with
+  `MCP_IDENTITY_AUTH_MODE=none` every caller would get that role.
+- The policies replace the defaults whole, including the `learner` group's
+  grants. If you run the learner, add its entries as described in
+  [Learner principal and quota](LEARNING.md#learner-principal-and-quota);
+  without them nightly recalibration and the history backfill fail closed.
+- The file uses python-dotenv's multi-line quoted values, which
+  `docker --env-file` does not accept; put each JSON value on one line for it.
+
+| Role (group) | Used for | Tools | Datasets | Raw XQL | Script runs and file retrieval |
+| --- | --- | --- | --- | --- | --- |
+| `SOC-Tier1` | First-line triage with typed queries | Triage set (24) | Short list (5) | No | No |
+| `SOC-Tier2` | Incident response on endpoints | Triage set plus asset reads and endpoint tools (33) | Wider list (10) | No | Yes, once switched on |
+| `SOC-Hunter` | Hypothesis-driven hunting | Triage set plus asset reads and vulnerabilities (29) | Hunting list (14) | No | No |
+| `Platform-Admin` | Gateway and detection engineering | All, except the endpoint tools that need a gate group | All | Yes | No |
+| `GRC-Auditor` | Read-only review of cases and the caller's own engagement log | Case and engagement reads (6) | None | No | No |
+| `svc-soc-automation` | Scheduled log-source health checks | Fixed health and query tools (6) | Ingestion health (2) | No | No |
+
+The counts are the number of tools or datasets the example names for the role.
+The suite in `tests/test_enterprise_role_policies.py` loads the example file and
+checks each cell of this table, along with:
+
+- The exact tools each role can list and call, and the tools it is refused, in
+  every engagement mode. Modes only remove tools; none grants a role anything
+  its groups deny.
+- Datasets: a role may query only the datasets it lists, and `*` is not a
+  dataset it can name. Only `Platform-Admin` holds `*`.
+- Raw XQL (`execute_xql_query`) needs a group in `RAW_XQL_PRIVILEGED_GROUPS`,
+  the tool grant and a `*` dataset grant. Only `Platform-Admin` has all three,
+  and the tool is hidden in `operations` and `unset` mode.
+- `run_endpoint_script`, `get_endpoint_script_run` and `retrieve_endpoint_files`
+  need a group in `SCRIPT_RUN_GROUPS` or `FILE_RETRIEVAL_GROUPS`. `Platform-Admin`
+  holds `*` and is still refused; only `SOC-Tier2` can use them, and only in
+  `incident_response` or `threat_hunt`. The suite switches both features on to
+  test this.
+- A principal with no group, or only groups the policy does not name, gets
+  nothing, including credentials. Group names are case-sensitive.
+- A principal in two roles gets the union of both roles' tools and datasets and
+  nothing more. For credentials the lowest `priority` number wins, so the
+  example gives the broadest key the lowest number.
+- Adding `*` to a low-privilege role changes the tools the role can reach and
+  fails the suite. Adding a role to a gate group is caught by the test that pins
+  the gate groups; a gate group alone grants nothing without the tool grant,
+  and the two together widen the role and fail the suite.
+
+`GRC-Auditor` holds `get_engagement_log`, which returns only the caller's own
+cases (tested in `tests/test_engagement.py`,
+`test_case_store_resumes_scope_in_a_new_session_and_is_principal_scoped`). The
+role has no `set_engagement` or `record_fact`, so its own log stays empty:
+reviewing other people's activity needs the audit log, not this tool. To change
+a role, edit the example file and update the expectations in the test in the
+same pull request.
+
+### Response actions and these roles
+
+The example leaves all nine response action features off (`isolate_endpoint`,
+`unisolate_endpoint`, `quarantine_file`, `restore_file`, `block_hash`,
+`allow_hash`, `scan_endpoint`, `update_case`, `update_alert`, and
+`get_endpoint_action_status` with them). A `*` tool grant never reaches them:
+with every feature on and no `<FEATURE>_GROUPS` set, `Platform-Admin` is refused
+with rule `group_required` in every mode, and the suite asserts that for every
+role and pair of roles. To enable one:
+
+- Name only the responder group in `<FEATURE>_GROUPS`, and add the tool names
+  to that same group's list in `TOOL_ACCESS_POLICY`. The tool grant and the
+  feature group are checked separately and may come from different groups: if
+  `<FEATURE>_GROUPS=SOC-Tier2` and Tier 2's list does not name the tool, a
+  principal in both `SOC-Tier2` and `Platform-Admin` can use it although
+  neither role can alone. The suite pins this.
+- Put the write-capable key under a group key no principal holds, for example
+  `_response-writer`, and point `RESPONSE_ACTION_CREDENTIAL_PROFILE` at its
+  `profile_name`. Under a real group, the broker would hand that write key to
+  every member of the group for ordinary reads, and with broadest-key-first
+  priorities to members of other roles too. Do not reuse `admin` or `tier2` as
+  the write profile.
+- Response actions also need `AUDIT_LOG_ENABLED=true` and
+  `AUDIT_LOG_FAIL_CLOSED=true`; see [Response actions](#response-actions).
 
 ## Example `.env`
 

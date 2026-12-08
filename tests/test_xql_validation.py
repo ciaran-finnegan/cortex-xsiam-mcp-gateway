@@ -6,7 +6,7 @@ import pytest
 
 from config.config import get_config
 from entities.MCPContext import MCPContext
-from usecase import xql_executor, xql_validation
+from usecase import dataset_list_cache, xql_executor, xql_validation
 from usecase.builtin_components import validation
 from usecase.cost_guard import CostGuardRefusal
 from usecase.xql_docs import CORTEX_DOCS_BASE_URL
@@ -32,6 +32,8 @@ class FakeXSIAM:
         self.discovery_response = discovery_response
         self.dataset_requests = 0
         self.queries = []
+        self.api_key = "test-key"
+        self.api_key_id = "1"
 
     async def get_fetcher(self, ctx):
         return self
@@ -288,6 +290,7 @@ async def test_field_discovery_runs_at_most_once_per_dataset_per_hour(xsiam, mon
         "time",
         SimpleNamespace(monotonic=lambda: clock["now"], time=lambda: FROM_MS / 1000),
     )
+    monkeypatch.setattr(dataset_list_cache, "time", SimpleNamespace(monotonic=lambda: clock["now"]))
     query = "dataset = sample_auth_logs | fields user_name | limit 5"
 
     first = await _validate(query)

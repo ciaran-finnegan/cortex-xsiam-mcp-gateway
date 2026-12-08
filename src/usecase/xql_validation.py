@@ -30,8 +30,10 @@ from typing import Any
 from config.config import get_config
 from entities.exceptions import PAPIClientError
 from entities.MCPContext import MCPContext
+from usecase import dataset_list_cache
 from usecase.cost_guard import CostGuardRefusal
 from usecase.credential_broker import CredentialBrokerError, select_xsiam_credentials
+from usecase.dataset_list_cache import DatasetListUnavailable, get_dataset_records
 from usecase.dataset_query import QueryTimeframe
 from usecase.fetcher import get_fetcher
 from usecase.log_policy import (
@@ -39,6 +41,7 @@ from usecase.log_policy import (
     authorize_dataset,
     ensure_raw_xql_authorized,
 )
+from usecase.output_redaction import RedactionRefusal, ensure_raw_xql_unredacted
 from usecase.xql_builder import (
     SAFE_IDENTIFIER_RE,
     TERMINAL_LIMIT_RE,
@@ -48,7 +51,6 @@ from usecase.xql_builder import (
 from usecase.xql_discovery import (
     build_field_discovery_xql,
     extract_xql_rows,
-    normalize_dataset_record,
 )
 from usecase.xql_docs import DOCS_GUIDANCE, problem_docs
 from usecase.xql_errors import XQL_ERROR_CLASSES, xql_error_details
@@ -111,12 +113,11 @@ _TIMEFRAME_KEYS = {
 }
 
 _field_cache: dict[tuple[str, str], tuple[float, frozenset[str], str]] = {}
-_dataset_cache: dict[str, tuple[float, frozenset[str]]] = {}
 
 
 def reset_caches() -> None:
     _field_cache.clear()
-    _dataset_cache.clear()
+    dataset_list_cache.reset()
 
 
 @dataclass(frozen=True)
@@ -221,7 +222,7 @@ async def validate_query(
     field_check = {"status": "skipped", "source": None}
     if allowed_datasets:
         scope = _cache_scope(principal)
-        missing = await _check_dataset_existence(ctx, principal, scope, allowed_datasets, problems)
+        missing = await _check_dataset_existence(ctx, principal, allowed_datasets, problems)
         if source_dataset in allowed_datasets and not missing:
             field_check = await _check_fields(
                 ctx, scope, source_dataset, stages[source_index + 1 :], keywords[source_index + 1 :], problems
@@ -525,12 +526,11 @@ def _check_datasets(
 async def _check_dataset_existence(
     ctx,
     principal: MCPContext,
-    scope: str,
     datasets: list[str],
     problems: list[Problem],
 ) -> bool:
     """Flag allowed datasets the tenant does not have. Returns True when any is missing."""
-    names = await _tenant_dataset_names(ctx, scope)
+    names = await _tenant_dataset_names(ctx, principal)
     if names is None:
         return False
     known = {name.lower() for name in names}
@@ -678,27 +678,14 @@ def _cache_scope(principal: MCPContext) -> str:
     return f"{principal.tenant_id or '-'}|{profile}"
 
 
-async def _tenant_dataset_names(ctx, scope: str) -> frozenset[str] | None:
-    """Dataset names from the get_datasets API, cached per credential scope. get_datasets spends no query quota."""
-    now = time.monotonic()
-    cached = _dataset_cache.get(scope)
-    if cached and now - cached[0] < CACHE_TTL_SECONDS:
-        return cached[1]
+async def _tenant_dataset_names(ctx, principal: MCPContext) -> frozenset[str] | None:
+    """Dataset names from the get_datasets API, through the shared dataset list cache. get_datasets spends no query quota."""
     try:
-        fetcher = await get_fetcher(ctx)
-        response = await fetcher.send_request("/xql/get_datasets", data={"request_data": {}})
-    except (PAPIClientError, CredentialBrokerError):
+        records, _cached = await get_dataset_records(ctx, principal, get_fetcher)
+    except (PAPIClientError, CredentialBrokerError, DatasetListUnavailable):
+        # A broker configuration ValueError is not swallowed: it raises, as it did before the cache.
         return None
-    reply = response.get("reply") if isinstance(response, dict) else None
-    if not isinstance(reply, list):
-        return None
-    names = frozenset(
-        name
-        for item in reply
-        if isinstance(item, dict) and isinstance(name := normalize_dataset_record(item).get("dataset_name"), str) and name
-    )
-    _store(_dataset_cache, scope, (now, names))
-    return names
+    return frozenset(record["dataset_name"] for record in records if isinstance(record["dataset_name"], str))
 
 
 async def _dataset_fields(ctx, scope: str, dataset: str) -> tuple[frozenset[str], str]:
@@ -830,6 +817,11 @@ async def _run_probe(
             "reason": "not_authorized",
             "message": "The probe runs raw XQL, so it needs the same privileged group and all-datasets grant as execute_xql_query.",
         }
+    try:
+        # The probe reports whether a row matched, so it is an oracle on any field the query tests.
+        ensure_raw_xql_unredacted(principal, query)
+    except RedactionRefusal as e:
+        return {"ran": False, "reason": "output_redaction", "rule": e.rule, "message": e.message}
     if has_config_timeframe:
         return {
             "ran": False,
