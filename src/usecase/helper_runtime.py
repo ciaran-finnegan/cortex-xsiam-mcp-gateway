@@ -32,6 +32,7 @@ from usecase.dataset_catalogue import (
     get_catalogue,
     verified_fields,
 )
+from usecase.dataset_list_cache import get_dataset_records
 from usecase.dataset_query import (
     DatasetQueryPlan,
     QueryTimeframe,
@@ -56,7 +57,6 @@ from usecase.xql_builder import SAFE_IDENTIFIER_RE
 from usecase.xql_discovery import (
     build_field_discovery_xql,
     extract_xql_rows,
-    parse_dataset_reply,
 )
 from usecase.xql_errors import UPSTREAM_SERVER_ERROR, xql_error_details
 from usecase.xql_executor import run_xql_query
@@ -202,9 +202,8 @@ async def allowed_dataset_names(ctx: Context, principal: MCPContext) -> tuple[li
     returned for, and helpers never select, a dataset the principal cannot query.
     """
     try:
-        fetcher = await get_fetcher(ctx)
-        response_data = await fetcher.send_request("/xql/get_datasets", data={"request_data": {}})
-        names = [record["dataset_name"] for record in parse_dataset_reply(response_data)]
+        records, _cached = await get_dataset_records(ctx, principal, get_fetcher)
+        names = [record["dataset_name"] for record in records]
         source, warning = "xsiam_api", None
     except (*PAPI_ERRORS, ValueError) as e:
         logger.warning("Could not list XSIAM datasets; using policy names: %s", type(e).__name__)

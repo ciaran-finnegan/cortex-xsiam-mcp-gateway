@@ -81,3 +81,12 @@ def _reset_cost_guard_state(monkeypatch):
     cost_guard.reset_state()
     yield
     cost_guard.reset_state()
+
+
+@pytest.fixture(autouse=True)
+def _reset_dataset_list_cache():
+    from usecase import dataset_list_cache
+
+    dataset_list_cache.reset()
+    yield
+    dataset_list_cache.reset()

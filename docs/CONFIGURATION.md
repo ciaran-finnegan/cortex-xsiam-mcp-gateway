@@ -50,6 +50,36 @@ export LOG_SEARCH_DEFAULT_GROUPS="Security"
 
 Do not use default groups as a production authorization mechanism.
 
+### Tenant dataset list cache
+
+`list_log_datasets`, `find_datasets`, `validate_xql` and the investigation
+helpers share one per-process cache of the tenant dataset list (the XSIAM
+`get_datasets` reply), so repeated calls within the cache lifetime ask XSIAM
+once. Concurrent first calls may each ask; `get_datasets` spends no quota.
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `DATASET_LIST_CACHE_TTL_SECONDS` | `300` | How long a fetched dataset list is reused, at most `3600`. `0` disables the cache. A dataset created in the tenant can take this long to appear, and a deleted one this long to disappear from listings (dataset policy still applies, and a query on it fails at XSIAM). |
+
+- Entries are keyed by the XSIAM tenant, the credential profile and a one-way
+  fingerprint of the key the request uses, the same fingerprint the cost guard's result
+  cache uses. Principals on different profiles never share a list, and a
+  rotated key misses. The key is never stored, and the fingerprint is never
+  logged or returned.
+- The cache holds the unfiltered tenant list. Dataset policy is applied to it
+  per principal on every call, exactly as to a fresh reply.
+- The credential broker is asked before every lookup, so a principal it now
+  rejects is not served a cached list.
+- A failed, forbidden or malformed `get_datasets` reply is not cached; the
+  tool falls back as before and the next call asks again. A reply whose items
+  all lack a recognisable dataset name counts as a failed listing too, so tools
+  fall back to the policy dataset names instead of reporting no datasets.
+- An empty list is returned as the tenant's list but never cached, so a
+  transient empty reply cannot hide every dataset for the cache lifetime.
+- At most 16 lists are kept per process.
+- Tools still report `source: xsiam_api` for a cached list, since it came from
+  that API.
+
 ## Dataset Catalogue
 
 `find_datasets` searches an authored catalogue that describes what each dataset

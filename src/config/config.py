@@ -263,6 +263,7 @@ class Settings(BaseSettings):
     cost_guard_long_slot_limit: int = Field(2, ge=1, validation_alias="COST_GUARD_LONG_SLOT_LIMIT")
     cost_guard_cache_ttl_seconds: int = Field(600, ge=0, validation_alias="COST_GUARD_CACHE_TTL_SECONDS")
     cost_guard_cache_max_entries: int = Field(64, ge=0, validation_alias="COST_GUARD_CACHE_MAX_ENTRIES")
+    dataset_list_cache_ttl_seconds: int = Field(300, ge=0, le=3600, validation_alias="DATASET_LIST_CACHE_TTL_SECONDS")
 
     # --- Engagement Settings ---
     engagement_store_dir: str = Field("", validation_alias="ENGAGEMENT_STORE_DIR")
