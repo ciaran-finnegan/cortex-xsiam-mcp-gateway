@@ -20,6 +20,7 @@ Contents
   - [Option 3: A Secrets Manager CLI](#option-3-a-secrets-manager-cli)
   - [Linux](#linux)
   - [MCP Clients](#mcp-clients)
+  - [Connecting To A Hosted Gateway](#connecting-to-a-hosted-gateway)
 - [Server](#server)
 - [Checklist](#checklist)
 - [Verification](#verification)
@@ -329,6 +330,86 @@ Windows, any client: `"command": "pwsh"`,
 Copilot Studio connects to MCP servers over streamable HTTP through a connector
 and cannot start a local process, so it uses a hosted gateway with
 `MCP_IDENTITY_AUTH_MODE=entra`, see [Server](#server).
+
+### Connecting To A Hosted Gateway
+
+When a team runs the gateway over HTTP with `MCP_IDENTITY_AUTH_MODE=api_key`,
+each analyst holds a personal gateway key, not an XSIAM key. It is a bearer
+credential like the XSIAM key and gets the same care: it waits in the
+operating system's store, never in the client's config file.
+
+Most clients accept a remote server as a `url` with a `headers` block, and
+whatever goes in that block sits in plaintext in the config. Instead, register
+a launcher as a local stdio server. It reads the key from the store and starts
+[`mcp-remote`](https://www.npmjs.com/package/mcp-remote), which bridges stdio
+to the gateway's streamable HTTP endpoint and sends the key as a header. Pin
+the `mcp-remote` version your organisation has approved.
+
+```mermaid
+flowchart LR
+  Client["MCP client<br/>Kiro, Claude, Codex"] -->|starts| Launcher["Launcher"]
+  Launcher -->|reads| Store["Keychain or SecretStore"]
+  Launcher -->|key in environment| Bridge["mcp-remote"]
+  Bridge -->|HTTPS, Authorization header| Gateway["Hosted gateway"]
+```
+
+Windows, with the SecretStore from [Option 2](#option-2-windows-secretstore)
+in the mode for the MCP (`-Authentication None -Interaction None`, because a
+desktop client has no console for the unlock prompt). Store the key once, at a
+hidden prompt:
+
+```powershell
+Set-Secret -Name XsiamGatewayKey -Secret (Read-Host -AsSecureString 'Gateway key')
+```
+
+If the key is issued through a cloud secret manager, pipe it straight in so it
+never reaches the screen, for example
+`Set-Secret -Name XsiamGatewayKey -Secret (aws secretsmanager get-secret-value --secret-id <your-key-secret> --query SecretString --output text)`.
+
+The launcher, `connect-gateway.ps1`:
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$env:XSIAM_GATEWAY_AUTH = 'Bearer ' + (Get-Secret -Name XsiamGatewayKey -AsPlainText)
+& npx -y mcp-remote@<approved-version> https://<gateway-host>/<mcp-path> --header 'Authorization:${XSIAM_GATEWAY_AUTH}'
+```
+
+Keep the header argument in single quotes. `mcp-remote` expands
+`${XSIAM_GATEWAY_AUTH}` from its own environment, so the key appears in no
+config file, command line or process list.
+
+macOS, with the Keychain from [Option 1](#option-1-macos-keychain),
+`connect-gateway.sh`:
+
+```sh
+#!/bin/sh
+set -eu
+key=$(security find-generic-password -a "$USER" -s xsiam-gateway-key -w)
+export XSIAM_GATEWAY_AUTH="Bearer $key"
+exec npx -y mcp-remote@<approved-version> "https://<gateway-host>/<mcp-path>" --header 'Authorization:${XSIAM_GATEWAY_AUTH}'
+```
+
+The client config then names only the launcher. Kiro
+(`~/.kiro/settings/mcp.json`) and Claude Desktop take this JSON; for Claude
+Code and the others, register the script as in [MCP Clients](#mcp-clients):
+
+```json
+{
+  "mcpServers": {
+    "xsiam-gateway": {
+      "command": "pwsh",
+      "args": ["-NoProfile", "-File", "C:\\Users\\<you>\\connect-gateway.ps1"]
+    }
+  }
+}
+```
+
+Check it by running the launcher in a terminal first: it should connect and
+wait. A timeout means the gateway's network is not reachable from where you
+are, a 401 means the stored key is wrong or was not issued. Behind a proxy
+that inspects TLS, Node needs the proxy's root certificate in
+`NODE_EXTRA_CA_CERTS`. Clients that start servers with a short `PATH` need the
+full path to `pwsh`, `npx` or the script.
 
 ## Server
 
