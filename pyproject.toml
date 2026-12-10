@@ -35,7 +35,7 @@ fastmcp = "^3.4.11"
 mcp = "^1.30.0"
 starlette = "^1.10.0"
 authlib = "^1.9.10"
-cryptography = "^50.0.2"
+cryptography = "^51.0.1"
 pydantic-settings = "^2.16.3"
 boto3 = "^1.44.19"
 
