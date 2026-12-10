@@ -795,38 +795,38 @@ standard-no-fastapi-cloud-cli = ["email-validator (>=2.0.0)", "fastapi-cli[stand
 
 [[package]]
 name = "fastmcp"
-version = "3.4.11"
+version = "3.4.13"
 description = "The fast, Pythonic way to build MCP servers and clients."
 optional = false
 python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "fastmcp-3.4.11-py3-none-any.whl", hash = "sha256:f50a7aa4cc2a5954d02fcc9672ff1d69daff73a02387f959c2647523cd6d5606"},
-    {file = "fastmcp-3.4.11.tar.gz", hash = "sha256:36273b04eff98021da4601d4f86c64dfa10e61119e9ddd17ad80650465c65355"},
+    {file = "fastmcp-3.4.13-py3-none-any.whl", hash = "sha256:ea454d4908508bf14c0e8651d8a6e792650aa79d0536daaf3c60984ca1d57525"},
+    {file = "fastmcp-3.4.13.tar.gz", hash = "sha256:19ba33b067147063f95fdf51f8421e6675f8d9ab27676e10d939452af175d8f5"},
 ]
 
 [package.dependencies]
-fastmcp-slim = {version = "3.4.11", extras = ["client", "server"]}
+fastmcp-slim = {version = "3.4.13", extras = ["client", "server"]}
 
 [package.extras]
-anthropic = ["fastmcp-slim[anthropic] (==3.4.11)"]
-apps = ["fastmcp-slim[apps] (==3.4.11)"]
-azure = ["fastmcp-slim[azure] (==3.4.11)"]
-code-mode = ["fastmcp-slim[code-mode] (==3.4.11)"]
-gemini = ["fastmcp-slim[gemini] (==3.4.11)"]
-openai = ["fastmcp-slim[openai] (==3.4.11)"]
-tasks = ["fastmcp-slim[tasks] (==3.4.11)"]
+anthropic = ["fastmcp-slim[anthropic] (==3.4.13)"]
+apps = ["fastmcp-slim[apps] (==3.4.13)"]
+azure = ["fastmcp-slim[azure] (==3.4.13)"]
+code-mode = ["fastmcp-slim[code-mode] (==3.4.13)"]
+gemini = ["fastmcp-slim[gemini] (==3.4.13)"]
+openai = ["fastmcp-slim[openai] (==3.4.13)"]
+tasks = ["fastmcp-slim[tasks] (==3.4.13)"]
 
 [[package]]
 name = "fastmcp-slim"
-version = "3.4.11"
+version = "3.4.13"
 description = "The dependency-slim FastMCP package."
 optional = false
 python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "fastmcp_slim-3.4.11-py3-none-any.whl", hash = "sha256:24535dd843b3dcb3272b86c88fdf6ada5026c39ec5b56e2426557223c4d2c8bf"},
-    {file = "fastmcp_slim-3.4.11.tar.gz", hash = "sha256:50e29b0830fb216aba437f35cfc7dd4bce7451f2f85f8786d6fff3da78d79386"},
+    {file = "fastmcp_slim-3.4.13-py3-none-any.whl", hash = "sha256:954c96355c3e09dc053cfcfc6f26cde5c4ea95e231a5f7d9b1dbc73eb80909c8"},
+    {file = "fastmcp_slim-3.4.13.tar.gz", hash = "sha256:178013318ac1ca536973bff1d9e55643a67a310c94e09ede91a53bcaa987bea8"},
 ]
 
 [package.dependencies]
@@ -3038,4 +3038,4 @@ files = [
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.12,<3.14"
-content-hash = "8f3083ca4f8dcfc937cde8445fd06304cd842d097660cfd41bccac71f94ad377"
+content-hash = "43d88943c6b02adbbe8b8f1f5c5df2484b5c86512b1a5b1bc64be96de58e0a5c"
