@@ -27,7 +27,7 @@ packages = [
 
 [tool.poetry.dependencies]
 python = ">=3.12,<3.14"
-fastapi = "^0.165.0"
+fastapi = "^0.165.2"
 uvicorn = {version = "^0.55.0", extras = ["standard"]}
 types-requests = "^2.33.0.20261030"
 requests = "^2.34.2"
@@ -36,12 +36,12 @@ mcp = "^1.30.0"
 starlette = "^1.10.0"
 authlib = "^1.9.10"
 cryptography = "^50.0.2"
-pydantic-settings = "^2.16.3"
+pydantic-settings = "^2.16.4"
 boto3 = "^1.44.19"
 
 [tool.poetry.group.dev.dependencies]
 ruff = "^0.17.6"
-black = "^26.10.1"
+black = "^26.12.0"
 mypy = "^2.4.1"
 pytest = "^9.2.0"
 pre-commit = "^4.7.0"
