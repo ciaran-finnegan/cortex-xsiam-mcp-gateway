@@ -23,7 +23,7 @@ These are the defaults the gateway ships with. Almost every one is an operator s
 
 | Limit | Default | Unit | Setting |
 |---|---|---|---|
-| Queries running at once | 4 | queries | `XQL_MAX_CONCURRENT_QUERIES` |
+| Queries running at once (the setting can only lower it) | 4 | queries | `XQL_MAX_CONCURRENT_QUERIES` |
 | Default query timeout | 60 | seconds | fixed |
 | Timeout ceiling | 120 | seconds | `XQL_TIMEOUT_CEILING_SECONDS` |
 | Timeout ceiling with approval | 300 | seconds | `XQL_TIMEOUT_APPROVED_CEILING_SECONDS` |
@@ -40,19 +40,19 @@ These are the defaults the gateway ships with. Almost every one is an operator s
 
 ## Engagement modes
 
-`unset` uses the `operations` row. Units are XSIAM compute units.
+`unset` uses the `operations` row. Units are XSIAM compute units. The suggested starting window is never applied: the query tools need a `timeframe`, and the helpers use `window_hours`. It is advice only: `get_dataset_query_guidance` and `mode_policy` report it, and `validate_xql` warns when a timeframe is longer.
 
 | Limit | Default | Unit | Setting |
 |---|---|---|---|
-| `incident_response` default window | 24 | hours | `ENGAGEMENT_MODE_POLICY` |
+| `incident_response` suggested starting window (not applied) | 24 | hours | `ENGAGEMENT_MODE_POLICY` |
 | `incident_response` approval threshold | 5 | units | `ENGAGEMENT_MODE_POLICY` |
 | `incident_response` session budget | 25 | units | `ENGAGEMENT_MODE_POLICY` |
 | `incident_response` reserve | 10 | units | `ENGAGEMENT_MODE_POLICY` |
-| `threat_hunt` default window | 168 | hours | `ENGAGEMENT_MODE_POLICY` |
+| `threat_hunt` suggested starting window (not applied) | 168 | hours | `ENGAGEMENT_MODE_POLICY` |
 | `threat_hunt` approval threshold | 3 | units | `ENGAGEMENT_MODE_POLICY` |
 | `threat_hunt` session budget | 15 | units | `ENGAGEMENT_MODE_POLICY` |
 | `threat_hunt` reserve | 15 | units | `ENGAGEMENT_MODE_POLICY` |
-| `operations` default window | 1 | hours | `ENGAGEMENT_MODE_POLICY` |
+| `operations` suggested starting window (not applied) | 1 | hours | `ENGAGEMENT_MODE_POLICY` |
 | `operations` approval threshold | 1 | units | `ENGAGEMENT_MODE_POLICY` |
 | `operations` session budget | 5 | units | `ENGAGEMENT_MODE_POLICY` |
 | `operations` reserve | 20 | units | `ENGAGEMENT_MODE_POLICY` |
@@ -69,6 +69,7 @@ These are the defaults the gateway ships with. Almost every one is an operator s
 | Largest field discovery sample | 100 | rows | fixed |
 | Fields discovery returns | 75 | fields | fixed |
 | Most fields discovery returns | 200 | fields | fixed |
+| Default helper `window_hours` | 24 | hours | fixed |
 | XQL queries per helper call | 30 | queries | fixed |
 | Datasets `entity_activity` checks | 6 | datasets | fixed |
 | Most datasets `entity_activity` checks | 8 | datasets | fixed |

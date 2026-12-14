@@ -119,6 +119,11 @@ PLACEHOLDER_WORDS = frozenset(
 
 RULE_EXTENSION = "generic rule: blocked file type"
 RULE_HOST = "generic rule: real-looking XSIAM API host"
+RULE_TOO_LARGE = "generic rule: zip member too large to scan"
+
+#: The largest zip member ``--paths`` reads. A bigger one (or one that inflates past this) is a
+#: hit rather than read whole, so a hostile archive cannot exhaust memory.
+MAX_ZIP_MEMBER_BYTES = 64 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -357,7 +362,15 @@ def _zip_hits(path: Path, label: str, patterns: list[Pattern]) -> list[Hit]:
                     continue
                 member = f"{label}!{path_label(info.filename, patterns)}"
                 hits += check_path(info.filename, patterns, member)
-                hits += scan_blob(archive.read(info), member, patterns)
+                if info.file_size > MAX_ZIP_MEMBER_BYTES:
+                    hits.append(Hit(f"{member} (file)", RULE_TOO_LARGE))
+                    continue
+                with archive.open(info) as stream:
+                    data = stream.read(MAX_ZIP_MEMBER_BYTES + 1)
+                if len(data) > MAX_ZIP_MEMBER_BYTES:
+                    hits.append(Hit(f"{member} (file)", RULE_TOO_LARGE))
+                    continue
+                hits += scan_blob(data, member, patterns)
     except (zipfile.BadZipFile, OSError, RuntimeError, ValueError):
         hits.append(Hit(f"{label} (file)", RULE_EXTENSION))
     return hits
@@ -368,7 +381,8 @@ def check_paths(paths: list[str], patterns: list[Pattern]) -> list[Hit]:
 
     Folders are walked recursively without following symbolic links to folders. A ``.zip`` is
     opened and checked member by member, so a build's own archive can be scanned rather than
-    refused for its type; its members still meet the blocked file type rule.
+    refused for its type; its members still meet the blocked file type rule, and a member larger
+    than :data:`MAX_ZIP_MEMBER_BYTES` is a hit rather than read whole. Nothing is extracted.
     """
     hits: list[Hit] = []
     for raw in paths:

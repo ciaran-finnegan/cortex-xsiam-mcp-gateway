@@ -43,9 +43,9 @@ There are two ways the gateway gets the analyst's approval. Which one applies de
 
 **Otherwise (a typed approval).**
 
-1. The first call is refused with `rule` `approval_required`. The reply holds what the analyst must see (for example each endpoint's name, platform, last-seen time, users and isolation state, or the case's current values next to the requested change) and `approval.prompt`.
-2. Show the analyst `approval.prompt` in full, and the reason.
-3. Only if the analyst types an approval, call the same tool again with exactly the same arguments and `approval` set to the analyst's own words.
+1. The first call is refused with `rule` `approval_required`. The reply holds what the analyst must see (for example each endpoint's name, platform, last-seen time, users and isolation state, or the case's current values next to the requested change).
+2. Show it to the analyst in full, never shortened or summarised. Response actions return the text to show as `approval.prompt`. `run_endpoint_script` and `retrieve_endpoint_files` return no prompt: their `approval.instruction` names what to show (the script and its `script_uid`, each endpoint's `display` line, every parameter line and the reason; or the endpoint's `display` line, every path and the reason).
+3. Only if the analyst then types an approval, call the same tool again with exactly the same arguments and `approval` set to the analyst's own words. The yes you asked for in chat before the first call is not that approval.
 
 The gateway accepts a typed approval only for a request that it refused and showed in the last few minutes (`approval.expires_in_seconds`), with every argument and the reason unchanged. An approval sent with a first call is not used. The gateway cannot tell who typed an approval argument, which is why you must never write one yourself, paraphrase one, or reuse one from earlier in the conversation.
 

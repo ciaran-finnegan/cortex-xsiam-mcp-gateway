@@ -575,6 +575,41 @@ def test_paths_treats_an_unreadable_zip_as_a_blocked_file(tmp_path: Path, denyli
     assert "blocked file type" in result.stderr
 
 
+def test_paths_reports_an_oversized_zip_member_without_reading_it_whole(tmp_path: Path, denylist: Path, monkeypatch) -> None:
+    import importlib.util
+    import zipfile
+
+    spec = importlib.util.spec_from_file_location("check_client_data_under_test", SCRIPT)
+    assert spec and spec.loader
+    ccd = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, ccd)  # dataclasses look their module up while loading
+    spec.loader.exec_module(ccd)
+    monkeypatch.setattr(ccd, "MAX_ZIP_MEMBER_BYTES", 16)
+    archive_path = tmp_path / "big.zip"
+    with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("skill/big.md", "x" * 1000)
+        archive.writestr("skill/small.md", "ok\n")
+    hits = ccd.check_paths([str(archive_path)], [])
+    assert [hit.rule for hit in hits] == [ccd.RULE_TOO_LARGE]
+    assert hits[0].location.endswith("big.zip!skill/big.md (file)")
+
+
+def test_paths_does_not_follow_a_folder_link_out_of_the_tree(tmp_path: Path, denylist: Path) -> None:
+    """Folders are walked without following links to folders, so a link out of the tree is not scanned."""
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "notes.md").write_text("mentions ExampleCorp here\n")
+    build = tmp_path / "build"
+    build.mkdir()
+    (build / "SKILL.md").write_text("nothing to see\n")
+    (build / "linked").symlink_to(outside, target_is_directory=True)
+    result = check(tmp_path, denylist, "--paths", str(build))
+    assert result.returncode == 0, result.stderr
+    assert "notes.md" not in result.stderr
+    # The same folder given directly is scanned.
+    assert check(tmp_path, denylist, "--paths", str(outside)).returncode == 1
+
+
 def test_paths_fails_on_a_missing_path(tmp_path: Path, denylist: Path) -> None:
     result = check(tmp_path, denylist, "--paths", str(tmp_path / "absent"))
     assert result.returncode == 1

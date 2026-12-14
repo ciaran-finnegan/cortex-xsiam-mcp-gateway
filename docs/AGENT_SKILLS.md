@@ -1,7 +1,7 @@
 # Agent Skills
 
 `skills/cortex-xsiam-gateway/` is an agent skill in the
-[agentskills.io](https://agentskills.io) format: a `SKILL.md` and five
+[agentskills.io](https://agentskills.io) format: a `SKILL.md` and six
 reference files that tell an MCP client agent how to use this gateway. It
 covers setting the engagement mode, finding datasets and fields, typed and
 cost-checked queries, the investigation helpers, cases and alerts, raw XQL, and
@@ -46,6 +46,11 @@ wherever you cloned this repository from.
 | GitHub Copilot in VS Code and Copilot CLI | `gh skill install`, or `install --client copilot` | Add an MCP server in VS Code |
 | Copilot on github.com | Not supported | |
 | Microsoft 365 Copilot | Not installable yet | |
+
+Untested: the Codex `agents/openai.yaml` format, the `~/.agents/skills` and
+`~/.copilot/skills` folders, the `gh skill install` flags and the VS Code
+command names below come from each client's documentation and have not been
+tried; check them against your client's version.
 
 **Claude Code.** From a checkout, `python3 scripts/build_agent_skill.py install --client claude`
 copies the skill to `~/.claude/skills/cortex-xsiam-gateway/`. Or build the
@@ -122,7 +127,7 @@ exist. Nothing is registered or deployed.
 
 | Command | What it does |
 | --- | --- |
-| `build [--out DIR]` | Writes `dist/agent-skill/` (git-ignored): the skill folder, a Codex copy with `agents/openai.yaml`, a reproducible zip, the Claude Code connection plugin, a local marketplace file, the Microsoft 365 instructions and `SHA256SUMS`. It rebuilds an earlier build in place and refuses any other non-empty folder. |
+| `build [--out DIR]` | Writes `dist/agent-skill/` (git-ignored): the skill folder, a Codex copy with `agents/openai.yaml`, a zip (byte for byte reproducible with the same zlib version), the Claude Code connection plugin, a local marketplace file, the Microsoft 365 instructions and `SHA256SUMS`. It rebuilds an earlier build in place and refuses any other non-empty folder, and it fails on a symbolic link anywhere in the skill folder rather than ship what the link points at. |
 | `--check` | Builds afresh in a temporary folder and fails if the build no longer runs, no longer carries the source, or an existing `dist/agent-skill/` is stale. |
 | `install --client claude\|codex\|copilot\|kiro\|all [--dest DIR]` | Copies the skill to the client's personal skills folder and prints how to connect the server. `all` is Claude Code, Codex and Kiro; Copilot also reads `~/.agents/skills`, which the Codex install fills. It writes no MCP configuration and no key, and it replaces only a folder that is this skill. |
 
@@ -156,7 +161,16 @@ directions:
 - every backticked name anywhere in the skill is a tool, a tool argument, a
   code, a setting, a catalogue dataset or a response field pinned to the file
   that sets it;
-- the approval rules and the untrusted-data rule are present word for word;
+- every refusal code the code sends is in its module's rule constant, and every
+  constant entry is sent, so a new code fails until `references/errors.md`
+  names it; the cost guard's "approval can help" column follows its
+  `approvable` flags;
+- the tools said to need a `timeframe`, the helpers' default `window_hours`,
+  the approval wording per tool and the `header` source rule match the code;
+- the approval, engagement and untrusted-data rules are present word for word,
+  in the skill and in the Microsoft 365 instructions. These are wording guards
+  that stop a rule being dropped, checked against strings in the test rather
+  than against the code;
 - the build is reproducible, `--check` catches a stale build, and nothing
   shipped looks like a real host, id, key, ticket or address.
 

@@ -10,7 +10,7 @@
     "gateway_url": {
       "type": "string",
       "title": "Gateway address",
-      "description": "The hosted gateway's MCP address, from whoever runs the gateway. It ends in the MCP path (by default /api/v1/stream/mcp).",
+      "description": "The hosted gateway's MCP address, from whoever runs the gateway. It must use HTTPS, because your key is sent with every request, and it ends in the MCP path (by default /api/v1/stream/mcp).",
       "required": true
     },
     "gateway_key": {

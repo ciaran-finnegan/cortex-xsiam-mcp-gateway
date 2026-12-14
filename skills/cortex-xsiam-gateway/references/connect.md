@@ -53,7 +53,7 @@ Hosted, with the launcher above:
 claude mcp add cortex-xsiam -e XSIAM_GATEWAY_MCP_URL=https://<gateway-host>/api/v1/stream/mcp -- /path/to/connect-gateway.sh
 ```
 
-Or, for a hosted gateway, install the optional connection plugin `cortex-xsiam-gateway-hosted` from the gateway repository's built marketplace. It asks for the address and the key when you enable it and keeps the key in Claude Code's own credential store.
+Or, for a hosted gateway, install the optional connection plugin `cortex-xsiam-gateway-hosted` from the gateway repository's built marketplace. It asks for the address (HTTPS only: the key goes with every request) and the key when you enable it, and keeps the key in Claude Code's own credential store. The plugin's server has the same name as the one the commands above add, so use the plugin or those commands, not both.
 
 Check with `/mcp`.
 

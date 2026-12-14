@@ -14,7 +14,9 @@ install``) gets the skill and nothing else.
 * ``codex/cortex-xsiam-gateway/``: the same, plus Codex's ``agents/openai.yaml``;
 * ``cortex-xsiam-gateway.zip``: the skill folder zipped (a Claude.ai or Claude
   Desktop upload, or any manual install), with fixed timestamps and sorted
-  names so the same source gives the same bytes;
+  names so the same source gives the same bytes with the same zlib version
+  (deflate output can differ between zlib versions; the member contents
+  cannot);
 * ``claude-hosted/``: the optional Claude Code connection plugin for a hosted
   gateway, which asks for the address and key when it is enabled;
 * ``.claude-plugin/marketplace.json``: a local Claude Code marketplace listing
@@ -123,11 +125,19 @@ class BuildError(RuntimeError):
 
 
 def skill_files(source: Path = SOURCE) -> list[Path]:
-    """Every file of the skill, relative to ``source``, sorted. Hidden files and caches are skipped."""
+    """Every file of the skill, relative to ``source``, sorted. Hidden files and caches are skipped.
+
+    A symbolic link anywhere in the tree fails the build: following one would ship whatever it
+    points at, which may be outside the repository, in a public package.
+    """
     out: list[Path] = []
     for path in sorted(source.rglob("*")):
         rel = path.relative_to(source)
-        if path.is_file() and not _ignored(rel):
+        if _ignored(rel):
+            continue
+        if path.is_symlink():
+            raise BuildError(f"{source.name}/{rel.as_posix()} is a symbolic link; the skill must hold only real files.")
+        if path.is_file():
             out.append(rel)
     if Path("SKILL.md") not in out:
         raise BuildError(f"{source}/SKILL.md is missing.")
@@ -346,6 +356,7 @@ def build(out: Path = DEFAULT_OUT, *, source: Path = SOURCE, packaging: Path = P
     """Write every bundle to ``out``, rebuilt from scratch (see :func:`_prepare_out` for what may be cleared)."""
     version = skill_version(source)
     # Everything that can fail on a bad source runs before the folder is touched.
+    skill_files(source)
     instructions = m365_instructions(source)
     plugin = hosted_plugin_manifest(packaging, version)
     mcp = _read_json(packaging / "claude-hosted" / ".mcp.json")
@@ -385,7 +396,9 @@ def differences(out: Path, *, source: Path = SOURCE) -> list[str]:
                 problems.append(f"{copy / rel} is missing")
             elif (folder / rel).read_bytes() != data:
                 problems.append(f"{copy / rel} differs from the source")
-        extra = {rel for rel in have if rel not in want and rel.parts[0] != "agents"}
+        # Only the Codex copy may carry more than the source: its own agents/openai.yaml.
+        allowed = {Path("agents") / "openai.yaml"} if copy.parts[0] == "codex" else set()
+        extra = {rel for rel in have if rel not in want and rel not in allowed}
         problems.extend(f"{copy / rel} is not in the source" for rel in sorted(extra))
     zip_path = out / f"{SKILL_NAME}.zip"
     if not zip_path.is_file():
@@ -508,6 +521,7 @@ def install(client: str, dest: Path | None = None, *, source: Path = SOURCE, pac
     skill (its SKILL.md names it); anything else there, and a symbolic link,
     is left alone.
     """
+    skill_files(source)  # a bad source fails before anything is written
     parent = (dest or CLIENT_DIRS[client]).expanduser()
     target = parent / SKILL_NAME
     if target.is_symlink():
@@ -567,7 +581,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         if args.check or args.command == "check":
-            problems = check()
+            problems = check(dist=DEFAULT_OUT)
             for problem in problems:
                 print(f"DIFFERS: {problem}", file=sys.stderr)
             if problems:

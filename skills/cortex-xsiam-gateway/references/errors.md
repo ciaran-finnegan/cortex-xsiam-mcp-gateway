@@ -28,7 +28,7 @@ Other failures put a short sentence in `error` instead:
 A call can also fail before the tool runs, as a tool error rather than a reply:
 
 - "is not allowed to invoke tool": your groups do not grant the tool, or its feature is off or needs a group you do not hold.
-- "is not allowed in engagement mode": the mode hides the tool. Change mode with `set_engagement` only if the task really is of that kind.
+- "is not allowed in engagement mode": the mode hides the tool. Change mode with `set_engagement` only if the task really is of that kind, never just to reach the tool; if unsure, ask the user.
 - A redaction refusal for a case, alert or issue tool, when a redaction rule covers the records it would return.
 
 ## Cost guard rules
@@ -188,7 +188,7 @@ An `audit_warning` means the gateway could not record the action in its audit tr
 
 ## Endpoint action statuses
 
-`get_endpoint_action_status` gives one per endpoint, and `finished` true once none is still running.
+`get_endpoint_action_status` gives one per endpoint, and `finished` true once no endpoint is `PENDING`, `IN_PROGRESS`, `PENDING_ABORT` or `unknown`.
 
 | Status | Meaning |
 |---|---|
@@ -214,7 +214,7 @@ An `audit_warning` means the gateway could not record the action in its audit tr
 | `unset` | Mode: none set yet; `operations` defaults apply |
 | `human` | Source: the user chose the mode |
 | `agent_inferred` | Source: you inferred it; `confirm_with_user` stays true until a human confirms |
-| `header` | Source: a client or gateway header set it |
+| `header` | Source: a client or gateway header set it. Never send it yourself: like `human`, it clears `confirm_with_user` |
 
 ## Helper statuses
 
@@ -225,7 +225,7 @@ An `audit_warning` means the gateway could not record the action in its audit tr
 | `no_data` | `dataset_health` | No records recently |
 | `missing` | `dataset_health` | The tenant has no dataset of that name |
 | `not_available` | `dataset_health` | You may not query it (not the same as missing) |
-| `unknown` | `dataset_health` | The tenant's dataset list was unavailable, so nothing could be concluded |
+| `unknown` | `dataset_health` | Could not be checked (the dataset list, the sample or the check failed, no timestamp field was seen, or the per-call limit was reached); nothing can be concluded |
 | `not_configured` | `dataset_health` | No expected sources are set for this mode; nothing was checked |
 | `checked` | `dataset_health` | With `check_expected`: the expected sources were checked; read each source's own status |
 | `all_allowed` | firewall helpers | Every session seen was allowed |
@@ -236,6 +236,8 @@ An `audit_warning` means the gateway could not record the action in its audit tr
 | `partial` | `resolve_entity` | `match_quality`: only partial matches; say so |
 | `none` | `resolve_entity` | `match_quality`: nothing matched; do not guess |
 | `datasets_not_checked` | `entity_activity` | How many candidate datasets were not checked; above zero means the picture is partial |
+
+The firewall helpers give their status as `verdict`, per dataset. They return `answered` false, with `guidance`, when an address could not be resolved or no allowed dataset has the fields the question needs: that is not "no traffic".
 
 ## HTTP errors
 
