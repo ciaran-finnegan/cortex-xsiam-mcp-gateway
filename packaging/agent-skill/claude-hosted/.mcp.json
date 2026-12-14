@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "cortex-xsiam": {
+      "type": "http",
+      "url": "${user_config.gateway_url}",
+      "headers": {
+        "Authorization": "Bearer ${user_config.gateway_key}"
+      }
+    }
+  }
+}
