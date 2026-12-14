@@ -4,6 +4,15 @@ This project follows a lightweight changelog format until stable releases begin.
 
 ## Unreleased
 
+- Added an agent skills package, `skills/cortex-xsiam-gateway/`
+  (agentskills.io format), with a generator, `scripts/build_agent_skill.py`,
+  whose build includes a local Claude Code marketplace file and an optional
+  connection plugin for a hosted gateway, and tests that hold the skill to the
+  tool registry, the refusal rules and the default limits
+  (`tests/test_agent_skill_package.py`). `check_client_data.py` gained
+  `--paths`, which also checks the members of a zip. See
+  `docs/AGENT_SKILLS.md`. No gateway code or default changed, and nothing is
+  registered or published.
 - Added an example enterprise role policy, `docs/examples/enterprise-role-policy.env`
   (Tier 1, Tier 2 responder, hunter, platform admin, auditor and a service
   principal), a role table in `docs/CONFIGURATION.md`, and

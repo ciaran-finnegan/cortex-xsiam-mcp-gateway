@@ -1,0 +1,8 @@
+interface:
+  display_name: "Cortex XSIAM gateway"
+  short_description: "Investigate, hunt and triage in Cortex XSIAM through the governed MCP gateway"
+dependencies:
+  tools:
+    - type: "mcp"
+      value: "cortex-xsiam"
+      description: "The Cortex XSIAM MCP Gateway, configured in ~/.codex/config.toml"

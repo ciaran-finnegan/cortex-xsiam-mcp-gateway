@@ -26,6 +26,7 @@
 ## Agents And Tools
 
 * [Agent Dataset Queries](AGENT_LOG_SEARCH.md)
+* [Agent Skills](AGENT_SKILLS.md)
 * [Dataset Catalogue](DATASET_CATALOGUE.md)
 * [Investigation Helpers](INVESTIGATION_HELPERS.md)
 * [XQL Validation And Error Classes](XQL_VALIDATION.md)

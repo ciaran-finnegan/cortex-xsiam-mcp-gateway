@@ -28,6 +28,11 @@ Modes (exactly one):
                      ``PRE_COMMIT_TO_REF``; deletions are skipped and a new
                      branch is checked from the commits no remote has
   --all              every tracked file at HEAD
+  --paths PATH...    files and folders on disk, walked recursively, such as a
+                     build output that git does not track. A ``.zip`` is opened
+                     and each member's name and content are checked instead of
+                     refusing the file type; a file that is not a readable zip
+                     still fails the blocked file type rule
 
 Files are scanned as whole blobs (never parsed from diff text), decoded as
 UTF-8, UTF-16 (with or without a BOM) and Latin-1, so binary files, odd line
@@ -43,6 +48,7 @@ import os
 import re
 import subprocess
 import sys
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
@@ -113,6 +119,11 @@ PLACEHOLDER_WORDS = frozenset(
 
 RULE_EXTENSION = "generic rule: blocked file type"
 RULE_HOST = "generic rule: real-looking XSIAM API host"
+RULE_TOO_LARGE = "generic rule: zip member too large to scan"
+
+#: The largest zip member ``--paths`` reads. A bigger one (or one that inflates past this) is a
+#: hit rather than read whole, so a hostile archive cannot exhaust memory.
+MAX_ZIP_MEMBER_BYTES = 64 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -341,6 +352,59 @@ def check_all(patterns: list[Pattern]) -> list[Hit]:
     return scanner.hits
 
 
+def _zip_hits(path: Path, label: str, patterns: list[Pattern]) -> list[Hit]:
+    """Check a zip's name, then each member's name, file type and content. An unreadable zip is a hit."""
+    hits = check_text(path.as_posix(), f"{label} (file name)", patterns)
+    try:
+        with zipfile.ZipFile(path) as archive:
+            for info in archive.infolist():
+                if info.is_dir():
+                    continue
+                member = f"{label}!{path_label(info.filename, patterns)}"
+                hits += check_path(info.filename, patterns, member)
+                if info.file_size > MAX_ZIP_MEMBER_BYTES:
+                    hits.append(Hit(f"{member} (file)", RULE_TOO_LARGE))
+                    continue
+                with archive.open(info) as stream:
+                    data = stream.read(MAX_ZIP_MEMBER_BYTES + 1)
+                if len(data) > MAX_ZIP_MEMBER_BYTES:
+                    hits.append(Hit(f"{member} (file)", RULE_TOO_LARGE))
+                    continue
+                hits += scan_blob(data, member, patterns)
+    except (zipfile.BadZipFile, OSError, RuntimeError, ValueError):
+        hits.append(Hit(f"{label} (file)", RULE_EXTENSION))
+    return hits
+
+
+def check_paths(paths: list[str], patterns: list[Pattern]) -> list[Hit]:
+    """Check files and folders on disk: every file's path, file type and content.
+
+    Folders are walked recursively without following symbolic links to folders. A ``.zip`` is
+    opened and checked member by member, so a build's own archive can be scanned rather than
+    refused for its type; its members still meet the blocked file type rule, and a member larger
+    than :data:`MAX_ZIP_MEMBER_BYTES` is a hit rather than read whole. Nothing is extracted.
+    """
+    hits: list[Hit] = []
+    for raw in paths:
+        root = Path(raw)
+        if not root.exists():
+            raise ConfigError(f"path not found: {path_label(raw, patterns)}")
+        files = [root] if root.is_file() else sorted(p for p in root.rglob("*") if p.is_file())
+        for file in files:
+            name = file.as_posix()
+            label = path_label(name, patterns)
+            if file.suffix.lower() == ".zip":
+                hits += _zip_hits(file, label, patterns)
+                continue
+            hits += check_path(name, patterns, label)
+            try:
+                data = file.read_bytes()
+            except OSError as exc:
+                raise ConfigError(f"{label} not readable ({exc.strerror or 'error'})") from exc
+            hits += scan_blob(data, label, patterns)
+    return hits
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     mode = parser.add_mutually_exclusive_group(required=True)
@@ -349,6 +413,7 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument("--range", metavar="A..B", dest="rev_range")
     mode.add_argument("--pre-push", action="store_true", dest="pre_push")
     mode.add_argument("--all", action="store_true")
+    mode.add_argument("--paths", nargs="+", metavar="PATH")
     args = parser.parse_args(argv)
 
     if os.environ.get("CLIENT_DATA_CHECK", "").strip().lower() == "off":
@@ -371,6 +436,8 @@ def main(argv: list[str] | None = None) -> int:
             hits = check_pre_push(stdin_text, patterns)
         elif args.rev_range:
             hits = check_range(args.rev_range, patterns)
+        elif args.paths:
+            hits = check_paths(args.paths, patterns)
         else:
             hits = check_all(patterns)
     except ConfigError as exc:

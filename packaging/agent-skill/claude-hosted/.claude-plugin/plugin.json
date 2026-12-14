@@ -1,0 +1,24 @@
+{
+  "name": "cortex-xsiam-gateway-hosted",
+  "description": "Connects Claude Code to a hosted Cortex XSIAM MCP Gateway. Asks for the gateway address and your personal gateway key when enabled, and keeps the key in Claude Code's credential store. Brings the cortex-xsiam-gateway skill with it.",
+  "author": {
+    "name": "Cortex XSIAM MCP Gateway contributors"
+  },
+  "keywords": ["cortex-xsiam", "xql", "security", "mcp"],
+  "dependencies": ["cortex-xsiam-gateway"],
+  "userConfig": {
+    "gateway_url": {
+      "type": "string",
+      "title": "Gateway address",
+      "description": "The hosted gateway's MCP address, from whoever runs the gateway. It must use HTTPS, because your key is sent with every request, and it ends in the MCP path (by default /api/v1/stream/mcp).",
+      "required": true
+    },
+    "gateway_key": {
+      "type": "string",
+      "title": "Gateway key",
+      "description": "Your personal gateway key, from whoever runs the gateway. Stored in Claude Code's credential store, not in settings.",
+      "required": true,
+      "sensitive": true
+    }
+  }
+}

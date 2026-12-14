@@ -514,3 +514,103 @@ def test_native_pre_push_hook_blocks_real_push(repo: Path, denylist: Path, tmp_p
         ["git", "push", "origin", "other"], cwd=repo, env=env, capture_output=True, text=True, check=False
     )
     assert again.returncode != 0
+
+
+# --- --paths: files on disk, such as a build that git does not track ---
+
+
+def test_paths_reports_a_hit_in_a_file_on_disk(tmp_path: Path, denylist: Path) -> None:
+    build = tmp_path / "build"
+    (build / "nested").mkdir(parents=True)
+    (build / "nested" / "notes.md").write_text("fine\nmentions ExampleCorp here\n")
+    result = check(tmp_path, denylist, "--paths", str(build))
+    assert result.returncode == 1
+    assert "notes.md:2" in result.stderr
+    assert "ExampleCorp" not in result.stderr and "examplecorp" not in result.stderr.lower()
+
+
+def test_paths_passes_a_clean_tree(tmp_path: Path, denylist: Path) -> None:
+    build = tmp_path / "build"
+    build.mkdir()
+    (build / "SKILL.md").write_text("placeholder host api-your-tenant" + SUFFIX + "\n")
+    (build / "single.txt").write_text("nothing to see\n")
+    result = check(tmp_path, denylist, "--paths", str(build), str(build / "single.txt"))
+    assert result.returncode == 0, result.stderr
+
+
+def test_paths_refuses_a_blocked_file_type(tmp_path: Path, denylist: Path) -> None:
+    build = tmp_path / "build"
+    build.mkdir()
+    (build / "report.docx").write_bytes(b"not really a document")
+    result = check(tmp_path, denylist, "--paths", str(build))
+    assert result.returncode == 1
+    assert "blocked file type" in result.stderr
+
+
+def test_paths_scans_zip_members_instead_of_refusing_the_zip(tmp_path: Path, denylist: Path) -> None:
+    import zipfile
+
+    clean = tmp_path / "clean.zip"
+    with zipfile.ZipFile(clean, "w") as archive:
+        archive.writestr("skill/SKILL.md", "nothing to see\n")
+    assert check(tmp_path, denylist, "--paths", str(clean)).returncode == 0
+
+    dirty = tmp_path / "dirty.zip"
+    with zipfile.ZipFile(dirty, "w") as archive:
+        archive.writestr("skill/SKILL.md", "first\nhost " + REAL_HOST + "\n")
+        archive.writestr("skill/attachment.pdf", b"%PDF")
+    result = check(tmp_path, denylist, "--paths", str(dirty))
+    assert result.returncode == 1
+    assert "dirty.zip!skill/SKILL.md:2" in result.stderr
+    assert "real-looking XSIAM API host" in result.stderr
+    assert "dirty.zip!skill/attachment.pdf (file): generic rule: blocked file type" in result.stderr
+    assert REAL_HOST not in result.stderr
+
+
+def test_paths_treats_an_unreadable_zip_as_a_blocked_file(tmp_path: Path, denylist: Path) -> None:
+    broken = tmp_path / "broken.zip"
+    broken.write_bytes(b"not a zip")
+    result = check(tmp_path, denylist, "--paths", str(broken))
+    assert result.returncode == 1
+    assert "blocked file type" in result.stderr
+
+
+def test_paths_reports_an_oversized_zip_member_without_reading_it_whole(tmp_path: Path, denylist: Path, monkeypatch) -> None:
+    import importlib.util
+    import zipfile
+
+    spec = importlib.util.spec_from_file_location("check_client_data_under_test", SCRIPT)
+    assert spec and spec.loader
+    ccd = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, ccd)  # dataclasses look their module up while loading
+    spec.loader.exec_module(ccd)
+    monkeypatch.setattr(ccd, "MAX_ZIP_MEMBER_BYTES", 16)
+    archive_path = tmp_path / "big.zip"
+    with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("skill/big.md", "x" * 1000)
+        archive.writestr("skill/small.md", "ok\n")
+    hits = ccd.check_paths([str(archive_path)], [])
+    assert [hit.rule for hit in hits] == [ccd.RULE_TOO_LARGE]
+    assert hits[0].location.endswith("big.zip!skill/big.md (file)")
+
+
+def test_paths_does_not_follow_a_folder_link_out_of_the_tree(tmp_path: Path, denylist: Path) -> None:
+    """Folders are walked without following links to folders, so a link out of the tree is not scanned."""
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "notes.md").write_text("mentions ExampleCorp here\n")
+    build = tmp_path / "build"
+    build.mkdir()
+    (build / "SKILL.md").write_text("nothing to see\n")
+    (build / "linked").symlink_to(outside, target_is_directory=True)
+    result = check(tmp_path, denylist, "--paths", str(build))
+    assert result.returncode == 0, result.stderr
+    assert "notes.md" not in result.stderr
+    # The same folder given directly is scanned.
+    assert check(tmp_path, denylist, "--paths", str(outside)).returncode == 1
+
+
+def test_paths_fails_on_a_missing_path(tmp_path: Path, denylist: Path) -> None:
+    result = check(tmp_path, denylist, "--paths", str(tmp_path / "absent"))
+    assert result.returncode == 1
+    assert "path not found" in result.stderr
