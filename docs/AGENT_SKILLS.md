@@ -38,7 +38,7 @@ wherever you cloned this repository from.
 
 | Client | Install the skill | Connect the gateway |
 | --- | --- | --- |
-| Claude Code | `install --client claude`, or the local marketplace below | `claude mcp add`, or the connection plugin below |
+| Claude Code | The repository marketplace below, `install --client claude`, or a local build | `claude mcp add`, or the connection plugin below |
 | Claude Desktop | Upload `dist/agent-skill/cortex-xsiam-gateway.zip` in Settings | The launcher in `claude_desktop_config.json` (untested with an uploaded skill) |
 | Claude.ai | Upload the zip | Not possible for a gateway on a private network |
 | OpenAI Codex | `install --client codex`, or `gh skill install` | `[mcp_servers.cortex-xsiam]` in `~/.codex/config.toml` |
@@ -52,30 +52,49 @@ Untested: the Codex `agents/openai.yaml` format, the `~/.agents/skills` and
 command names below come from each client's documentation and have not been
 tried; check them against your client's version.
 
-**Claude Code.** From a checkout, `python3 scripts/build_agent_skill.py install --client claude`
-copies the skill to `~/.claude/skills/cortex-xsiam-gateway/`. Or build the
-package and add the build as a local marketplace:
+**Claude Code.** The repository is its own plugin marketplace
+(`.claude-plugin/marketplace.json`, named `cortex-xsiam-mcp-gateway`), so no
+checkout or build is needed:
 
 ```bash
-python3 scripts/build_agent_skill.py build
-claude plugin marketplace add ./dist/agent-skill
-claude plugin install cortex-xsiam-gateway@cortex-xsiam-gateway-local
+claude plugin marketplace add <owner>/<repo>
+claude plugin install cortex-xsiam-gateway@cortex-xsiam-mcp-gateway
 ```
+
+`marketplace add` reads the default branch (`main`), so a change merged into
+`dev` reaches it after the next promotion to `main`. To follow another branch
+or a tag, add it with a ref: `claude plugin marketplace add
+<owner>/<repo>@dev` (or `#dev`). The marketplace
+entry points at `skills/cortex-xsiam-gateway/` as it is: Claude Code loads a
+plugin folder with `SKILL.md` at its root as a single skill, so the folder
+stays a plain agentskills.io folder for the other clients.
 
 Connect a local gateway with
 `claude mcp add cortex-xsiam -e MCP_TRANSPORT=stdio -e MCP_IDENTITY_AUTH_MODE=none -e LOG_SEARCH_DEFAULT_GROUPS=<group> -- /path/to/run-gateway.sh`.
 For a hosted one, register the `connect-gateway` launcher from
 [Secrets](SECRETS.md#connecting-to-a-hosted-gateway) the same way, or install
-the connection plugin from the same local marketplace,
-`claude plugin install cortex-xsiam-gateway-hosted@cortex-xsiam-gateway-local`.
-It asks for the gateway address and your key when you enable it, keeps the key
-in Claude Code's own credential store (the Keychain on a Mac; other platforms
-were not checked), and brings the skill with it. Check with `/mcp`, then ask
+the connection plugin,
+`claude plugin install cortex-xsiam-gateway-hosted@cortex-xsiam-mcp-gateway`.
+It asks for the gateway address and your key (in a session, `/plugin configure
+cortex-xsiam-gateway-hosted@cortex-xsiam-mcp-gateway`), keeps the key in Claude
+Code's own credential store (the Keychain on a Mac; other platforms were not
+checked), and installs the skill plugin with it. Check with `/mcp`, then ask
 "what engagement is set?".
 
-A marketplace file at the repository root, so that
-`claude plugin marketplace add <owner>/<repo>` works without a build, is
-planned but not yet added.
+Alternatives from a checkout:
+`python3 scripts/build_agent_skill.py install --client claude` copies the skill
+to `~/.claude/skills/cortex-xsiam-gateway/`. Or build the package and add the
+build as a local marketplace, which lists the same two plugins under a
+different marketplace name:
+
+```bash
+python3 scripts/build_agent_skill.py build
+claude plugin marketplace add ./dist/agent-skill
+claude plugin install cortex-xsiam-gateway@cortex-xsiam-gateway-local
+claude plugin install cortex-xsiam-gateway-hosted@cortex-xsiam-gateway-local
+```
+
+Install from one marketplace or the other, not both.
 
 **Claude Desktop and Claude.ai.** Run `build`, then upload
 `dist/agent-skill/cortex-xsiam-gateway.zip` as a skill (code execution must be
@@ -128,7 +147,7 @@ exist. Nothing is registered or deployed.
 | Command | What it does |
 | --- | --- |
 | `build [--out DIR]` | Writes `dist/agent-skill/` (git-ignored): the skill folder, a Codex copy with `agents/openai.yaml`, a zip (byte for byte reproducible with the same zlib version), the Claude Code connection plugin, a local marketplace file, the Microsoft 365 instructions and `SHA256SUMS`. It rebuilds an earlier build in place and refuses any other non-empty folder, and it fails on a symbolic link anywhere in the skill folder rather than ship what the link points at. |
-| `--check` | Builds afresh in a temporary folder and fails if the build no longer runs, no longer carries the source, or an existing `dist/agent-skill/` is stale. |
+| `--check` | Builds afresh in a temporary folder and fails if the build no longer runs, no longer carries the source, the repository marketplace no longer points at the skill folder and the connection plugin, or an existing `dist/agent-skill/` is stale. |
 | `install --client claude\|codex\|copilot\|kiro\|all [--dest DIR]` | Copies the skill to the client's personal skills folder and prints how to connect the server. `all` is Claude Code, Codex and Kiro; Copilot also reads `~/.agents/skills`, which the Codex install fills. It writes no MCP configuration and no key, and it replaces only a folder that is this skill. |
 
 Where the private client-data deny-list exists, `build` and `--check` also run
@@ -140,7 +159,9 @@ Inputs that are not part of the skill live in `packaging/agent-skill/`, so a
 client that fetches the skill folder straight from the repository gets the
 skill and nothing else.
 
-Nothing here registers or publishes anything: no plugin directory, `gh skill
+Apart from the repository marketplace file, which anyone can add but which
+submits nothing and is listed nowhere, nothing here registers or publishes
+anything: no plugin directory, `gh skill
 publish`, release asset, Claude.ai organisation upload, Kiro powers registry,
 Codex directory or Microsoft 365 app package. Each of those is a separate
 decision for the project owner.

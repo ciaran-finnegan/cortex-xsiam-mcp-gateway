@@ -40,6 +40,7 @@ REPO = Path(__file__).resolve().parents[1]
 SRC = REPO / "src"
 SKILL = REPO / "skills" / "cortex-xsiam-gateway"
 PACKAGING = REPO / "packaging" / "agent-skill"
+REPO_MARKETPLACE = REPO / ".claude-plugin" / "marketplace.json"
 GROUP_ORDER = ("Tier1", "SOC", "Security", "Admin")
 
 
@@ -1101,10 +1102,91 @@ def test_the_local_marketplace_points_at_the_built_plugins(built: Path) -> None:
     assert versions == {gen.manifest_version(gen.skill_version())}
 
 
+def test_the_repository_marketplace_lists_the_skill_folder_and_the_connection_plugin_in_place() -> None:
+    assert gen.repo_marketplace_problems() == []
+    data = json.loads(REPO_MARKETPLACE.read_text())
+    assert data["name"] == gen.REPO_MARKETPLACE == "cortex-xsiam-mcp-gateway"
+    assert data["owner"]["name"]
+    entries = {entry["name"]: entry for entry in data["plugins"]}
+    assert list(entries) == ["cortex-xsiam-gateway", "cortex-xsiam-gateway-hosted"]
+    assert list(entries) == [gen.SKILL_NAME, gen.HOSTED_PLUGIN]
+    targets = {}
+    for name, entry in entries.items():
+        rel = entry["source"]
+        assert isinstance(rel, str) and rel.startswith("./") and ".." not in Path(rel).parts
+        target = (REPO / rel).resolve()
+        assert target.is_relative_to(REPO) and target.is_dir()
+        # No component fields: the skill folder has no plugin.json, so the entry is its whole manifest.
+        assert set(entry) <= {"name", "source", "description", "version"}
+        targets[name] = target
+    assert targets == {gen.SKILL_NAME: SKILL.resolve(), gen.HOSTED_PLUGIN: (PACKAGING / "claude-hosted").resolve()}
+    # The skill folder stays a plain agentskills.io folder that Claude Code loads as a single-skill plugin.
+    assert (SKILL / "SKILL.md").is_file()
+    assert not (SKILL / ".claude-plugin").exists() and not (SKILL / "skills").exists()
+    hosted = json.loads((PACKAGING / "claude-hosted" / ".claude-plugin" / "plugin.json").read_text())
+    assert hosted["name"] == gen.HOSTED_PLUGIN and hosted["dependencies"] == [gen.SKILL_NAME]
+
+
+def test_the_repository_and_built_marketplaces_list_the_same_plugins(built: Path) -> None:
+    repo = json.loads(REPO_MARKETPLACE.read_text())
+    local = json.loads((built / ".claude-plugin" / "marketplace.json").read_text())
+    assert [e["name"] for e in repo["plugins"]] == [e["name"] for e in local["plugins"]]
+    assert [e["description"] for e in repo["plugins"]] == [e["description"] for e in local["plugins"]]
+    repo_src = {e["name"]: REPO / e["source"] for e in repo["plugins"]}
+    local_src = {e["name"]: built / e["source"] for e in local["plugins"]}
+    for name in repo_src:
+        have = {p.relative_to(local_src[name]): p for p in local_src[name].rglob("*") if p.is_file()}
+        want = {p.relative_to(repo_src[name]): p for p in repo_src[name].rglob("*") if p.is_file()}
+        assert set(have) == set(want), name
+        for rel, path in want.items():
+            if rel == Path(".claude-plugin") / "plugin.json":
+                # The build adds the skill's version after the name; nothing else differs.
+                built_manifest = json.loads(have[rel].read_text())
+                built_manifest.pop("version")
+                assert built_manifest == json.loads(path.read_text())
+            else:
+                assert have[rel].read_bytes() == path.read_bytes(), f"{name}: {rel}"
+
+
+def test_repository_marketplace_problems_catch_a_bad_file(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    shutil.copytree(SKILL, root / "skills" / gen.SKILL_NAME)
+    shutil.copytree(PACKAGING / "claude-hosted", root / "packaging" / "agent-skill" / "claude-hosted")
+    (root / ".claude-plugin").mkdir()
+    good = json.loads(REPO_MARKETPLACE.read_text())
+    target = root / ".claude-plugin" / "marketplace.json"
+
+    def problems_with(data: dict) -> list[str]:
+        target.write_text(json.dumps(data))
+        return gen.repo_marketplace_problems(root)
+
+    assert problems_with(good) == []
+    assert any("named" in p for p in problems_with({**good, "name": "other"}))
+    escaped = json.loads(json.dumps(good))
+    escaped["plugins"][0]["source"] = "./skills/../skills/cortex-xsiam-gateway"
+    assert any("no '..'" in p for p in problems_with(escaped))
+    moved = json.loads(json.dumps(good))
+    moved["plugins"][1]["source"] = "./skills/cortex-xsiam-gateway"
+    assert any("does not point at its plugin" in p for p in problems_with(moved))
+    component = json.loads(json.dumps(good))
+    component["plugins"][0]["skills"] = ["./"]
+    assert any("unexpected fields" in p for p in problems_with(component))
+    assert any("lists" in p for p in problems_with({**good, "plugins": good["plugins"][:1]}))
+    (root / "skills" / gen.SKILL_NAME / ".claude-plugin").mkdir()
+    assert any("must hold only the skill" in p for p in problems_with(good))
+    target.unlink()
+    assert any("is missing" in p for p in gen.repo_marketplace_problems(root))
+
+
+def test_check_covers_the_repository_marketplace(monkeypatch) -> None:
+    monkeypatch.setattr(gen, "repo_marketplace_problems", lambda root=gen.REPO_ROOT: ["the repository marketplace is wrong"])
+    assert "the repository marketplace is wrong" in gen.check(dist=None)
+
+
 @pytest.mark.skipif(shutil.which("claude") is None, reason="the claude CLI is not installed")
 def test_claude_validates_the_marketplace_and_the_connection_plugin(built: Path, tmp_path: Path) -> None:
     env = {**os.environ, "CLAUDE_CONFIG_DIR": str(tmp_path / "claude-config")}
-    for target in (built, built / "claude-hosted"):
+    for target in (built, built / "claude-hosted", REPO):
         result = subprocess.run(
             ["claude", "plugin", "validate", str(target)], capture_output=True, text=True, env=env, timeout=120, check=False
         )
@@ -1129,7 +1211,7 @@ CONTENT_RULES = {
 def shipped_texts(built: Path) -> dict[str, str]:
     """Every text file of the source, the packaging inputs and the build, zip members included."""
     texts: dict[str, str] = {}
-    for root in (SKILL, PACKAGING, built):
+    for root in (SKILL, PACKAGING, REPO_MARKETPLACE.parent, built):
         for path in sorted(p for p in root.rglob("*") if p.is_file()):
             label = path.relative_to(REPO if root != built else built.parent).as_posix()
             if path.suffix == ".zip":
@@ -1148,7 +1230,7 @@ def test_nothing_shipped_looks_like_client_data(built: Path) -> None:
     this public repository never holds (not even as hashes, since a hash of a short name can be
     confirmed by guessing). ``check_client_data.py --paths`` runs it where the list exists.
     """
-    hits = ccd.check_paths([str(SKILL), str(PACKAGING), str(built)], [])
+    hits = ccd.check_paths([str(SKILL), str(PACKAGING), str(REPO_MARKETPLACE.parent), str(built)], [])
     assert hits == []
     problems: list[str] = []
     for label, text in shipped_texts(built).items():

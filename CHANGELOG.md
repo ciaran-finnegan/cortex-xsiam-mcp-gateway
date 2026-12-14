@@ -4,6 +4,10 @@ This project follows a lightweight changelog format until stable releases begin.
 
 ## Unreleased
 
+- Added a Claude Code plugin marketplace at the repository root, `.claude-plugin/marketplace.json`
+  (`cortex-xsiam-mcp-gateway`), so `claude plugin marketplace add <owner>/<repo>` installs the
+  `cortex-xsiam-gateway` skill and the optional `cortex-xsiam-gateway-hosted` connection plugin
+  without a build; `build_agent_skill.py --check` and the tests check it. See `docs/AGENT_SKILLS.md`.
 - Added an agent skills package, `skills/cortex-xsiam-gateway/`
   (agentskills.io format), with a generator, `scripts/build_agent_skill.py`,
   whose build includes a local Claude Code marketplace file and an optional
