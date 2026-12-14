@@ -514,3 +514,68 @@ def test_native_pre_push_hook_blocks_real_push(repo: Path, denylist: Path, tmp_p
         ["git", "push", "origin", "other"], cwd=repo, env=env, capture_output=True, text=True, check=False
     )
     assert again.returncode != 0
+
+
+# --- --paths: files on disk, such as a build that git does not track ---
+
+
+def test_paths_reports_a_hit_in_a_file_on_disk(tmp_path: Path, denylist: Path) -> None:
+    build = tmp_path / "build"
+    (build / "nested").mkdir(parents=True)
+    (build / "nested" / "notes.md").write_text("fine\nmentions ExampleCorp here\n")
+    result = check(tmp_path, denylist, "--paths", str(build))
+    assert result.returncode == 1
+    assert "notes.md:2" in result.stderr
+    assert "ExampleCorp" not in result.stderr and "examplecorp" not in result.stderr.lower()
+
+
+def test_paths_passes_a_clean_tree(tmp_path: Path, denylist: Path) -> None:
+    build = tmp_path / "build"
+    build.mkdir()
+    (build / "SKILL.md").write_text("placeholder host api-your-tenant" + SUFFIX + "\n")
+    (build / "single.txt").write_text("nothing to see\n")
+    result = check(tmp_path, denylist, "--paths", str(build), str(build / "single.txt"))
+    assert result.returncode == 0, result.stderr
+
+
+def test_paths_refuses_a_blocked_file_type(tmp_path: Path, denylist: Path) -> None:
+    build = tmp_path / "build"
+    build.mkdir()
+    (build / "report.docx").write_bytes(b"not really a document")
+    result = check(tmp_path, denylist, "--paths", str(build))
+    assert result.returncode == 1
+    assert "blocked file type" in result.stderr
+
+
+def test_paths_scans_zip_members_instead_of_refusing_the_zip(tmp_path: Path, denylist: Path) -> None:
+    import zipfile
+
+    clean = tmp_path / "clean.zip"
+    with zipfile.ZipFile(clean, "w") as archive:
+        archive.writestr("skill/SKILL.md", "nothing to see\n")
+    assert check(tmp_path, denylist, "--paths", str(clean)).returncode == 0
+
+    dirty = tmp_path / "dirty.zip"
+    with zipfile.ZipFile(dirty, "w") as archive:
+        archive.writestr("skill/SKILL.md", "first\nhost " + REAL_HOST + "\n")
+        archive.writestr("skill/attachment.pdf", b"%PDF")
+    result = check(tmp_path, denylist, "--paths", str(dirty))
+    assert result.returncode == 1
+    assert "dirty.zip!skill/SKILL.md:2" in result.stderr
+    assert "real-looking XSIAM API host" in result.stderr
+    assert "dirty.zip!skill/attachment.pdf (file): generic rule: blocked file type" in result.stderr
+    assert REAL_HOST not in result.stderr
+
+
+def test_paths_treats_an_unreadable_zip_as_a_blocked_file(tmp_path: Path, denylist: Path) -> None:
+    broken = tmp_path / "broken.zip"
+    broken.write_bytes(b"not a zip")
+    result = check(tmp_path, denylist, "--paths", str(broken))
+    assert result.returncode == 1
+    assert "blocked file type" in result.stderr
+
+
+def test_paths_fails_on_a_missing_path(tmp_path: Path, denylist: Path) -> None:
+    result = check(tmp_path, denylist, "--paths", str(tmp_path / "absent"))
+    assert result.returncode == 1
+    assert "path not found" in result.stderr
