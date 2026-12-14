@@ -345,6 +345,10 @@ a launcher as a local stdio server. It reads the key from the store and starts
 to the gateway's streamable HTTP endpoint and sends the key as a header. Pin
 the `mcp-remote` version your organisation has approved.
 
+Claude Code users can instead install the connection plugin built with the
+[agent skill](AGENT_SKILLS.md#clients), which asks for the address and key and
+keeps the key in Claude Code's own credential store.
+
 ```mermaid
 flowchart LR
   Client["MCP client<br/>Kiro, Claude, Codex"] -->|starts| Launcher["Launcher"]

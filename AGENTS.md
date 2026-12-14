@@ -12,5 +12,6 @@ Review and implementation priorities:
 - Do not add local-only deployment guidance as the enterprise default.
 - Do not add server-side natural-language-to-XQL translation. Claude Code, Codex, or another MCP client agent should translate user intent into structured MCP calls.
 - Add or update tests when changing policy, query construction, audit, or workflow behavior.
+- When a tool, refusal rule, status or limit changes, update `skills/cortex-xsiam-gateway/` and run `pytest tests/test_agent_skill_package.py`.
 
 For review comments, lead with bugs, security risks, regressions, and missing tests. Avoid cosmetic-only feedback.

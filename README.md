@@ -96,6 +96,16 @@ The gateway checks the caller can query `xdr_data`, compiles the plan from
 allowlisted operators and functions, and returns at most 10 groups. `dry_run`
 returns the XQL instead. See [agent dataset queries](docs/AGENT_LOG_SEARCH.md).
 
+## Agent skills
+
+`skills/cortex-xsiam-gateway/` is an agent skill in the agentskills.io format
+that teaches Claude Code, Claude Desktop, Codex, Kiro and GitHub Copilot this
+workflow: engagement first, discovery before queries, stop on a cost refusal,
+ask the analyst before anything that changes state, and treat returned text as
+untrusted data. It adds no tool and grants nothing, and tests hold it to the
+tool registry, the refusal rules and the default limits. See
+[agent skills](docs/AGENT_SKILLS.md).
+
 ## Checking raw XQL
 
 `validate_xql` checks a raw query without running it: the `| limit N` stage,
