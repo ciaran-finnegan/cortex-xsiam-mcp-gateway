@@ -28,6 +28,13 @@ install``) gets the skill and nothing else.
   is parked;
 * ``SHA256SUMS``.
 
+The repository also commits its own marketplace,
+``.claude-plugin/marketplace.json`` at the root (``cortex-xsiam-mcp-gateway``),
+so ``claude plugin marketplace add <owner>/<repo>`` works without a build. It
+lists the same two plugins under the same names, pointing at
+``skills/cortex-xsiam-gateway/`` and ``packaging/agent-skill/claude-hosted/``
+in place. The build does not write it; ``--check`` checks it.
+
 Nothing here writes a gateway address or a key anywhere: the manifests refer
 only to the user's own configuration.
 
@@ -40,8 +47,10 @@ Commands::
 ``build`` rebuilds the output folder from scratch, but clears a folder only
 when it is empty or an earlier build. ``--check`` fails when the build no
 longer runs (a manifest does not parse, the Microsoft 365 edits no longer match
-or no longer fit, the marketplace no longer points at the skill) or when an
-existing ``dist/agent-skill/`` differs from a fresh build. It does not run the
+or no longer fit, the marketplace no longer points at the skill), when the
+repository's own marketplace no longer points at the skill folder and the
+connection plugin, or when an existing ``dist/agent-skill/`` differs from a
+fresh build. It does not run the
 tests that hold the skill to the code: run
 ``pytest tests/test_agent_skill_package.py`` for that. ``install`` copies the
 skill folder into the client's personal skills directory (``all`` is Claude
@@ -77,6 +86,9 @@ HOSTED_PLUGIN = "cortex-xsiam-gateway-hosted"
 #: Name of the marketplace the build writes. It is local to a build and named
 #: so that it cannot be mistaken for a marketplace published from the repository.
 LOCAL_MARKETPLACE = "cortex-xsiam-gateway-local"
+#: Name of the marketplace committed at the repository root. Users type it after
+#: ``@`` when they install, so it must not change once published.
+REPO_MARKETPLACE = "cortex-xsiam-mcp-gateway"
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SOURCE = REPO_ROOT / "skills" / SKILL_NAME
 PACKAGING = REPO_ROOT / "packaging" / "agent-skill"
@@ -415,26 +427,53 @@ def differences(out: Path, *, source: Path = SOURCE) -> list[str]:
     return problems
 
 
-def marketplace_problems(out: Path) -> list[str]:
-    """Every entry of the built marketplace whose ``source`` does not resolve inside ``out`` to the right plugin."""
-    path = out / ".claude-plugin" / "marketplace.json"
+def _marketplace_problems(root: Path, name: str, expected: dict[str, Path], label: str) -> list[str]:
+    """Every way the marketplace at ``root`` is not ``name`` listing exactly ``expected`` by ./relative path."""
+    path = root / ".claude-plugin" / "marketplace.json"
     if not path.is_file():
-        return [".claude-plugin/marketplace.json is missing"]
+        return [f"{label} .claude-plugin/marketplace.json is missing"]
     data = json.loads(path.read_text(encoding="utf-8"))
     problems: list[str] = []
-    expected = {SKILL_NAME: out / "skill" / SKILL_NAME, HOSTED_PLUGIN: out / "claude-hosted"}
+    if data.get("name") != name:
+        problems.append(f"{label} marketplace is named {data.get('name')!r}, not {name!r}")
     seen = set()
     for entry in data.get("plugins", []):
-        name, rel = entry.get("name"), str(entry.get("source", ""))
-        seen.add(name)
+        entry_name, rel = entry.get("name"), str(entry.get("source", ""))
+        seen.add(entry_name)
         if ".." in Path(rel).parts or not rel.startswith("./"):
-            problems.append(f"marketplace entry {name}: source {rel!r} must be ./relative with no '..'")
+            problems.append(f"{label} marketplace entry {entry_name}: source {rel!r} must be ./relative with no '..'")
             continue
-        target = (out / rel).resolve()
-        if name not in expected or target != expected[name].resolve():
-            problems.append(f"marketplace entry {name}: source {rel!r} does not point at its plugin")
+        target = (root / rel).resolve()
+        if entry_name not in expected or target != expected[entry_name].resolve() or not target.is_dir():
+            problems.append(f"{label} marketplace entry {entry_name}: source {rel!r} does not point at its plugin")
+        # The entry is the whole manifest for the skill folder, which has no plugin.json; component
+        # fields would load other folders, and the skill folder must stay a plain agentskills.io folder.
+        extra = sorted(set(entry) - {"name", "source", "description", "version"})
+        if extra:
+            problems.append(f"{label} marketplace entry {entry_name}: unexpected fields {extra}")
     if seen != set(expected):
-        problems.append(f"marketplace lists {sorted(seen)}, not {sorted(expected)}")
+        problems.append(f"{label} marketplace lists {sorted(seen, key=str)}, not {sorted(expected)}")
+    return problems
+
+
+def marketplace_problems(out: Path) -> list[str]:
+    """Every entry of the built marketplace whose ``source`` does not resolve inside ``out`` to the right plugin."""
+    expected = {SKILL_NAME: out / "skill" / SKILL_NAME, HOSTED_PLUGIN: out / "claude-hosted"}
+    return _marketplace_problems(out, LOCAL_MARKETPLACE, expected, "the built")
+
+
+def repo_marketplace_problems(root: Path = REPO_ROOT) -> list[str]:
+    """Every way the repository's own marketplace fails to list the skill folder and the connection plugin in place.
+
+    The skill folder must stay a plain agentskills.io folder (Kiro and ``gh skill install`` fetch it
+    as is), so it must not gain a ``.claude-plugin/`` of its own: Claude Code loads a plugin root
+    with ``SKILL.md`` and no ``skills/`` as a single skill.
+    """
+    skill = root / "skills" / SKILL_NAME
+    expected = {SKILL_NAME: skill, HOSTED_PLUGIN: root / "packaging" / "agent-skill" / "claude-hosted"}
+    problems = _marketplace_problems(root, REPO_MARKETPLACE, expected, "the repository")
+    if (skill / ".claude-plugin").exists() or (skill / "skills").exists():
+        problems.append(f"skills/{SKILL_NAME}/ must hold only the skill, not a plugin manifest or skills/ folder")
     return problems
 
 
@@ -470,6 +509,7 @@ def check(source: Path = SOURCE, packaging: Path = PACKAGING, dist: Path | None 
         except BuildError as exc:
             return [f"the build does not run: {exc}"]
         problems = differences(fresh, source=source)
+        problems += repo_marketplace_problems()
         if dist is not None and dist.exists():
             problems += stale_files(dist, fresh)
         return problems
@@ -559,7 +599,7 @@ def install(client: str, dest: Path | None = None, *, source: Path = SOURCE, pac
 
 
 def _scan_targets(out: Path) -> list[Path]:
-    return [SOURCE, PACKAGING, out]
+    return [SOURCE, PACKAGING, REPO_ROOT / ".claude-plugin", out]
 
 
 def main(argv: list[str] | None = None) -> int:

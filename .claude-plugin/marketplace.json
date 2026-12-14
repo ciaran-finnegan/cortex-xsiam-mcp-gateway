@@ -1,0 +1,19 @@
+{
+  "name": "cortex-xsiam-mcp-gateway",
+  "owner": {
+    "name": "Cortex XSIAM MCP Gateway contributors"
+  },
+  "description": "The Cortex XSIAM MCP Gateway agent skill, and an optional plugin that connects Claude Code to a hosted gateway. Community project, not a Palo Alto Networks product.",
+  "plugins": [
+    {
+      "name": "cortex-xsiam-gateway",
+      "source": "./skills/cortex-xsiam-gateway",
+      "description": "The agent procedure for the Cortex XSIAM MCP Gateway (skill only, no server)."
+    },
+    {
+      "name": "cortex-xsiam-gateway-hosted",
+      "source": "./packaging/agent-skill/claude-hosted",
+      "description": "Connects Claude Code to a hosted gateway; asks for the address and your gateway key."
+    }
+  ]
+}
